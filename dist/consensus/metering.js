@@ -20,7 +20,7 @@ export const OUTPUT_CAPS = {
     critic: 1500, // blocking_unresolved + new_risks + verdict
     fix4: 2000, // Phase 4 修正（主张者修订）
     fixReview4: 1500, // Phase 4 修正复核
-    substitute: 2000, // 角色候补（按主张者口径）
+    substitute: 1500, // 批评者候补（critic 口径，R-13）
     select: 2000, // decider 选择 + 最终包草案 + dissent
     authorize: 500, // verdict + reason
     confirm: 800, // vote + risk_refs + new_risks

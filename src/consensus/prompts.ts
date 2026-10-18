@@ -142,16 +142,20 @@ ${criticVerdict}
 只输出 JSON 代码块。`;
 }
 
-/** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求。 */
+/** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求；
+ * 不要求为胜者写 dissent；filtered 阈值按实际胜者票数由 host 在选择后精确计算。 */
 export function DECIDER_SELECT_PROMPT(
   topic: string,
   directions: { id: string; direction: string; actions: string; top1: number; score: number }[],
   dissentEvidence: string,
-  requiredDissentIds: string[]
+  filteredCandidates: { id: string; top1: number }[]
 ): string {
   const blocks = directions
     .map((d) => `--- 方向 ${d.id}：${d.direction}（top-1 票数 ${d.top1}，评分 ${d.score}）---\n${d.actions}`)
     .join('\n\n');
+  const filteredList = filteredCandidates.length > 0
+    ? filteredCandidates.map((f) => `- ${f.id}（top-1 票数 ${f.top1}）`).join('\n')
+    : '（无）';
   return `[witan-v2:phase-5-select]
 你是合议的判定人（decider）。你的任务是收敛，不是再辩论：从以下精修方向中选择其一，
 或在确实无法裁决时明确声明。
@@ -164,11 +168,17 @@ ${blocks}
 异议证据（去标识；引用格式 ev:<方向ID>:<类型>:<编号>，如 ev:d-02:reason:1）：
 ${dissentEvidence}
 
+潜在受保护异议（初投被过滤的方向；其 top-1 票数达到你所选胜者 70% 即必须回应）：
+${filteredList}
+
 规则：
 - 不许把多个方向"和稀泥"合成一个四不像；
 - 如需推翻初投的超级多数方向，仅当精修暴露了初投时不可见的新阻断风险，并书面说明新证据；
 - decision_rationale ≥50字，必须回应被否决方向的最强论点；
-- dissent 数组必须逐项覆盖以下方向 ID（少一项即校验失败）：${requiredDissentIds.join(', ') || '（无）'}；
+- dissent 数组必须覆盖以下两类（少一项即校验失败），且**不得包含你选中的方向**：
+  ① 你未选中的每个候选方向；
+  ② 上方"潜在受保护异议"中 top-1 票数 ≥ 0.7 × 你所选方向 top-1 票数的方向；
+  host 将在你选择后按实际胜者票数精确计算 required 集合并校验覆盖；
 - 每个 dissent 项的 strongest_argument_ref 必须是上方证据中真实存在的引用，
   且必须归属被回应的方向（引用其他方向的论点视为无效），引用须来自其他模型的投票理由，
   不得引用你自己的发言；无投票理由时可回退引用该方向 proposal 的 goal/key_actions 字段（须注明"回退引用"）。

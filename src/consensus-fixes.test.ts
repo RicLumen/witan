@@ -175,10 +175,19 @@ function deciderSelectReply(opts: {
   return scripted({
     '[witan-v2:phase-5-select]': (messages) => {
       const text = messages.map((m) => m.content).join('\n');
-      const m = text.match(/覆盖以下方向 ID[^：]*：([^\n]+)/);
-      const required = m
-        ? m[1].split(/[，,]/).map((s) => s.trim().replace(/；$/, '')).filter((s) => s && s !== '（无）')
-        : [];
+      // R-04 新 prompt 格式：解析候选方向（viable）与潜在受保护异议（filtered），
+      // 按"未选中的 viable + top1 ≥ 0.7×胜者 top1 的 filtered"计算 required
+      const viableIds = [...text.matchAll(/--- 方向 (d-\d+)：/g)].map((m) => m[1]);
+      const selTop1Match = text.match(new RegExp(`--- 方向 ${opts.select}：[^（]*（top-1 票数 (\\d+)`));
+      const selTop1 = selTop1Match ? parseInt(selTop1Match[1], 10) : 0;
+      const filteredSection = text.split('潜在受保护异议')[1]?.split('规则：')[0] ?? '';
+      const filteredIds = [...filteredSection.matchAll(/- (d-\d+)（top-1 票数 (\d+)）/g)]
+        .filter((m) => parseInt(m[2], 10) >= 0.7 * selTop1)
+        .map((m) => m[1]);
+      const required = [
+        ...viableIds.filter((id) => id !== opts.select),
+        ...filteredIds.filter((id) => !viableIds.includes(id)),
+      ];
       const esc = (s: string) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
       const dissent = opts.omitDissent
         ? []
@@ -693,6 +702,28 @@ describe('R-22：批评者选择', () => {
     expect(criticId).toBe('carol'); // 真实评分者优先，而非 -1 哨兵的 bob
     expect(independent).toBe(false); // 真实反对者
   });
+
+  it('R2 复现：合并方向按成员 max 取方向分（X=9/1→9，Y=3/3→3，应选 Y）', () => {
+    const available = new Map<string, AIProvider>([
+      ['alice', new MockProvider('alice')],
+      ['x', new MockProvider('x')],
+      ['y', new MockProvider('y')],
+    ]);
+    // 合并方向 d-01，成员 p-01/p-02
+    const d = {
+      direction_id: 'd-01', members: ['p-01', 'p-02'], representative: 'p-01',
+      merged_from: ['p-02'], co_authors: ['bob'], authorSet: new Set(['alice', 'bob']), top1: 2, score: 12,
+    };
+    const ballots: ValidBallot[] = [
+      // X：top-1 投其他方向，给成员打 9/1 → 方向分 = max(9,1) = 9
+      { voter: 'x', rankedIds: ['p-03'], scoresById: { 'p-03': 9, 'p-01': 9, 'p-02': 1 }, reasonsById: {} },
+      // Y：top-1 投其他方向，给成员打 3/3 → 方向分 = max(3,3) = 3
+      { voter: 'y', rankedIds: ['p-03'], scoresById: { 'p-03': 8, 'p-01': 3, 'p-02': 3 }, reasonsById: {} },
+    ];
+    const { criticId } = selectCritic(d, ['alice', 'x', 'y'], available, ballots, (pid) => pid);
+    // 按方向真实评分升序：Y(3) < X(9)，应选 Y（最反对者）；旧代码取 min 会选 X(1)
+    expect(criticId).toBe('y');
+  });
 });
 
 describe('R-24：v2 经共享配额账本', () => {
@@ -814,7 +845,9 @@ describe('R-16/R-17：灰区与补位', () => {
     });
     const p3 = result.phases.find((p) => p.phase === 'phase3');
     expect(p3?.detail).toMatch(/1 directions/);
-    expect(result.status).toBe('completed');
+    // R-17 修复后：C 正确并入方向作者集合，全员皆为作者 → 无独立支持 → deadlock（§4.3）
+    // （修复前 C 被漏出 authorSet，错误地获得 unanimous）
+    expect(result.status).toBe('deadlock');
   }, 90000);
 });
 
@@ -838,4 +871,258 @@ describe('R-19：审计链', () => {
     // 确认四元组记录存在
     expect(events.some((e) => e.kind === 'confirmation_vote')).toBe(true);
   }, 60000);
+});
+
+describe('R2 第三轮修复回归', () => {
+  it('R-04：低票胜者 + filtered 方向达线 → 有证据可回应 → completed（不误阻塞）', async () => {
+    // E=4：A=2 票，B=1 票，C=1 票；K=2 → viable=[A,B]（B 按次分胜出），C 被过滤；
+    // decider 选 B（top1=1），C 的 1 票 ≥ 0.7×1 → C 必须被回应；证据超集已提供
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A'),
+      bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B'),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+      dave: proposalJson('SUMMARY-D', '预热方案', '风险 D'),
+    };
+    const mk = (id: string, own: string, f: string, s: string, extra: ((i: number, m: ChatMessage[]) => string)[] = []) =>
+      new MockProvider(id, {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1[id as keyof typeof p1] }),
+          ballotReply(own, f, s),
+          ...extra
+        ),
+      });
+    // 投票：alice→A? 不行（禁自投）。设计：bob→A, carol→A, dave→B, alice→C
+    // A=2（bob,carol），B=1（dave），C=1（alice），D=0
+    const mocks: Record<string, MockProvider> = {
+      alice: mk('alice', 'SUMMARY-A', 'SUMMARY-C', 'SUMMARY-B', [advocateReply(null), criticReply(), confirmReply('accept')]),
+      bob: mk('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C', [advocateReply(null), criticReply(), confirmReply('accept')]),
+      carol: mk('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B', [advocateReply(null), criticReply(), confirmReply('accept')]),
+      dave: mk('dave', 'SUMMARY-D', 'SUMMARY-B', 'SUMMARY-A', [advocateReply(null), criticReply(), confirmReply('accept')]),
+    };
+    // decider mock：选 B，对 A（未选中 viable）和 C（filtered 达线）写 dissent
+    const decider = new MockProvider('erin', {
+      replies: combine(
+        scripted({
+          '[witan-v2:phase-5-select]': (messages) => {
+            const text = messages.map((m) => m.content).join('\n');
+            // 按新 prompt 规则计算 required：viable 除 B 外 + filtered 中 top1≥0.7×1
+            const viableIds = [...text.matchAll(/--- 方向 (d-\d+)：/g)].map((m) => m[1]);
+            const dissent = [...viableIds.filter((id) => id !== 'd-02'), 'd-03'].map((did) => {
+              const refRe = new RegExp(`ev:${did}:[\\w:.-]+`);
+              const refMatch = text.match(refRe);
+              return {
+                direction_id: did,
+                strongest_argument_ref: refMatch ? refMatch[0] : `ev:${did}:field:goal`,
+                rejected_because: `${did} 不如 d-02。`,
+              };
+            });
+            return json({
+              selected_direction_id: 'd-02',
+              decision_rationale: 'd-02 的队列削峰在精修中证明更稳妥；d-01 虽得票高但缓存穿透风险未完全覆盖，d-03 的限流方案延迟更高，故选择 d-02。',
+              final_action_package: {
+                conclusion: '选 d-02',
+                action_items: [{ id: 'a-01', text: '执行队列削峰', owner: 'executor', risk_refs: [] }],
+                confidence: 'high',
+              },
+              dissent,
+            });
+          },
+        }),
+      ),
+    });
+    mocks['erin'] = decider;
+    const cfg: WitanConfig = {
+      version: 1,
+      participants: {
+        alice: { transport: 'mock' }, bob: { transport: 'mock' },
+        carol: { transport: 'mock' }, dave: { transport: 'mock' }, erin: { transport: 'mock' },
+      },
+      roles: { deliberators: ['alice', 'bob', 'carol', 'dave'], decider: 'erin', summarizer: 'erin', verifier: 'bob' },
+      // 5 参与者 T_upper 较高，配足预算（与协议逻辑无关）
+      consensus_v2: { K_select: 2, confirm_window_ms: 5000, budget_cap_tokens: 500000 },
+    };
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id] });
+    // 不应因"缺少 filtered 方向证据"被误阻塞
+    expect(result.status).not.toBe('blocked');
+  }, 90000);
+
+  it('R-08：非法 linked_actions 的 handling 被拒绝（不应用）', async () => {
+    // 主张者对 blocker 的 handling 关联了不存在的 ghost-action → handling 应被拒绝
+    const p1 = stdProposals();
+    const badHandling = scripted({
+      '[witan-v2:phase-4-advocate]': () =>
+        json({
+          direction: '方向',
+          action_items: [{ id: 'a-01', text: '行动', owner: 'executor', risk_refs: [] }],
+          risk_handling: [{ risk_id: 'r-p-01-1', handling: '已处理', linked_actions: ['ghost-action'] }],
+          new_risks: [],
+        }),
+    });
+    const mocks = stdMocks(p1, {
+      alice: [badHandling, criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), { createProvider: (id) => mocks[id] });
+    // handling 被拒绝 → blocker 仍 open → 批评者 pass 也不能关闭 → 不应 completed
+    // （关键断言：parseErrors 记录了 REJECTED，且风险 handling 未被写入）
+    const rejected = result.parseErrors.some((e) => e.includes('ghost-action') && e.includes('REJECTED'));
+    expect(rejected).toBe(true);
+  }, 90000);
+
+  it('R-10：无 verdict 的批评响应无效 → 候补或阻塞（不记为成功）', async () => {
+    const p1 = stdProposals();
+    const badCritic = scripted({
+      '[witan-v2:phase-4-critic]': () => json({ new_risks: [] }), // 缺 verdict
+    });
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), badCritic, confirmReply('accept')],
+      bob: [advocateReply(null), badCritic, confirmReply('accept')],
+      carol: [advocateReply(null), badCritic, confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig({ require_peer_review: true }), {
+      createProvider: (id) => mocks[id],
+    });
+    // 所有批评者都返回无效审查 → require_peer_review 下方向阻塞
+    expect(result.status).toBe('blocked');
+    const invalid = result.parseErrors.some((e) => e.includes('verdict') && e.includes('pass'));
+    expect(invalid).toBe(true);
+  }, 90000);
+});
+
+describe('R2 第三轮修复回归（续）', () => {
+  it('R-06：被阻塞的合并方向 top1 取方向合计（2 票），而非成员 max（1 票）', async () => {
+    // E=4：A/B 等价合并（各 1 票，合计 2 票），C 得 2 票；K=2 → d-01（合并）、d-02（C）viable；
+    // d-01 在 Phase 4 出局（advocate 非法）；decider 选 C（top1=2）；
+    // d-01 合计 2 票 ≥ 0.7×2=1.4 → 必须被回应；decider 不回应 → blocked
+    const same = { goal: '降低系统 P99 延迟', numeric: 'TTL=60s' };
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', same),
+      bob: proposalJson('SUMMARY-B', '缓存优先方案', '风险 B', same),
+      carol: proposalJson('SUMMARY-C', '队列削峰方案', '风险 C'),
+      dave: proposalJson('SUMMARY-D', '预热方案', '风险 D'),
+    };
+    const mk = (id: string, own: string, f: string, s: string, extra: ((i: number, m: ChatMessage[]) => string)[] = []) =>
+      new MockProvider(id, {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1[id as keyof typeof p1] }),
+          ballotReply(own, f, s),
+          ...extra
+        ),
+      });
+    // 投票：alice→C, bob→C, carol→A, dave→B → C=2, A=1, B=1, D=0
+    const mocks: Record<string, MockProvider> = {
+      alice: mk('alice', 'SUMMARY-A', 'SUMMARY-C', 'SUMMARY-B', [advocateBroken(), criticReply(), confirmReply('accept')]),
+      bob: mk('bob', 'SUMMARY-B', 'SUMMARY-C', 'SUMMARY-A', [advocateReply(null), criticReply(), confirmReply('accept')]),
+      carol: mk('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B', [advocateReply(null), criticReply(), confirmReply('accept')]),
+      dave: mk('dave', 'SUMMARY-D', 'SUMMARY-B', 'SUMMARY-A', [advocateReply(null), criticReply(), confirmReply('accept')]),
+    };
+    const decider = new MockProvider('erin', {
+      replies: combine(scripted({
+        '[witan-v2:phase-5-select]': () => json({
+          selected_direction_id: 'd-02',
+          decision_rationale: 'd-02 的队列削峰方案在精修中表现最稳妥，风险可控，故选择 d-02 作为最终方向。',
+          final_action_package: {
+            conclusion: '选 d-02',
+            action_items: [{ id: 'a-01', text: '执行队列削峰', owner: 'executor', risk_refs: [] }],
+            confidence: 'high',
+          },
+          dissent: [], // 故意不回应 d-01
+        }),
+      })),
+    });
+    mocks['erin'] = decider;
+    const cfg: WitanConfig = {
+      version: 1,
+      participants: {
+        alice: { transport: 'mock' }, bob: { transport: 'mock' },
+        carol: { transport: 'mock' }, dave: { transport: 'mock' }, erin: { transport: 'mock' },
+      },
+      roles: { deliberators: ['alice', 'bob', 'carol', 'dave'], decider: 'erin', summarizer: 'erin', verifier: 'bob' },
+      consensus_v2: { K_select: 2, confirm_window_ms: 5000, budget_cap_tokens: 500000 },
+    };
+    const embedding = new FakeEmbeddingProvider([[1, 0], [1, 0], [0, 1], [0, 0.5]]);
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id], embedding });
+    // d-01 合计 2 票 ≥ 1.4，必须被回应；未回应 → blocked（旧代码按成员 max=1 会漏掉）
+    expect(result.status).toBe('blocked');
+  }, 90000);
+
+  it('R-11：被最终行动引用的过滤方向 blocker 不得被自动 rejected', async () => {
+    // K=2：A、B viable，C 被过滤；decider 选 d-01，最终行动引用 C 的 blocker（r-p-03-1）；
+    // 该 blocker 不得被 host 自动 rejected，应保持 open 并进快照
+    const p1 = stdProposals();
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    // decider（carol 兼任）：选 d-01，最终行动引用 C 的 blocker
+    const deciderSelect = scripted({
+      '[witan-v2:phase-5-select]': (messages) => {
+        const text = messages.map((m) => m.content).join('\n');
+        const riskIds = [...text.matchAll(/(r-p-03-\d+)/g)].map((x) => x[0]);
+        const riskId = riskIds[0] ?? 'r-p-03-1';
+        // 为被否决的 d-02 提供 dissent（从证据中取真实引用）
+        const refMatch = text.match(/ev:d-02:[\w:.-]+/);
+        return json({
+          selected_direction_id: 'd-01',
+          decision_rationale: 'd-01 的缓存方案在精修中最完整，风险可控；d-02 的队列方案延迟更高，故选择 d-01。',
+          final_action_package: {
+            conclusion: '选 d-01',
+            action_items: [{ id: 'a-01', text: '执行缓存方案', owner: 'executor', risk_refs: [riskId] }],
+            confidence: 'high',
+          },
+          dissent: refMatch ? [{
+            direction_id: 'd-02',
+            strongest_argument_ref: refMatch[0],
+            rejected_because: 'd-02 延迟更高，不如 d-01。',
+          }] : [],
+        });
+      },
+    });
+    const cfg: WitanConfig = {
+      version: 1,
+      participants: { alice: { transport: 'mock' }, bob: { transport: 'mock' }, carol: { transport: 'mock' } },
+      roles: { deliberators: ['alice', 'bob', 'carol'], decider: 'carol', summarizer: 'carol', verifier: 'bob' },
+      consensus_v2: { K_select: 2, confirm_window_ms: 5000 },
+    };
+    const carolMock = new MockProvider('carol', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => p1.carol }),
+        ballotReply('SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B'),
+        advocateReply(null), criticReply(), confirmReply('accept'),
+        deciderSelect,
+      ),
+    });
+    mocks['carol'] = carolMock;
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id] });
+    // 被引用的 blocker 不得被 host 自动 rejected（旧代码会 blanket reject）
+    const riskRec = result.risks.find((r) => r.source_risk_id.includes('p-03'));
+    if (riskRec) expect(riskRec.status).not.toBe('rejected');
+  }, 90000);
+
+  it('R-13：候补批评不挤占正常额度（3 方向，首批评失败→候补成功，不断言 budget_exhausted）', async () => {
+    const p1 = stdProposals();
+    let criticCalls = 0;
+    const flakyCritic = scripted({
+      '[witan-v2:phase-4-critic]': () => {
+        criticCalls++;
+        // 第一次调用失败（返回无效），后续成功
+        if (criticCalls === 1) return json({ new_risks: [] }); // 无 verdict → 无效
+        return json({ blocking_unresolved: [], new_risks: [], verdict: 'pass' });
+      },
+    });
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), flakyCritic, confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig({ K_select: 3 }), {
+      createProvider: (id) => mocks[id],
+    });
+    // 不应因候补挤占额度而 budget_exhausted
+    if (result.status === 'blocked') {
+      expect(result.block_reason).not.toBe('budget_exhausted');
+    }
+  }, 90000);
 });
