@@ -80,7 +80,8 @@ export function validateBallot(raw, ctx) {
             return fail(false);
         }
     }
-    // 弃权：空 ranked + 空 scores
+    // 弃权：空 ranked + 空 scores。R-03：弃权分支同样先做完整票面校验
+    //（reasons 非法同样整票作废），只是不计入 Phase 2 quorum。
     const scoresRaw = b.scores;
     const scoresIsEmpty = scoresRaw === undefined ||
         (typeof scoresRaw === 'object' && scoresRaw !== null && Object.keys(scoresRaw).length === 0);
@@ -88,6 +89,16 @@ export function validateBallot(raw, ctx) {
         if (!scoresIsEmpty) {
             errors.push('abstain ballot must have empty scores');
             return fail(false);
+        }
+        if (b.reasons !== undefined) {
+            if (!b.reasons || typeof b.reasons !== 'object' || Array.isArray(b.reasons)) {
+                errors.push('reasons must be an object');
+                return fail(false);
+            }
+            if (Object.keys(b.reasons).length > 0) {
+                errors.push('abstain ballot must not carry reasons');
+                return fail(false);
+            }
         }
         return {
             ok: true,

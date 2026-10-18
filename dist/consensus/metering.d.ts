@@ -1,0 +1,130 @@
+/**
+ * v2 token 预算与可观测调用适配层（R-01 / §7.3 / R-13 / R-24）。
+ *
+ * 两层预留（§7.3）：
+ *  1. 准入层：发起前按 §7.3 请求清单计算 T_upper = Σ a_j·(I_j+O_j)，
+ *     a_j = 逻辑上限 × (1 + 各层重试)。provider 内部重试（withRetry 默认
+ *     最多 3 次尝试）按因子 3 计入；超 budget_cap_tokens → 零调用直接
+ *     blocked(budget_exhausted)。
+ *  2. 执行层：每次实际尝试单独预留 (input_est + output_cap)，完成后按
+ *     实际（估算）usage 结算，多退少不补——预留不足直接阻断，不发出
+ *     未预留请求。无法取消的在途请求（超时）不结算，全额计入已消费。
+ *
+ * token 估算：estimateTokens = ceil(chars/4) 是启发式（非账单口径），
+ * 对 CJK 偏乐观；上界的保守性来自输出上限 output_cap（协议固定值）
+ * 与重试因子。usage 缺失时按上界计入（§7.3）。
+ *
+ * R-13：Phase 4 修正（fix4/fixReview4）与 Phase 6 修订（revise6/revise6Review）
+ * 使用独立调用类与计数器，不共用。
+ *
+ * R-24：meteredCall 经 QuotaScheduler 做共享配额账本排队/记账。
+ */
+import type { AIProvider } from '../providers/types.js';
+import type { QuotaConfig } from '../deliberation/scheduler.js';
+import { QuotaScheduler } from '../deliberation/scheduler.js';
+import type { AuditLedger } from './audit.js';
+/** token 估算：启发式，非账单口径（见文件头说明）。 */
+export declare const CHARS_PER_TOKEN = 4;
+export declare function estimateTokens(text: string): number;
+/** provider 内部重试因子：withRetry 默认最多 3 次尝试（§7.3 class 14）。 */
+export declare const PROVIDER_RETRY_FACTOR = 3;
+/** 调用类（§7.3 请求清单；R-13 拆分 Phase 4 / Phase 6 修正计数器）。 */
+export type CallClass = 'phase1' | 'phase2' | 'tiebreak' | 'gray' | 'advocate' | 'critic' | 'fix4' | 'fixReview4' | 'substitute' | 'select' | 'authorize' | 'confirm' | 'revise6' | 'revise6Review';
+/**
+ * 协议固定的每类输出 token 上限（R-01"固定输出上限"）。
+ * 超出记入 parseErrors/审计（ providers 不提供输出截断时无法硬截，
+ * 故按上界计费，见 §7.3 "usage 缺失按上界计入"）。
+ */
+export declare const OUTPUT_CAPS: Record<CallClass, number>;
+export interface ClassSpec {
+    cls: CallClass;
+    /** 逻辑调用上限（§7.3 表格；R-13：fix4 与 revise6 等分开）。 */
+    logicalMax: number;
+    /** 该类输入 token 估算（按实际 prompt 模板测量）。 */
+    inputEst: number;
+}
+/** 预算耗尽：内部信号，转为 blocked(budget_exhausted)。 */
+export declare class BudgetExceeded extends Error {
+    readonly detail?: string | undefined;
+    constructor(message: string, detail?: string | undefined);
+}
+/**
+ * Token 预算：准入原子预留 + 每次尝试预留/结算。
+ */
+export declare class TokenBudget {
+    readonly cap: number;
+    private reservedTotal;
+    private consumedTotal;
+    private upperBound;
+    constructor(cap: number);
+    /**
+     * 准入：T_upper = Σ logicalMax × RETRY × (inputEst + outputCap)。
+     * 超 cap → 抛 BudgetExceeded（调用方在任何生成请求前阻断）。
+     * 返回 { upper, nominal } 供结果与审计记录。
+     */
+    admit(specs: ClassSpec[]): {
+        upper: number;
+        nominal: number;
+    };
+    /** 每次实际尝试预留。返回 reservation，调用方必须 settle 或 abandon。 */
+    reserve(cls: CallClass, inputTokens: number): {
+        cls: CallClass;
+        amount: number;
+    };
+    /** 结算：按实际（估算）usage 多退少不补。 */
+    settle(res: {
+        cls: CallClass;
+        amount: number;
+    }, actualTokens: number): void;
+    /** 放弃结算：无法取消的在途请求，全额计入已消费（§7.3）。 */
+    abandon(res: {
+        cls: CallClass;
+        amount: number;
+    }): void;
+    get consumed(): number;
+    get inFlight(): number;
+    get bound(): number;
+}
+/** §7.3 逻辑调用计数硬上限（R-13：各类独立计数器）。 */
+export declare class CallBudget {
+    private readonly caps;
+    private counts;
+    constructor(caps: Record<CallClass, number>);
+    consume(cls: CallClass): void;
+    count(cls: CallClass): number;
+    get total(): number;
+}
+/** 每次实际尝试的 usage 记录（R-01 可观测）。 */
+export interface AttemptUsage {
+    cls: CallClass;
+    provider: string;
+    inputTokens: number;
+    outputTokens: number;
+    /** 预留的上界（input + outputCap）。 */
+    reserved: number;
+    /** 实际结算（估算）。 */
+    settled: number;
+    ok: boolean;
+    /** 超时后迟到到达（不改变结果，只审计）。 */
+    late?: boolean;
+    note?: string;
+}
+/** meteredCall 需要的最小运行上下文（避免循环导入）。 */
+export interface MeteringCtx {
+    calls: CallBudget;
+    tokens: TokenBudget;
+    usage: AttemptUsage[];
+    audit: AuditLedger;
+    parseErrors: string[];
+    quotaOf?: (providerId: string) => QuotaConfig | undefined;
+}
+/**
+ * 可观测调用适配层（R-01）：逻辑计数 + token 两层预留 + usage 记录 +
+ * 共享配额账本（R-24）+ 超时处理。返回模型文本；失败返回 null（调用方
+ * 按阶段语义处理：excluded / invalid / 缺席）。
+ */
+export declare function meteredCall(mctx: MeteringCtx, cls: CallClass, providerId: string, provider: AIProvider, prompt: string, what: string, opts?: {
+    scheduler?: QuotaScheduler;
+    timeoutMs?: number;
+}): Promise<string | null>;
+export { QuotaScheduler };

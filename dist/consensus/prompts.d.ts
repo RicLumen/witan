@@ -23,22 +23,40 @@ export declare function ADVOCATE_PROMPT(topic: string, direction: string, propos
 export declare function CRITIC_PROMPT(topic: string, direction: string, draftActions: string, riskLedger: string, independent: boolean): string;
 /** Phase 4 修正：主张者修订。 */
 export declare function FIX_PROMPT(topic: string, direction: string, criticVerdict: string): string;
-/** Phase 5 decider 选择（M>1）。 */
+/** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求。 */
 export declare function DECIDER_SELECT_PROMPT(topic: string, directions: {
     id: string;
     direction: string;
     actions: string;
     top1: number;
     score: number;
-}[], dissentEvidence: string): string;
+}[], dissentEvidence: string, requiredDissentIds: string[]): string;
 /** Phase 5 平票子步骤：decider 在平票集合内排序。 */
 export declare function TIEBREAK_PROMPT(topic: string, tiedIds: string[]): string;
-/** Phase 3 灰区裁决（批量）：pair_id -> verdict。 */
-export declare function GRAY_ZONE_PROMPT(pairs: {
+/** 灰区裁决材料：去标识的完整结构字段 + 风险集合（R-16：无静默截断）。 */
+export interface GrayPairMaterial {
     pairId: string;
-    aText: string;
-    bText: string;
-}[]): string;
+    a: {
+        directionId: string;
+        goal: string;
+        constraints: string[];
+        keyActions: string[];
+        numericConditions: string[];
+        blockers: string[];
+        text: string;
+    };
+    b: {
+        directionId: string;
+        goal: string;
+        constraints: string[];
+        keyActions: string[];
+        numericConditions: string[];
+        blockers: string[];
+        text: string;
+    };
+}
+/** Phase 3 灰区裁决（批量）：pair_id -> verdict + 差异/等价依据（R-16）。 */
+export declare function GRAY_ZONE_PROMPT(pairs: GrayPairMaterial[]): string;
 /** Phase 6 最终确认。 */
 export declare function CONFIRM_PROMPT(topic: string, packageText: string, materialHash: string, risks: string): string;
 /** Phase 6 decider 授权（低于阈值时，整场最多 1 次）。 */

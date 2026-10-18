@@ -1,6 +1,9 @@
 /** 默认：保守 stub，恒返回 null → Phase 3 跳过去重合并。 */
 export class NullEmbeddingProvider {
     name = 'null';
+    describe() {
+        return { model: '', maxInputChars: 0, truncation: 'none' };
+    }
     async embed(_texts) {
         return null;
     }
@@ -11,9 +14,14 @@ export class NullEmbeddingProvider {
  */
 export class FakeEmbeddingProvider {
     vectors;
+    spec;
     name = 'fake';
-    constructor(vectors) {
+    constructor(vectors, spec = { model: 'fake-test-v1', maxInputChars: 8000, truncation: 'head' }) {
         this.vectors = vectors;
+        this.spec = spec;
+    }
+    describe() {
+        return this.spec;
     }
     async embed(texts) {
         if (texts.length > this.vectors.length)

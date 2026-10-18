@@ -4,7 +4,43 @@
  * 逐字对应 docs/consensus-v2.md：§5 各阶段 JSON Schema、§9 配置项、
  * §3 运行状态模型。模型产出与 host 信封分离（§10）：模型只产出数据字段，
  * proposal_id / direction_id / material_hash 等一律由 host 附加。
+ *
+ * R-25：result-v2 是以 status 判别的 union（completed / blocked / deadlock），
+ * 互斥字段由类型 + 构造器共同约束，禁止用宽泛 Partial 覆盖终态。
  */
+/** 构造 completed：运行时校验互斥字段（类型之外的第二道锁）。 */
+export function completedResult(init) {
+    if (!init.action_items || init.action_items.length === 0) {
+        throw new Error('completedResult: action_items must be non-empty (§3 completed 定义)');
+    }
+    if (!init.material_hash)
+        throw new Error('completedResult: material_hash required');
+    if (!init.selected_direction_id)
+        throw new Error('completedResult: selected_direction_id required');
+    return { protocol_version: 'witan-consensus/v2', status: 'completed', ...init };
+}
+export function blockedResult(init) {
+    if (!init.block_reason)
+        throw new Error('blockedResult: block_reason required');
+    return {
+        protocol_version: 'witan-consensus/v2',
+        status: 'blocked',
+        consensus_level: null,
+        action_items: [],
+        ...init,
+    };
+}
+export function deadlockResult(init) {
+    if (!init.block_reason)
+        throw new Error('deadlockResult: block_reason required');
+    return {
+        protocol_version: 'witan-consensus/v2',
+        status: 'deadlock',
+        consensus_level: null,
+        action_items: [],
+        ...init,
+    };
+}
 /** §9 默认值（文档字面）。 */
 export const DEFAULT_CONSENSUS_V2 = {
     k_top: 2,
@@ -28,40 +64,71 @@ export const DEFAULT_CONSENSUS_V2 = {
 export function resolveConsensusV2Config(cfg) {
     return { ...DEFAULT_CONSENSUS_V2, ...(cfg ?? {}) };
 }
-/** 配置合法性校验（范围错误直接抛错）。 */
-export function validateConsensusV2Config(cfg) {
-    const num = (v, name, min, max) => {
-        if (v === undefined)
-            return;
-        if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
-            throw new Error(`consensus_v2.${name} must be a number in [${min}, ${max}], got ${v}`);
-        }
-    };
-    const int = (v, name, min, max) => {
-        if (v === undefined)
-            return;
-        if (!Number.isInteger(v) || v < min || v > max) {
-            throw new Error(`consensus_v2.${name} must be an integer in [${min}, ${max}], got ${v}`);
-        }
-    };
-    int(cfg.k_top, 'k_top', 1, 10);
-    int(cfg.K_select, 'K_select', 1, 10);
-    int(cfg.quorum_min, 'quorum_min', 2, 100);
-    num(cfg.dedup_tau_auto, 'dedup_tau_auto', 0, 1);
-    num(cfg.dedup_tau_low, 'dedup_tau_low', 0, 1);
-    if (cfg.dedup_tau_auto !== undefined &&
-        cfg.dedup_tau_low !== undefined &&
-        cfg.dedup_tau_low > cfg.dedup_tau_auto) {
-        throw new Error('consensus_v2.dedup_tau_low must not exceed dedup_tau_auto');
+/**
+ * 配置合法性校验（R-23）。
+ * 顺序：先校验原始字段类型（防 YAML 字符串 "false" 等），再合并默认值，
+ * 最后对 resolved 配置做交叉字段与范围检查。所有入口（CLI/MCP/直接调用）
+ * 共用同一校验。
+ */
+export function validateConsensusV2Config(raw) {
+    if (raw === undefined)
+        return;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('consensus_v2 must be an object');
     }
-    int(cfg.refine_rounds, 'refine_rounds', 1, 2);
-    int(cfg.confirm_revote_max, 'confirm_revote_max', 0, 5);
-    int(cfg.confirm_window_ms, 'confirm_window_ms', 1000, 3600000);
-    int(cfg.max_pairs, 'max_pairs', 1, 1000);
-    if (cfg.risk_accept_authority !== undefined && !['decider', 'user'].includes(cfg.risk_accept_authority)) {
+    const cfg = raw;
+    // 1) 原始类型校验
+    const numFields = [
+        'k_top', 'K_select', 'quorum_min', 'dedup_tau_auto', 'dedup_tau_low',
+        'refine_rounds', 'confirm_revote_max', 'confirm_window_ms', 'max_pairs',
+        'budget_cap_tokens',
+    ];
+    for (const f of numFields) {
+        const v = cfg[f];
+        if (v !== undefined && typeof v !== 'number') {
+            throw new Error(`consensus_v2.${f} must be a number, got ${typeof v} (${String(v).slice(0, 40)})`);
+        }
+    }
+    for (const f of ['dedup_strict', 'require_peer_review', 'gray_zone_batch']) {
+        const v = cfg[f];
+        if (v !== undefined && typeof v !== 'boolean') {
+            throw new Error(`consensus_v2.${f} must be a boolean, got ${typeof v} (${String(v).slice(0, 40)})`);
+        }
+    }
+    if (cfg.dedup_model !== undefined && typeof cfg.dedup_model !== 'string') {
+        throw new Error(`consensus_v2.dedup_model must be a string, got ${typeof cfg.dedup_model}`);
+    }
+    if (cfg.risk_accept_authority !== undefined &&
+        cfg.risk_accept_authority !== 'decider' &&
+        cfg.risk_accept_authority !== 'user') {
         throw new Error(`consensus_v2.risk_accept_authority must be decider|user, got ${cfg.risk_accept_authority}`);
     }
     if (cfg.weights !== undefined && cfg.weights !== 'equal') {
         throw new Error(`consensus_v2.weights must be "equal", got ${cfg.weights}`);
     }
+    // 2) 合并默认值后做范围 + 交叉校验（覆盖"只配一半"的倒置组合）
+    const r = resolveConsensusV2Config(cfg);
+    const int = (v, name, min, max) => {
+        if (!Number.isInteger(v) || v < min || v > max) {
+            throw new Error(`consensus_v2.${name} must be an integer in [${min}, ${max}], got ${v}`);
+        }
+    };
+    const num = (v, name, min, max) => {
+        if (!Number.isFinite(v) || v < min || v > max) {
+            throw new Error(`consensus_v2.${name} must be a number in [${min}, ${max}], got ${v}`);
+        }
+    };
+    int(r.k_top, 'k_top', 1, 10);
+    int(r.K_select, 'K_select', 1, 10);
+    int(r.quorum_min, 'quorum_min', 2, 100);
+    num(r.dedup_tau_auto, 'dedup_tau_auto', 0, 1);
+    num(r.dedup_tau_low, 'dedup_tau_low', 0, 1);
+    if (r.dedup_tau_low > r.dedup_tau_auto) {
+        throw new Error(`consensus_v2.dedup_tau_low (${r.dedup_tau_low}) must not exceed dedup_tau_auto (${r.dedup_tau_auto})`);
+    }
+    int(r.refine_rounds, 'refine_rounds', 1, 2);
+    int(r.confirm_revote_max, 'confirm_revote_max', 0, 5);
+    int(r.confirm_window_ms, 'confirm_window_ms', 1000, 3600000);
+    int(r.max_pairs, 'max_pairs', 1, 1000);
+    int(r.budget_cap_tokens, 'budget_cap_tokens', 1, Number.MAX_SAFE_INTEGER);
 }

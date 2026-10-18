@@ -145,15 +145,20 @@ export class JobManager {
             validateConfig(config);
             const topic = buildTopic(args);
             if (args.protocol === 'v2') {
-                const { deliberateV2, consensusToDeliberationResult } = await import('../consensus/protocol.js');
-                const v2 = await deliberateV2(topic, config, { onEvent: push });
+                const { deliberateV2 } = await import('../consensus/protocol.js');
+                // R-24：v2 走与 v1 同一共享配额账本（rpm/rpd 跨 job 统一记账）
+                const v2 = await deliberateV2(topic, config, {
+                    onEvent: push,
+                    scheduler: new QuotaScheduler(200, this.ledger),
+                });
                 clearTimeout(budgetTimer);
-                const result = consensusToDeliberationResult(v2, topic, config.roles.decider);
-                job.result = result;
+                // R-20：保存原生 v2 结果（带 protocol_version 判别），不丢共识等级/哈希/确认/审计
+                job.resultV2 = v2;
+                job.protocol = 'v2';
                 job.finishedAt = new Date().toISOString();
-                job.status = result.status === 'completed' ? 'completed'
-                    : result.status === 'blocked' ? 'blocked' : 'partial';
-                push(`finished: ${job.status} (protocol v2, consensus_level=${v2.consensus_level ?? 'none'})`);
+                job.status = v2.status === 'completed' ? 'completed'
+                    : v2.status === 'blocked' ? 'blocked' : 'partial'; // job 层 rollup；原生状态在 v2_result
+                push(`finished: ${job.status} (protocol v2, status=${v2.status}, consensus_level=${v2.consensus_level ?? 'none'})`);
                 return;
             }
             config.deliberation = {
@@ -208,11 +213,24 @@ export function jobToResult(job) {
     };
     if (job.error)
         return { ...base, error: job.error };
+    // R-20：v2 返回原生 result-v2（带 protocol_version 判别）；v1 形状保持原样
+    if (job.resultV2) {
+        const v2 = job.resultV2;
+        return {
+            ...base,
+            protocol: 'v2',
+            protocol_version: v2.protocol_version,
+            status_v2: v2.status,
+            consensus_level: v2.consensus_level,
+            v2_result: v2,
+        };
+    }
     const r = job.result;
     if (!r)
         return base;
     return {
         ...base,
+        protocol: 'v1',
         topic: r.topic,
         conclusion: r.decision.conclusion || null,
         confidence: r.decision.confidence,
