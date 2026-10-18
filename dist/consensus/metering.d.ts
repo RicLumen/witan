@@ -29,7 +29,7 @@ export declare function estimateTokens(text: string): number;
 /** provider 内部重试因子：withRetry 默认最多 3 次尝试（§7.3 class 14）。 */
 export declare const PROVIDER_RETRY_FACTOR = 3;
 /** 调用类（§7.3 请求清单；R-13 拆分 Phase 4 / Phase 6 修正计数器）。 */
-export type CallClass = 'phase1' | 'phase2' | 'tiebreak' | 'gray' | 'advocate' | 'critic' | 'fix4' | 'fixReview4' | 'substitute' | 'select' | 'authorize' | 'confirm' | 'revise6' | 'revise6Review';
+export type CallClass = 'phase1' | 'phase2' | 'tiebreak' | 'gray' | 'advocate' | 'critic' | 'fix4' | 'fixReview4' | 'substitute' | 'select' | 'authorize' | 'riskDisposition' | 'confirm' | 'revise6' | 'revise6Review';
 /**
  * 协议固定的每类输出 token 上限（R-01"固定输出上限"）。
  * 超出记入 parseErrors/审计（ providers 不提供输出截断时无法硬截，

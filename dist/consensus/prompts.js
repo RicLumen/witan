@@ -119,6 +119,30 @@ ${criticVerdict}
 要求：输出修订后的完整行动草案 JSON（同 advocate 格式，放在 \`\`\`json 代码块中）。
 只输出 JSON 代码块。`;
 }
+/** 有界风险处置：完整风险文本、共享约束与当前行动均为待评估材料。 */
+export function RISK_DISPOSITION_PROMPT(topic, material, risks, mayAccept) {
+    return `[witan-v2:risk-disposition]
+请对当前非执行草案中的 open 阻断风险给出书面处置。批准前不可执行。
+议题及共享约束：${topic}
+
+当前方向、来源条件与完整行动草案：
+${material}
+
+待处置风险（完整正文及已有处理证据）：
+${risks}
+
+规则：
+- 未入选、缺少 risk_refs、risk_key 不同均不是不适用证据。必须结合完整风险文本、共享约束和当前行动判断。
+- rejected 只适用于已明确证明不影响当前行动的风险，reason 和 evidence 必须写明适用范围及不适用依据；已被行动引用或与本方向风险同 key 的风险不得以不适用为由拒绝。
+- ${mayAccept ? '你具有书面接受权限，可用 accepted 批准带风险执行，必须说明理由。' : '你没有接受风险的权限，不得输出 accepted。'}
+- 无法证明不适用且没有合法批准时，保留 open，省略该项。不得用 pass 或空泛的“已处理”关闭风险。
+- 不得改变行动；本次处置只对所示草案版本有效。
+
+仅输出 JSON 代码块：
+\`\`\`json
+{"risk_decisions":[{"risk_id":"风险ID","decision":"accepted|rejected","reason":"书面理由","evidence":"rejected 必填的不适用证据"}]}
+\`\`\``;
+}
 /** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求；
  * 不要求为胜者写 dissent；filtered 阈值按实际胜者票数由 host 在选择后精确计算。 */
 export function DECIDER_SELECT_PROMPT(topic, directions, dissentEvidence, filteredCandidates) {
@@ -167,7 +191,7 @@ ${filteredList}
   "dissent": [
     {"direction_id": "d-02", "strongest_argument_ref": "ev:d-02:reason:1", "rejected_because": "回应其最强论点的处置理由"}
   ],
-  "risk_decisions": [{"risk_id": "风险ID", "decision": "accepted|rejected", "reason": "书面理由"}],
+  "risk_decisions": [{"risk_id": "风险ID", "decision": "accepted|rejected", "reason": "书面理由", "evidence": "rejected 必填的明确不适用证据"}],
   "undecidable": false,
   "undecidable_reason": "仅当无法裁决时填写"
 }

@@ -43,6 +43,11 @@ export interface RiskRecord {
     status: RiskStatus;
     handling?: string;
     linked_actions?: string[];
+    /** 处理证据与独立复核只对绑定的行动草案有效。 */
+    handling_draft_hash?: string;
+    review_draft_hash?: string;
+    decision_draft_hash?: string;
+    decision_reason?: string;
     actor?: string;
     decided_by?: string;
     origin: string;
@@ -55,6 +60,13 @@ export interface RiskHandlingInput {
     risk_id: string;
     handling: string;
     linked_actions?: string[];
+}
+/** 书面风险处置；rejected 还须提供明确的不适用证据。 */
+export interface RiskDecisionInput {
+    risk_id: string;
+    decision: 'accepted' | 'rejected';
+    reason: string;
+    evidence?: string;
 }
 /** Phase 2 投票动作（ballot-v1）。ranked/scores 用匿名标签，host 负责映射。 */
 export interface BallotV1 {
@@ -134,11 +146,7 @@ export interface DeciderSelectOutput {
      * 风险处置（R-11）：仅当 risk_accept_authority=decider 时 accepted 生效；
      * rejected 须附理由。host 逐项校验后应用。
      */
-    risk_decisions?: {
-        risk_id?: string;
-        decision?: 'accepted' | 'rejected';
-        reason?: string;
-    }[];
+    risk_decisions?: RiskDecisionInput[];
 }
 /** 运行状态（§3）。 */
 export type ConsensusStatus = 'completed' | 'blocked' | 'deadlock';

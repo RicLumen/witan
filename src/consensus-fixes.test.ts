@@ -10,7 +10,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { validateBallot, type BallotContext } from './consensus/host.js';
-import { deliberateV2, selectCritic, consensusToDeliberationResult } from './consensus/protocol.js';
+import { deliberateV2, selectCritic, consensusToDeliberationResult, type ConsensusOptions } from './consensus/protocol.js';
 import { validateConsensusV2Config, completedResult, blockedResult } from './consensus/types.js';
 import { FakeEmbeddingProvider } from './consensus/embedding.js';
 import { MockProvider } from './providers/mock.js';
@@ -18,7 +18,7 @@ import type { AIProvider, ChatMessage } from './providers/types.js';
 import type { WitanConfig } from './config/types.js';
 import { QuotaScheduler } from './deliberation/scheduler.js';
 import { JobManager, jobToResult } from './mcp/jobs.js';
-import type { ValidBallot } from './consensus/types.js';
+import type { ValidBallot, ProposalV1, RiskDecisionInput } from './consensus/types.js';
 
 const json = (v: unknown) => '```json\n' + JSON.stringify(v) + '\n```';
 
@@ -457,7 +457,7 @@ describe('R-10：批评者失败', () => {
 });
 
 describe('R-11：非入选方向风险处置', () => {
-  it('被过滤方向的 blocker 不污染整场（host 附理由 rejected）', async () => {
+  it('方向专属 blocker 经书面不适用证据 rejected，不阻塞选定方向', async () => {
     const p1 = {
       alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A'),
       bob: proposalJson('SUMMARY-B', '队列削峰方案', '只影响 B 方案的阻断问题', { severity: 'blocker' }),
@@ -466,15 +466,20 @@ describe('R-11：非入选方向风险处置', () => {
     const mocks = stdMocks(p1, {
       alice: [advocateReply(null), criticReply(), confirmReply('accept')],
       bob: [advocateReply(null), criticReply(), confirmReply('accept')],
-      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept'), scripted({
+        '[witan-v2:risk-disposition]': () => json({ risk_decisions: [{
+          risk_id: 'r-p-02-1', decision: 'rejected', reason: '风险限定为 B 方案，选定缓存方案不涉及 B。',
+          evidence: '风险全文明确只影响 B，当前 a-01 仅部署网关本地缓存，共享约束不要求执行 B 的组件。',
+        }] }),
+      })],
     });
     const result = await deliberateV2('topic', baseConfig(), {
       createProvider: (id) => mocks[id],
     });
     expect(result.status).toBe('completed');
     const rec = result.risks.find((r) => r.source_risk_id === 'r-p-02-1');
-    expect(rec?.status).toBe('rejected'); // host 处置，附理由
-    expect(rec?.decided_by).toBe('host');
+    expect(rec?.status).toBe('rejected');
+    expect(rec?.decided_by).toBe('carol');
   }, 60000);
 });
 
@@ -1125,4 +1130,333 @@ describe('R2 第三轮修复回归（续）', () => {
       expect(result.block_reason).not.toBe('budget_exhausted');
     }
   }, 90000);
+});
+
+/** 第三轮 P1 的端到端复现：所有引用均从实际 prompt 取出。 */
+describe('R3：四个 P1 的状态与终态回归', () => {
+  const voters = ['alice', 'bob', 'carol', 'dave', 'erin'];
+  const action = (id = 'a-01', text = '访问共用数据库并部署缓存', risk_refs: string[] = []) =>
+    ({ id, text, owner: 'executor', risk_refs });
+  const handling = (risk_id: string, linked_actions: unknown = ['a-01']) =>
+    ({ risk_id, handling: '部署独立保护并验证数据库恢复', linked_actions });
+  const draft = (risk_handling: unknown[] = [], action_items = [action()]) =>
+    ({ direction: '精修方向', action_items, risk_handling, new_risks: [] });
+  const pass = { verdict: 'pass', blocking_unresolved: [], new_risks: [] };
+  const proposal = (i: number, key_risks: ProposalV1['key_risks'] = [{ text: `普通风险${i}`, severity: 'major' }]): ProposalV1 => ({
+    direction: `方向${i + 1}`, proposal: `方向${i + 1}访问共用数据库的完整方案。`,
+    goal: '降低 P99 延迟', constraints: ['共用数据库必须在线'], key_actions: ['访问数据库', '部署缓存'],
+    numeric_conditions: ['TTL=60s'], applies_when: '数据库在线', not_applies_when: '数据库宕机',
+    confidence: 'high', key_risks, summary: `TAG-${i}摘要`,
+  });
+  type Call = { id: string; i: number; marker: string; prompt: string; count: number; messages: ChatMessage[] };
+  async function runCase(opts: {
+    n?: number;
+    prefs?: number[][];
+    proposals?: ProposalV1[];
+    config?: Record<string, unknown>;
+    reply?: (call: Call) => unknown;
+    options?: Partial<ConsensusOptions>;
+  } = {}) {
+    const n = opts.n ?? 3;
+    const prefs = opts.prefs ?? [[1, 2], [0, 2], [0, 1]];
+    const props = opts.proposals ?? Array.from({ length: n }, (_, i) => proposal(i));
+    const trace: Call[] = [];
+    const counts = new Map<string, number>();
+    const mocks: Record<string, MockProvider> = {};
+    for (const [i, id] of [...voters.slice(0, n), 'decider'].entries()) {
+      mocks[id] = new MockProvider(id, { replies: (_idx, messages) => {
+        const prompt = messages.map((m) => m.content).join('\n');
+        const marker = prompt.match(/\[witan-v2:([^\]]+)\]/)?.[1] ?? '';
+        const key = `${id}:${marker}`;
+        const count = (counts.get(key) ?? 0) + 1;
+        counts.set(key, count);
+        const call = { id, i, marker, prompt, count, messages };
+        trace.push(call);
+        let response = opts.reply?.(call);
+        if (response === undefined) {
+          if (marker === 'phase-1-proposal') response = props[i];
+          else if (marker === 'phase-2-ballot') {
+            const parts = prompt.split(/--- 方案 (\S+) ---/);
+            const labels = prefs[i].map((p) => {
+              for (let j = 1; j + 1 < parts.length; j += 2) {
+                if (parts[j + 1].includes(`TAG-${p}摘要`)) return parts[j];
+              }
+              throw new Error(`missing ballot label ${p}`);
+            });
+            response = {
+              ranked: labels, scores: Object.fromEntries(labels.map((l, j) => [l, 9 - j * 2])),
+              reasons: Object.fromEntries(labels.map((l) => [l, '独立论点：该方向满足目标'])),
+            };
+          } else if (marker === 'phase-4-advocate' || marker === 'phase-4-fix') response = draft();
+          else if (marker === 'phase-4-critic') response = pass;
+          else if (marker === 'risk-disposition') response = { risk_decisions: [] };
+          else if (marker === 'phase-5-select') response = deciderSelectReply({
+            select: 'd-01', rationale: '当前方向在初投及独立审查中具有充分支持，行动明确且约束可核验；其他方向的最强论点已经逐项评估，其成本和延迟不足以改变选择。',
+          })(0, messages);
+          else if (marker === 'phase-6-confirm') response = { vote: 'accept', risk_refs: [], new_risks: [] };
+          else throw new Error(`unexpected prompt ${marker}`);
+        }
+        return typeof response === 'string' ? response : json(response);
+      } });
+    }
+    const result = await deliberateV2('所有方向共用同一个数据库；数据库必须在线才能执行任何行动。', {
+      version: 1,
+      participants: Object.fromEntries(Object.keys(mocks).map((id) => [id, { transport: 'mock' }])),
+      roles: { deliberators: voters.slice(0, n), decider: 'decider', summarizer: 'decider', verifier: 'bob' },
+      consensus_v2: { K_select: 1, confirm_window_ms: 5000, budget_cap_tokens: 1000000, ...opts.config },
+    }, { ...opts.options, createProvider: (id) => mocks[id] });
+    return { result, trace };
+  }
+  const blockerProposals = () => [proposal(0, [{ text: '缓存穿透导致数据库过载', severity: 'blocker' }]), proposal(1), proposal(2)];
+  const expectOpenBlocked = (result: Awaited<ReturnType<typeof deliberateV2>>, rid: string) => {
+    expect(result.status, result.conclusion).toBe('blocked');
+    expect(result.action_items).toEqual([]);
+    expect(result.consensus_level).toBeNull();
+    expect(result.risks.find((r) => r.source_risk_id === rid)?.status).toBe('open');
+    expect(result.audit.events.some((e) => e.kind === 'risk_transition' && e.data.risk_id === rid && e.data.to === 'mitigated')).toBe(false);
+  };
+
+  it.each([false, true])('R-04：E=5、3/1/1 票，补齐初投落选 B 的真实引用=%s', async (includeB) => {
+    const { result, trace } = await runCase({
+      n: 5, prefs: [[2, 1], [0, 2], [0, 1], [0, 2], [1, 2]], config: { K_select: 2 },
+      reply: ({ marker, messages }) => {
+        if (marker !== 'phase-5-select') return undefined;
+        const text = deciderSelectReply({
+          select: 'd-02', rationale: 'C 方向精修后的延迟和实施代价更低，能够满足共享约束；A 的缓存设计与 B 的队列方案均已逐项比较，故采用 C 方向并回应其他方向的最强论点。',
+        })(0, messages);
+        const raw = JSON.parse(text.slice('```json\n'.length, -'\n```'.length));
+        if (!includeB) raw.dissent = raw.dissent.filter((d: { direction_id: string }) => d.direction_id !== 'd-03');
+        return raw;
+      },
+    });
+    const prompt = trace.find((c) => c.marker === 'phase-5-select')!.prompt;
+    expect(prompt).toContain('ev:d-03:reason:');
+    expect(prompt).toContain('- d-03（top-1 票数 1）');
+    const built = result.audit.events.filter((e) => e.kind === 'direction_built');
+    expect(built.map((e) => e.data.members)).toEqual([['p-01'], ['p-03']]);
+    expect(trace.filter((c) => c.marker === 'phase-4-advocate')).toHaveLength(2);
+    const required = result.audit.events.find((e) => e.kind === 'required_dissent_ids')!.data.required;
+    expect(required).toEqual(['d-01', 'd-03']);
+    if (includeB) {
+      expect(result.status, result.conclusion).toBe('completed');
+      expect(result.consensus_level).toBe('unanimous');
+      expect(result.dissent.map((d) => d.direction_id)).toEqual(['d-01', 'd-03']);
+      for (const d of result.dissent) expect(prompt).toContain(d.strongest_argument_ref);
+    } else {
+      expect(result.status).toBe('blocked');
+      if (result.status === 'blocked') expect(result.block_reason).toBe('validation_failed');
+      expect(result.conclusion).toContain('d-03');
+      expect(result.action_items).toEqual([]);
+    }
+  });
+
+  it.each(['deleted', 'changed'])('R-08：旧 a-02 被 %s，非法新 handling 不能借旧证据关闭风险', async (change) => {
+    const rid = 'r-p-01-1';
+    const { result, trace } = await runCase({ proposals: blockerProposals(), reply: ({ marker, count }) => {
+      if (marker === 'phase-4-advocate') return draft([handling(rid, ['a-02'])], [action(), action('a-02', '部署穿透保护')]);
+      if (marker === 'phase-4-fix') return draft([handling(rid, ['ghost-action'])], [action(), ...(change === 'changed' ? [action('a-02', '删除保护并跳过验证')] : [])]);
+      if (marker === 'phase-4-critic') return count === 1 ? { ...pass, verdict: 'needs_fix', blocking_unresolved: [rid] } : pass;
+    } });
+    expectOpenBlocked(result, rid);
+    expect(result.risks.find((r) => r.source_risk_id === rid)?.handling).toBeUndefined();
+    expect(result.risks.find((r) => r.source_risk_id === rid)?.linked_actions).toBeUndefined();
+    expect(trace.filter((c) => c.marker === 'phase-4-critic')[1].prompt).toContain('（无有效处理）');
+  });
+
+  it.each([[123], { action: 'a-01' }, ['a-01', 123], ['a-01', 'ghost-action'], null].map((linked) => ({ linked })))('R-08：linked_actions=%j 整项拒绝', async ({ linked }) => {
+    const rid = 'r-p-01-1';
+    const { result } = await runCase({ proposals: blockerProposals(), reply: ({ marker }) => {
+      if (marker === 'phase-4-advocate' || marker === 'phase-4-fix') return draft([handling(rid, linked)]);
+    } });
+    expectOpenBlocked(result, rid);
+    expect(result.risks.find((r) => r.source_risk_id === rid)?.handling).toBeUndefined();
+  });
+
+  it.each(['assembly', 'revision'])('R-08：%s 改动已缓解风险的行动时，旧复核失效并恢复 open', async (stage) => {
+    const rid = 'r-p-01-1';
+    const { result } = await runCase({ proposals: blockerProposals(), config: { K_select: stage === 'assembly' ? 2 : 1 }, reply: ({ marker, i, id, count, prompt }) => {
+      if (marker === 'phase-4-advocate' && i === 0) return draft([handling(rid, ['a-02'])], [action(), action('a-02', '部署穿透保护')]);
+      if (stage === 'revision' && marker === 'phase-6-confirm' && id === 'bob' && count === 1) return {
+        vote: 'reject', risk_refs: [], new_risks: [{ text: '需要新修订的 blocker', severity: 'blocker' }],
+      };
+      if (marker === 'phase-4-fix') {
+        const newId = prompt.match(/r-confirmation-r1-n\d+/)![0];
+        return draft([handling(newId)], [action('a-01', '修复新问题但删除穿透保护', [newId])]);
+      }
+    } });
+    expect(result.status, result.conclusion).toBe('blocked');
+    expect(result.action_items).toEqual([]);
+    const rec = result.risks.find((r) => r.source_risk_id === rid)!;
+    expect(rec.status).toBe('open');
+    expect(rec.handling).toBeUndefined();
+    expect(rec.review_draft_hash).toBeUndefined();
+    const transitions = result.audit.events.filter((e) => e.kind === 'risk_transition' && e.data.risk_id === rid);
+    expect(transitions.map((e) => e.data.to)).toEqual(['mitigated', 'open']);
+  });
+
+  it.each(['r-ghost', 'r-p-02-1', 'r-p-01-2'])('R-10：初审 unresolved=%s 不存在/越界/非 blocker，整份审查无效', async (invalidId) => {
+    const props = blockerProposals();
+    props[0].key_risks.push({ text: '非阻断观察项', severity: 'major' });
+    props[1].key_risks = [{ text: '仅其他方向的 blocker', severity: 'blocker' }];
+    const { result, trace } = await runCase({ proposals: props, config: { require_peer_review: true }, reply: ({ marker }) => {
+      if (marker === 'phase-4-advocate') return draft([handling('r-p-01-1')]);
+      if (marker === 'phase-4-critic') return { verdict: 'pass', blocking_unresolved: [invalidId], new_risks: [{ text: '非法审查不得登记此风险', severity: 'blocker' }] };
+    } });
+    expectOpenBlocked(result, 'r-p-01-1');
+    expect(result.audit.events.filter((e) => e.kind === 'risk_review')).toHaveLength(0);
+    expect(result.risks.some((r) => r.text === '非法审查不得登记此风险')).toBe(false);
+    expect(trace.filter((c) => c.marker === 'phase-4-critic')).toHaveLength(2);
+    expect(JSON.stringify(result.audit.events.find((e) => e.kind === 'phase4_viable')!.data)).not.toContain('"peer_review":"ok"');
+  });
+
+  it('R-10：修正复核的 ghost 引用不能关闭真实 blocker 或登记新风险', async () => {
+    let reviews = 0;
+    const rid = 'r-p-01-1';
+    const { result, trace } = await runCase({ proposals: blockerProposals(), config: { require_peer_review: true }, reply: ({ marker }) => {
+      if (marker === 'phase-4-advocate' || marker === 'phase-4-fix') return draft([handling(rid)]);
+      if (marker === 'phase-4-critic') return ++reviews === 1
+        ? { ...pass, verdict: 'needs_fix', blocking_unresolved: [rid] }
+        : { verdict: 'pass', blocking_unresolved: ['r-ghost'], new_risks: [{ text: '无效复核的新风险', severity: 'blocker' }] };
+    } });
+    expectOpenBlocked(result, rid);
+    expect(trace.filter((c) => c.marker === 'phase-4-critic')).toHaveLength(3);
+    expect(result.audit.events.some((e) => e.kind === 'risk_review' && String(e.data.what).endsWith(':fixReview'))).toBe(false);
+    expect(result.risks.some((r) => r.text === '无效复核的新风险')).toBe(false);
+    expect(JSON.stringify(result.audit.events.find((e) => e.kind === 'phase4_viable')!.data)).not.toContain('"peer_review":"ok"');
+  });
+
+  it.each([false, true])('R-08/R-10：Phase 6 当前版本处理及独立复核，合法响应=%s', async (valid) => {
+    let reviews = 0;
+    let rid = '';
+    const { result, trace } = await runCase({ config: { require_peer_review: true }, reply: ({ marker, id, count, prompt }) => {
+      if (marker === 'phase-6-confirm' && id === 'bob' && count === 1) return {
+        vote: 'reject', risk_refs: [], new_risks: [{ text: '确认中新发现的阻断风险', severity: 'blocker' }],
+      };
+      if (marker === 'phase-4-fix') {
+        rid = prompt.match(/r-confirmation-r1-n\d+/)![0];
+        return draft([handling(rid)], [action('a-01', '恢复数据库并增加保护', [rid])]);
+      }
+      if (marker === 'phase-4-critic' && ++reviews > 1) return valid ? pass : {
+        verdict: 'pass', blocking_unresolved: ['r-ghost'], new_risks: [{ text: '非法 Phase 6 复核风险', severity: 'blocker' }],
+      };
+    } });
+    expect(rid).not.toBe('');
+    if (!valid) {
+      expectOpenBlocked(result, rid);
+      expect(result.audit.events.some((e) => e.kind === 'risk_review' && e.data.what === 'phase6:review')).toBe(false);
+      expect(result.audit.events.some((e) => e.kind === 'revision_done')).toBe(false);
+      expect(result.risks.some((r) => r.text === '非法 Phase 6 复核风险')).toBe(false);
+    } else {
+      expect(result.status, result.conclusion).toBe('completed');
+      if (result.status === 'completed') {
+        expect(result.material_version).toBe(2);
+        expect(result.confirmation.round).toBe(2);
+      }
+      const risk = result.risks.find((r) => r.source_risk_id === rid)!;
+      expect(risk.status).toBe('mitigated');
+      expect(risk.handling_draft_hash).toBe(risk.review_draft_hash);
+      expect(risk.decided_by).not.toBe('alice');
+      expect(trace.filter((c) => c.marker === 'phase-6-confirm')).toHaveLength(6);
+    }
+  });
+
+  it.each([1, 2])('R-11：K=%i，未写 risk_refs 的全局数据库 blocker 保持 open 并进入确认', async (K_select) => {
+    const text = '所有方向共用的数据库已经宕机，所有行动均无法执行';
+    const props = [proposal(0), proposal(1, [{ text, severity: 'blocker' }]), proposal(2)];
+    const { result, trace } = await runCase({ proposals: props, config: { K_select }, reply: ({ marker }) => {
+      if (marker === 'risk-disposition') return { risk_decisions: [{ risk_id: 'r-p-02-1', decision: 'rejected', reason: '该来源未入选且没有 risk_refs' }] };
+    } });
+    expectOpenBlocked(result, 'r-p-02-1');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('validation_failed');
+    const confirmations = trace.filter((c) => c.marker === 'phase-6-confirm');
+    expect(confirmations).toHaveLength(3);
+    for (const c of confirmations) expect(c.prompt).toContain(text);
+    const disposition = trace.filter((c) => c.marker === 'risk-disposition').at(-1)!.prompt;
+    expect(disposition).toContain(text);
+    expect(disposition).toContain('共用同一个数据库');
+    expect(disposition).toContain('访问共用数据库并部署缓存');
+  });
+
+  it('R-11：方向专属 blocker 取得明确不适用证据后 rejected，不阻塞选定方向', async () => {
+    const text = '仅 B 专用队列的消费者无法启动；不影响缓存或数据库';
+    const { result, trace } = await runCase({ proposals: [proposal(0), proposal(1, [{ text, severity: 'blocker' }]), proposal(2)], reply: ({ marker }) => {
+      if (marker === 'risk-disposition') return { risk_decisions: [{
+        risk_id: 'r-p-02-1', decision: 'rejected', reason: '当前行动只访问数据库并部署缓存，未部署 B 专用队列。',
+        evidence: '风险全文限定为 B 专用队列消费者；a-01 仅访问数据库并部署缓存，所有共享约束也不依赖该队列。',
+      }] };
+    } });
+    expect(result.status, result.conclusion).toBe('completed');
+    const risk = result.risks.find((r) => r.source_risk_id === 'r-p-02-1')!;
+    expect(risk.status).toBe('rejected');
+    expect(risk.actor).toBe('decider');
+    expect(risk.decided_by).toBe('decider');
+    expect(risk.decision_reason).toContain('B 专用队列消费者');
+    expect(trace.filter((c) => c.marker === 'risk-disposition')).toHaveLength(1);
+  });
+
+  it.each(['reference', 'same_key'])('R-11：%s 已证明适用的 blocker 不接受不适用拒绝', async (mode) => {
+    const text = '共用数据库离线，所有操作不可执行';
+    const props = [proposal(0, [{ text: mode === 'same_key' ? text : '普通风险', severity: 'major' }]),
+      proposal(1, [{ text, severity: 'blocker' }]), proposal(2)];
+    const { result } = await runCase({ proposals: props, reply: ({ marker }) => {
+      if (marker === 'phase-4-advocate' && mode === 'reference') return draft([], [action('a-01', '访问共用数据库', ['r-p-02-1'])]);
+      if (marker === 'risk-disposition') return { risk_decisions: [{
+        risk_id: 'r-p-02-1', decision: 'rejected', reason: '风险不适用', evidence: '声称属于落选方向，与当前方向无关。',
+      }] };
+    } });
+    expectOpenBlocked(result, 'r-p-02-1');
+  });
+
+  it('R-11：唯一受支持方向在最终淘汰前取得 decider 书面接受，M=1 仍可完成', async () => {
+    const { result, trace } = await runCase({ proposals: blockerProposals(), prefs: [[], [0], [0]], reply: ({ marker }) => {
+      if (marker === 'risk-disposition') return { risk_decisions: [{
+        risk_id: 'r-p-01-1', decision: 'accepted', reason: '已知风险仍存在，允许在监控及人工值守下带风险执行，并承担恢复成本。',
+      }] };
+    } });
+    expect(result.status, result.conclusion).toBe('completed');
+    expect(result.consensus_level).toBe('unanimous');
+    const rec = result.risks.find((r) => r.source_risk_id === 'r-p-01-1')!;
+    expect(rec.status).toBe('accepted');
+    expect(rec.actor).toBe('decider');
+    expect(rec.decided_by).toBe('decider');
+    expect(rec.decision_reason).toContain('带风险执行');
+    expect(trace.filter((c) => c.marker === 'risk-disposition')).toHaveLength(1);
+    expect(trace.some((c) => c.marker === 'phase-5-select')).toBe(false);
+    const events = result.audit.events;
+    expect(events.findIndex((e) => e.kind === 'risk_transition' && e.data.to === 'accepted')).toBeLessThan(events.findIndex((e) => e.kind === 'phase4_viable'));
+    expect(events.findIndex((e) => e.kind === 'phase4_viable')).toBeLessThan(events.findIndex((e) => e.kind === 'package_snapshot'));
+    expect(trace.find((c) => c.marker === 'phase-6-confirm')!.prompt).toContain('[blocker/accepted]');
+  });
+
+  it('R-11：配置 user 时等待真实书面批准，批准到达前不发确认', async () => {
+    let approve!: (decisions: RiskDecisionInput[]) => void;
+    let requested!: () => void;
+    const pendingRequest = new Promise<void>((resolve) => { requested = resolve; });
+    let confirmations = 0;
+    const pending = runCase({ proposals: blockerProposals(), prefs: [[], [0], [0]], config: { risk_accept_authority: 'user' },
+      options: { requestRiskDecisions: async (request) => {
+        expect(request.risks[0].status).toBe('open');
+        requested();
+        return new Promise((resolve) => { approve = resolve; });
+      } },
+      reply: ({ marker }) => { if (marker === 'phase-6-confirm') confirmations++; },
+    });
+    await pendingRequest;
+    expect(confirmations).toBe(0);
+    approve([{ risk_id: 'r-p-01-1', decision: 'accepted', reason: '用户明确批准承担该风险并继续执行。' }]);
+    const { result } = await pending;
+    expect(result.status, result.conclusion).toBe('completed');
+    expect(result.risks.find((r) => r.source_risk_id === 'r-p-01-1')).toMatchObject({ status: 'accepted', actor: 'user', decided_by: 'user' });
+  });
+
+  it('R-11：配置 user 且没有批准回调时保持 open，模型不能代替用户接受', async () => {
+    const { result, trace } = await runCase({ proposals: blockerProposals(), prefs: [[], [0], [0]], config: { risk_accept_authority: 'user' },
+      reply: ({ marker }) => marker === 'risk-disposition' ? { risk_decisions: [{
+        risk_id: 'r-p-01-1', decision: 'accepted', reason: '模型声称代替用户批准。',
+      }] } : undefined,
+    });
+    expectOpenBlocked(result, 'r-p-01-1');
+    expect(result.audit.events.some((e) => e.kind === 'risk_transition' && e.data.to === 'accepted')).toBe(false);
+    expect(trace.some((c) => c.marker === 'phase-6-confirm')).toBe(false);
+  });
 });

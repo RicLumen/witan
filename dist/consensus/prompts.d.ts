@@ -23,6 +23,8 @@ export declare function ADVOCATE_PROMPT(topic: string, direction: string, propos
 export declare function CRITIC_PROMPT(topic: string, direction: string, draftActions: string, riskLedger: string, independent: boolean): string;
 /** Phase 4 修正：主张者修订。 */
 export declare function FIX_PROMPT(topic: string, direction: string, criticVerdict: string): string;
+/** 有界风险处置：完整风险文本、共享约束与当前行动均为待评估材料。 */
+export declare function RISK_DISPOSITION_PROMPT(topic: string, material: string, risks: string, mayAccept: boolean): string;
 /** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求；
  * 不要求为胜者写 dissent；filtered 阈值按实际胜者票数由 host 在选择后精确计算。 */
 export declare function DECIDER_SELECT_PROMPT(topic: string, directions: {

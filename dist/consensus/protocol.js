@@ -2,7 +2,7 @@ import { resolveParticipants } from '../providers/factory.js';
 import { extractJsonBlock } from '../deliberation/output.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
-import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
+import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
 import { NullEmbeddingProvider } from './embedding.js';
 import { AuditLedger } from './audit.js';
 import { BudgetExceeded, CallBudget, TokenBudget, estimateTokens, meteredCall, } from './metering.js';
@@ -19,7 +19,7 @@ function parseJsonBlock(text, ctx, what) {
  * verdict 必填且为 pass|needs_fix；blocking_unresolved 若出现须为 string[]；
  * new_risks 若出现须为合法数组。任一不合规 → 整个审查无效（进有界候补）。
  */
-function validateCriticOutput(raw, what, ctx) {
+function validateCriticOutput(raw, reviewedRisks, what, ctx) {
     if (!raw || typeof raw !== 'object') {
         ctx.parseErrors.push(`${what}: critic output missing or not an object`);
         return null;
@@ -36,6 +36,13 @@ function validateCriticOutput(raw, what, ctx) {
             return null;
         }
         blocking = r.blocking_unresolved;
+        const scope = new Map(reviewedRisks.map((risk) => [risk.source_risk_id, risk.severity]));
+        for (const id of blocking) {
+            if (scope.get(id) !== 'blocker') {
+                ctx.parseErrors.push(`${what}: blocking_unresolved references unknown, out-of-scope or non-blocker risk "${id.slice(0, 60)}"`);
+                return null;
+            }
+        }
     }
     let newRisks;
     if (r.new_risks !== undefined) {
@@ -212,13 +219,14 @@ function validateActionItems(raw, knownRiskIds, what, ctx) {
     return out;
 }
 /** 统一风险处理意见应用（R-08）：草案与修正同一 schema。 */
-function applyRiskHandling(list, risks, actionIds, actorId, what, ctx) {
+function applyRiskHandling(list, risks, actions, actorId, what, ctx) {
     if (list === undefined)
         return;
     if (!Array.isArray(list)) {
         ctx.parseErrors.push(`${what}: risk_handling must be an array`);
         return;
     }
+    const actionIds = new Set(actions.map((a) => a.id));
     for (const e of list) {
         const rh = e;
         const rid = typeof rh?.risk_id === 'string' ? rh.risk_id : '';
@@ -234,21 +242,101 @@ function applyRiskHandling(list, risks, actionIds, actorId, what, ctx) {
         }
         if (rec.status !== 'open')
             continue; // 已关闭的不再改写
-        const linked = Array.isArray(rh.linked_actions) ? rh.linked_actions.filter((x) => typeof x === 'string') : [];
-        // R-08：任一引用非法 → 整个处理意见被拒绝（不应用），不能只记日志
-        let refsOk = true;
-        for (const a of linked) {
-            if (!actionIds.has(a)) {
-                ctx.parseErrors.push(`${what}: risk_handling "${rid}" links unknown action "${a}" — handling REJECTED`);
-                refsOk = false;
-            }
-        }
-        if (!refsOk)
+        const linked = rh.linked_actions === undefined ? [] : rh.linked_actions;
+        // 提供了字段就必须整体合法，不能把数字/对象/非法引用过滤成空证据。
+        if (!Array.isArray(linked) || !linked.every((a) => typeof a === 'string' && actionIds.has(a))) {
+            ctx.parseErrors.push(`${what}: risk_handling "${rid}" linked_actions contains invalid or unknown action ${JSON.stringify(rh.linked_actions)} — handling REJECTED`);
             continue;
+        }
         rec.handling = handling;
         rec.linked_actions = linked;
+        rec.handling_draft_hash = actionDraftHash(actions);
+        delete rec.review_draft_hash;
         rec.actor = actorId;
-        ctx.audit.record('risk_handling', { risk_id: rid, actor: actorId, linked_actions: linked, what });
+        ctx.audit.record('risk_handling', { risk_id: rid, actor: actorId, linked_actions: linked, draft_hash: rec.handling_draft_hash, what });
+    }
+}
+const actionDraftHash = (actions) => sha256Hex(canonicalize(actions));
+/** 替换草案时，失效证据不能再关闭风险；未变的关联行动可保留处理，但必须重新独立复核。 */
+function replaceRiskDraft(list, previous, current, what, ctx) {
+    const oldHash = actionDraftHash(previous);
+    const nextHash = actionDraftHash(current);
+    if (oldHash === nextHash)
+        return;
+    for (const rec of list) {
+        if (rec.handling_draft_hash !== oldHash && rec.decision_draft_hash !== oldHash)
+            continue;
+        const linked = rec.linked_actions ?? [];
+        const evidenceUnchanged = rec.handling_draft_hash === oldHash && linked.length > 0 && linked.every((id) => {
+            const before = previous.find((a) => a.id === id);
+            const after = current.find((a) => a.id === id);
+            return !!before && !!after && canonicalize(before) === canonicalize(after);
+        });
+        if (rec.status !== 'open') {
+            transitionRisk(rec, 'open', { actor: 'host', reason: `${what}: draft changed; prior review/decision invalidated` }, ctx);
+        }
+        delete rec.review_draft_hash;
+        delete rec.decided_by;
+        delete rec.decision_draft_hash;
+        delete rec.decision_reason;
+        if (evidenceUnchanged) {
+            rec.handling_draft_hash = nextHash;
+        }
+        else {
+            delete rec.handling;
+            delete rec.linked_actions;
+            delete rec.handling_draft_hash;
+        }
+        ctx.audit.record('risk_evidence_invalidated', {
+            risk_id: rec.source_risk_id, old_draft_hash: oldHash, draft_hash: nextHash,
+            handling_retained: evidenceUnchanged, what,
+        });
+    }
+}
+function hasCurrentRiskHandling(rec, actions) {
+    const draftHash = actionDraftHash(actions);
+    const ids = new Set(actions.map((a) => a.id));
+    return !!rec.handling?.trim() && rec.handling_draft_hash === draftHash &&
+        (rec.linked_actions ?? []).every((id) => ids.has(id));
+}
+/** 所有 mitigated 转换共用当前版本与行动引用校验。 */
+function mitigateReviewedRisk(rec, actions, reviewer, what, ctx) {
+    if (!hasCurrentRiskHandling(rec, actions))
+        return false;
+    rec.review_draft_hash = actionDraftHash(actions);
+    transitionRisk(rec, 'mitigated', { actor: reviewer, decided_by: reviewer, reason: `${what}: independent review pass (draft ${rec.review_draft_hash})` }, ctx);
+    return true;
+}
+function recordRiskReview(what, reviewer, actions, scope, ctx) {
+    ctx.audit.record('risk_review', {
+        what, reviewer, draft_hash: actionDraftHash(actions), risk_ids: scope.map((r) => r.source_risk_id),
+    });
+}
+/** 只应用当前材料范围内有理由、权限合法的书面处置。 */
+function applyRiskDecisions(raw, scope, actions, actor, mayAccept, mayReject, what, ctx) {
+    if (raw === undefined)
+        return;
+    if (!Array.isArray(raw)) {
+        ctx.parseErrors.push(`${what}: risk_decisions must be an array`);
+        return;
+    }
+    for (const item of raw) {
+        const rec = scope.find((r) => r.source_risk_id === item?.risk_id);
+        const reason = typeof item?.reason === 'string' ? item.reason.trim() : '';
+        if (!rec || rec.status !== 'open' || !reason) {
+            ctx.parseErrors.push(`${what}: risk_decisions requires an open in-scope risk and written reason`);
+            continue;
+        }
+        const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
+        if ((item.decision === 'accepted' && mayAccept) ||
+            (item.decision === 'rejected' && mayReject.has(rec.source_risk_id) && evidence)) {
+            rec.decision_draft_hash = actionDraftHash(actions);
+            rec.decision_reason = reason + (evidence ? `；不适用证据：${evidence}` : '');
+            transitionRisk(rec, item.decision, { actor, decided_by: actor, reason: rec.decision_reason }, ctx);
+        }
+        else {
+            ctx.parseErrors.push(`${what}: risk_decisions "${rec.source_risk_id}" lacks authority or explicit inapplicability evidence; kept open`);
+        }
     }
 }
 /** 新增风险单调登记（R-08/R-09/§2 P1）：只增不改，host 分配 ID。 */
@@ -296,6 +384,7 @@ function transitionRisk(rec, to, opts, ctx) {
     ctx.audit.record('risk_transition', {
         risk_id: rec.source_risk_id, from, to,
         actor: opts.actor, decided_by: opts.decided_by ?? null, reason: (opts.reason ?? '').slice(0, 300),
+        draft_hash: rec.review_draft_hash ?? rec.decision_draft_hash ?? null,
     });
 }
 /**
@@ -480,6 +569,7 @@ function estimateAdmissionInputs(topic, N0, K, kTop, revoteMax, batchGray, maxPa
         // R-13：候补逻辑上限与 CallBudget 一致（每审查入口最多 1 次候补）
         { cls: 'substitute', logicalMax: (2 - 1) * 2 * refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
         { cls: 'select', logicalMax: 1, inputEst: t(DECIDER_SELECT_PROMPT(topic, dirs, '证据', [{ id: 'd-01', top1: 1 }])) },
+        { cls: 'riskDisposition', logicalMax: Mworst + 1, inputEst: t(RISK_DISPOSITION_PROMPT(topic, '方向、来源条件与行动草案：- a-01: 行动', '- r-1 [blocker/open]: 风险', true)) },
         { cls: 'authorize', logicalMax: 1, inputEst: t(AUTHORIZE_PROMPT(topic, 'sha256:x', 'A=1, W_E=3', '异议')) },
         { cls: 'confirm', logicalMax: N0 * (1 + revoteMax), inputEst: t(CONFIRM_PROMPT(topic, '行动包', 'sha256:x', '风险')) },
         { cls: 'revise6', logicalMax: Math.max(revoteMax, 1), inputEst: t(FIX_PROMPT(topic, 'd-01', '阻断风险')) },
@@ -515,7 +605,7 @@ export async function deliberateV2(topic, config, opts = {}) {
         gray: 1,
         advocate: R * Mworst, critic: R * Mworst,
         fix4: Mworst, fixReview4: Mworst, substitute: substituteCap,
-        select: 1, authorize: 1,
+        select: 1, authorize: 1, riskDisposition: Mworst + 1,
         confirm: N0 * (1 + c2.confirm_revote_max),
         revise6: Math.max(c2.confirm_revote_max, 1),
         revise6Review: Math.max(c2.confirm_revote_max, 1),
@@ -790,6 +880,8 @@ export async function deliberateV2(topic, config, opts = {}) {
         const embSpec = embedding.describe();
         audit.record('embedding_spec', { name: embedding.name, ...embSpec });
         const directions = [];
+        // 完整候选目录：含仅用于异议的初投落选项；精修仍只遍历 directions。
+        const candidateCatalog = [];
         // proposal_id → direction_id 映射（Phase 3 块内填充，Phase 4/5 复用）
         const dirIndex = new Map();
         const dirOf = (pid) => dirIndex.get(pid) ?? pid;
@@ -958,8 +1050,8 @@ export async function deliberateV2(topic, config, opts = {}) {
                 }
             };
             await runGrayZone();
-            const buildDirection = (members) => {
-                const direction_id = `d-${String(directions.length + 1).padStart(2, '0')}`;
+            const buildDirection = (members, dissentOnly = false) => {
+                const direction_id = `d-${String(candidateCatalog.length + 1).padStart(2, '0')}`;
                 const scored = members.map((pid) => {
                     const c = ranked.find((x) => x.proposalId === pid);
                     return { proposalId: pid, top1: c.top1, score: c.score };
@@ -979,9 +1071,11 @@ export async function deliberateV2(topic, config, opts = {}) {
                     top1: 0,
                     score: 0,
                 };
-                directions.push(d);
-                audit.record('direction_built', {
-                    direction_id, members, representative, merged_from: d.merged_from, co_authors: coAuthors,
+                candidateCatalog.push(d);
+                if (!dissentOnly)
+                    directions.push(d);
+                audit.record(dissentOnly ? 'dissent_direction_built' : 'direction_built', {
+                    direction_id, members, representative, merged_from: d.merged_from, co_authors: coAuthors, dissent_only: dissentOnly,
                 });
                 return d;
             };
@@ -1020,9 +1114,14 @@ export async function deliberateV2(topic, config, opts = {}) {
             // R-17：聚类全部完成后统一构建方向（成员/代表/作者集合/映射原子一致）
             for (const cluster of clusters)
                 buildDirection(cluster);
+            // 映射一旦固定，所有计分、filtered、证据与 required 均使用同一目录。
+            for (const c of ranked) {
+                if (!dirIndex.has(c.proposalId))
+                    buildDirection([c.proposalId], true);
+            }
             // top1/score 按合并后重算（主分映射一次，次分取 max）
             const agg = aggregateBallots(validBallots, dirOf);
-            for (const d of directions) {
+            for (const d of candidateCatalog) {
                 const s = agg.get(d.direction_id);
                 d.top1 = s?.top1 ?? 0;
                 d.score = s?.score ?? 0;
@@ -1034,14 +1133,13 @@ export async function deliberateV2(topic, config, opts = {}) {
         if (M === 0) {
             return blocked('no_candidates', 'No directions survived Phase 3.');
         }
-        const dirById = new Map(directions.map((d) => [d.direction_id, d]));
+        const dirById = new Map(candidateCatalog.map((d) => [d.direction_id, d]));
         // 初投超级多数方向（R-07 推翻检查用；合并后 top1 口径）
         const phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
         if (phase2Supermajority)
             audit.record('phase2_supermajority', { direction: phase2Supermajority });
         // ---- Phase 4：定向精修 ----
         emit(`phase 4/6: refine ${M} direction(s)`);
-        const authorOf = (pid) => proposalById.get(pid).author;
         const refined = new Map();
         const directionBlocked = new Set();
         const riskIds = () => new Set(risks.map((r) => r.source_risk_id));
@@ -1061,8 +1159,38 @@ export async function deliberateV2(topic, config, opts = {}) {
                 `  主张者处理意见：${r.handling ?? '（未提供）'}`,
                 `  关联行动：${linkedDesc}`,
                 `  草案版本：${draftHash}`,
-            ].join('\\n');
-        }).join('\\n') || '(无)';
+                `  处理版本：${r.handling_draft_hash ?? '（无有效处理）'}`,
+            ].join('\n');
+        }).join('\n') || '(无)';
+        // 每方向淘汰前至多一次，最终包至多一次；与准入/调用预算使用相同上限。
+        const disposeOpenBlockers = async (d, actions, scope, mayReject, what) => {
+            const open = scope.filter((r) => r.status === 'open' && r.severity === 'blocker');
+            if (open.length === 0)
+                return;
+            const draftHash = actionDraftHash(actions);
+            const env = proposalById.get(d.representative);
+            const material = canonicalize({
+                direction_id: d.direction_id, draft_hash: draftHash, proposal: env.data,
+                action_items: actions,
+                source_proposals: [...new Set(open.map((r) => r.origin))]
+                    .map((origin) => proposalById.get(origin)?.data).filter((p) => !!p),
+            });
+            audit.record('risk_disposition_pending', { direction: d.direction_id, draft_hash: draftHash, risk_ids: open.map((r) => r.source_risk_id), what });
+            // 用户权限只能由 host 的明确批准回调提供，模型不能代替用户批准。
+            if (c2.risk_accept_authority === 'user' && opts.requestRiskDecisions) {
+                const decisions = await opts.requestRiskDecisions({
+                    topic, direction_id: d.direction_id, draft_hash: draftHash,
+                    action_items: structuredClone(actions), risks: structuredClone(open),
+                });
+                applyRiskDecisions(decisions, open, actions, 'user', true, mayReject, what, ctx);
+            }
+            const remaining = open.filter((r) => r.status === 'open');
+            if (remaining.length === 0 || (c2.risk_accept_authority === 'user' && mayReject.size === 0))
+                return;
+            const text = await call('riskDisposition', deciderId, deciderProvider, RISK_DISPOSITION_PROMPT(topic, material, riskTextFull(remaining, actions, draftHash), c2.risk_accept_authority === 'decider'), what);
+            const raw = parseJsonBlock(text, ctx, what);
+            applyRiskDecisions(raw?.risk_decisions, remaining, actions, deciderId, c2.risk_accept_authority === 'decider', mayReject, what, ctx);
+        };
         for (const d of directions) {
             const repEnv = proposalById.get(d.representative);
             const providerOf = (id) => available.get(id);
@@ -1122,14 +1250,14 @@ export async function deliberateV2(topic, config, opts = {}) {
                     audit.record('direction_blocked', { direction: d.direction_id, reason: 'invalid_draft' });
                     break;
                 }
-                const actionIdSet = new Set(draftActions.map((a) => a.id));
-                applyRiskHandling(draftRaw.risk_handling, risks, actionIdSet, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
+                applyRiskHandling(draftRaw.risk_handling, dirRisks(d), draftActions, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
                 registerNewRisks(draftRaw.new_risks, risks, d.direction_id, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
                 // 批评者审查（R-10：区分"选到角色"与"完成审查"；有界候补）
                 let review = null;
                 let reviewCriticId = null;
                 // R-08：草案版本绑定 —— 审查结论只对该版本草案有效
-                const draftHash = sha256Hex(canonicalize(draftActions)).slice(0, 12);
+                const draftHash = actionDraftHash(draftActions);
+                const reviewScope = dirRisks(d);
                 if (criticOrder.length > 0) {
                     // R-13：首选批评者走 critic 类；候补走独立 substitute 类（不挤占正常额度，不双重计数）；
                     // 每审查最多 MAX_CRITIC_ATTEMPTS 次尝试（有界）
@@ -1141,13 +1269,14 @@ export async function deliberateV2(topic, config, opts = {}) {
                             continue;
                         const cls = attempt === 0 ? 'critic' : 'substitute';
                         attempt++;
-                        const reviewText = await call(cls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'), riskTextFull(dirRisks(d), draftActions, draftHash), cid !== criticId || independent), `phase4:${d.direction_id}:critic`);
+                        const reviewText = await call(cls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'), riskTextFull(reviewScope, draftActions, draftHash), cid !== criticId || independent), `phase4:${d.direction_id}:critic`);
                         const parsed = parseJsonBlock(reviewText, ctx, `phase4:${d.direction_id}:critic`);
                         // R-10：严格校验（verdict 必填；{"new_risks":[]} 这类不完整 JSON 不算完成审查）
-                        const valid = validateCriticOutput(parsed, `phase4:${d.direction_id}:critic`, ctx);
+                        const valid = validateCriticOutput(parsed, reviewScope, `phase4:${d.direction_id}:critic`, ctx);
                         if (valid) {
                             review = valid;
                             reviewCriticId = cid;
+                            recordRiskReview(`phase4:${d.direction_id}:critic`, cid, draftActions, reviewScope, ctx);
                             if (attempt > 1)
                                 audit.record('critic_substituted', { direction: d.direction_id, critic: cid, attempts: attempt });
                             break;
@@ -1178,21 +1307,12 @@ export async function deliberateV2(topic, config, opts = {}) {
                             blocking.add(id);
                     }
                     const claimed = new Set((review.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
-                    for (const rid of claimed) {
-                        if (!risks.some((r) => r.source_risk_id === rid)) {
-                            ctx.parseErrors.push(`phase4:${d.direction_id}: blocking_unresolved references unknown risk "${rid.slice(0, 60)}"`);
-                        }
-                    }
                     for (const r of dirRisks(d).filter((x) => x.severity === 'blocker' && x.status === 'open')) {
                         if (claimed.has(r.source_risk_id)) {
                             blocking.add(r.source_risk_id); // 批评者明确未解决 → 保持 open
                             continue;
                         }
-                        if (r.handling && review.verdict === 'pass') {
-                            // 非作者（批评者）确认缓解（R-08；主张者单方不得关闭；绑定草案版本）
-                            transitionRisk(r, 'mitigated', { actor: reviewCriticId, decided_by: reviewCriticId, reason: `critic pass with handling (draft ${draftHash})` }, ctx);
-                        }
-                        else {
+                        if (!(review.verdict === 'pass' && mitigateReviewedRisk(r, draftActions, reviewCriticId, 'critic', ctx))) {
                             blocking.add(r.source_risk_id); // 无 handling 或非 pass → 仍未解决
                         }
                     }
@@ -1215,14 +1335,15 @@ export async function deliberateV2(topic, config, opts = {}) {
                         audit.record('direction_blocked', { direction: d.direction_id, reason: 'invalid_fix' });
                         break;
                     }
+                    replaceRiskDraft(dirRisks(d), draftActions, fixActions, `phase4:${d.direction_id}:fix`, ctx);
                     draftActions.length = 0;
                     draftActions.push(...fixActions);
-                    const fixActionIds = new Set(fixActions.map((a) => a.id));
-                    applyRiskHandling(fixRaw.risk_handling, risks, fixActionIds, advocateId, `phase4:${d.direction_id}:fix`, ctx);
+                    applyRiskHandling(fixRaw.risk_handling, dirRisks(d), fixActions, advocateId, `phase4:${d.direction_id}:fix`, ctx);
                     registerNewRisks(fixRaw.new_risks, risks, d.direction_id, advocateId, `phase4:${d.direction_id}:fix`, ctx);
                     // 批评者有界复核（非主张者本人；完整风险解析，R-09）
                     // R-08：复核针对修正后的新草案版本，批评者看到完整 handling 证据
-                    const fixDraftHash = sha256Hex(canonicalize(draftActions)).slice(0, 12);
+                    const fixDraftHash = actionDraftHash(draftActions);
+                    const fixReviewScope = dirRisks(d);
                     let re = null;
                     let reCritic = null;
                     // R-13：复核同样首选走 fixReview4 类，候补走 substitute 类；有界
@@ -1234,13 +1355,14 @@ export async function deliberateV2(topic, config, opts = {}) {
                             continue;
                         const reCls = reAttempt === 0 ? 'fixReview4' : 'substitute';
                         reAttempt++;
-                        const reText = await call(reCls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(dirRisks(d), draftActions, fixDraftHash), cid !== criticId || independent), `phase4:${d.direction_id}:fixReview`);
+                        const reText = await call(reCls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent), `phase4:${d.direction_id}:fixReview`);
                         const parsed = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`);
                         // R-10：复核同样严格校验，不完整 JSON 不算完成
-                        const valid = validateCriticOutput(parsed, `phase4:${d.direction_id}:fixReview`, ctx);
+                        const valid = validateCriticOutput(parsed, fixReviewScope, `phase4:${d.direction_id}:fixReview`, ctx);
                         if (valid) {
                             re = valid;
                             reCritic = cid;
+                            recordRiskReview(`phase4:${d.direction_id}:fixReview`, cid, draftActions, fixReviewScope, ctx);
                             break;
                         }
                         ctx.parseErrors.push(`phase4:${d.direction_id}: fixReview critic ${cid} invalid`);
@@ -1255,7 +1377,8 @@ export async function deliberateV2(topic, config, opts = {}) {
                         .filter((id) => risks.find((r) => r.source_risk_id === id)?.severity === 'blocker');
                     const still = new Set();
                     const reClaimed = new Set((re.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
-                    for (const id of blocking) {
+                    // 换稿后先前 mitigated 的项可能重新 open；修正新增的风险也须纳入。
+                    for (const id of dirRisks(d).filter((r) => r.severity === 'blocker' && r.status === 'open').map((r) => r.source_risk_id)) {
                         const rec = risks.find((r) => r.source_risk_id === id);
                         if (!rec || rec.status !== 'open')
                             continue;
@@ -1263,10 +1386,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             still.add(id); // R-09：blocking_unresolved 中的项目不得关闭
                             continue;
                         }
-                        if (rec.handling && re.verdict === 'pass') {
-                            transitionRisk(rec, 'mitigated', { actor: reCritic, decided_by: reCritic, reason: `fix review pass with handling (draft ${fixDraftHash})` }, ctx);
-                        }
-                        else {
+                        if (!(re.verdict === 'pass' && mitigateReviewedRisk(rec, draftActions, reCritic, 'fixReview', ctx))) {
                             still.add(id); // 矛盾/未明确解决 → 保守视为未解决
                             if (re.verdict === 'pass') {
                                 ctx.parseErrors.push(`phase4:${d.direction_id}: fixReview pass but blocker ${id} has no handling; kept open`);
@@ -1275,6 +1395,13 @@ export async function deliberateV2(topic, config, opts = {}) {
                     }
                     for (const id of reNewBlockers)
                         still.add(id);
+                    if (still.size > 0) {
+                        await disposeOpenBlockers(d, draftActions, dirRisks(d), new Set(), `phase4:${d.direction_id}:riskDisposition`);
+                        for (const id of still) {
+                            if (risks.find((r) => r.source_risk_id === id)?.status !== 'open')
+                                still.delete(id);
+                        }
+                    }
                     if (still.size > 0) {
                         // R-08：一轮修正后仍有 blocker → direction_blocked
                         directionBlocked.add(d.direction_id);
@@ -1315,6 +1442,8 @@ export async function deliberateV2(topic, config, opts = {}) {
         let decisionRationale;
         let finalPkg;
         let assembledBy;
+        let selectedRiskDecisions;
+        const selectionRiskScope = new Set();
         // 异议证据表（R-04/R-05/R-06）：选择前提供完整潜在异议证据（去标识）。
         // R-06：filtered 方向 top1 取方向聚合值（Phase 3 在固定 proposal→direction 映射上
         // 一次算出，存于 d.top1），禁止从成员 proposal 票数拼装。
@@ -1322,11 +1451,10 @@ export async function deliberateV2(topic, config, opts = {}) {
         // 0.7×minViableTop1 计算），保证 decider 选任一胜者后，host 算出的 required
         // 集合都有证据可用；不要求模型猜测未提供的引用。
         const viableIds = new Set(viable.map((d) => d.direction_id));
-        const filteredDirs = directions.filter((d) => !viableIds.has(d.direction_id));
+        const filteredDirs = candidateCatalog.filter((d) => !viableIds.has(d.direction_id));
         const filteredTop1Pre = new Map(filteredDirs.map((d) => [d.direction_id, d.top1]));
         // 证据用真实 Direction 对象（成员/作者集合完整）
-        const pseudoFiltered = filteredDirs;
-        const { table: evidenceTable } = buildEvidenceTable([...viable, ...pseudoFiltered], validBallots, proposalById, risks, dirOf);
+        const { table: evidenceTable } = buildEvidenceTable(candidateCatalog, validBallots, proposalById, risks, dirOf);
         const evidenceTextFor = (did) => {
             const out = [];
             const entries = [...evidenceTable.values()].filter((e) => e.direction_id === did);
@@ -1362,6 +1490,10 @@ export async function deliberateV2(topic, config, opts = {}) {
             const dissentEvidence = [...evidenceDidSet]
                 .map((did) => `=== 方向 ${did} 的异议证据 ===\n${evidenceTextFor(did)}`)
                 .join('\n\n') || '(无异议证据)';
+            for (const e of evidenceTable.values()) {
+                if (e.kind === 'risk' && e.field && evidenceDidSet.has(e.direction_id))
+                    selectionRiskScope.add(e.field);
+            }
             const text = await call('select', deciderId, deciderProvider, DECIDER_SELECT_PROMPT(topic, viable.map((d) => {
                 const r = refined.get(d.direction_id);
                 return {
@@ -1423,38 +1555,8 @@ export async function deliberateV2(topic, config, opts = {}) {
                 }
             }
             assembledBy = deciderId;
-            // R-11：decider 风险处置（accepted 仅当 risk_accept_authority=decider）
-            for (const rd of raw.risk_decisions ?? []) {
-                const rid = typeof rd?.risk_id === 'string' ? rd.risk_id : '';
-                const decision = rd?.decision;
-                const reason = typeof rd?.reason === 'string' ? rd.reason : '';
-                const rec = risks.find((r) => r.source_risk_id === rid);
-                if (!rid || !rec) {
-                    ctx.parseErrors.push(`phase5: risk_decisions references unknown risk "${rid.slice(0, 60)}"`);
-                    continue;
-                }
-                if (rec.status !== 'open') {
-                    ctx.parseErrors.push(`phase5: risk_decisions on non-open risk "${rid}" ignored`);
-                    continue;
-                }
-                if (!reason.trim()) {
-                    ctx.parseErrors.push(`phase5: risk_decisions "${rid}" missing written reason, ignored`);
-                    continue;
-                }
-                if (decision === 'accepted') {
-                    if (c2.risk_accept_authority !== 'decider') {
-                        ctx.parseErrors.push(`phase5: risk_accept_authority=${c2.risk_accept_authority}, decider cannot accept risk "${rid}"`);
-                        continue;
-                    }
-                    transitionRisk(rec, 'accepted', { actor: deciderId, decided_by: deciderId, reason }, ctx);
-                }
-                else if (decision === 'rejected') {
-                    transitionRisk(rec, 'rejected', { actor: deciderId, decided_by: deciderId, reason }, ctx);
-                }
-                else {
-                    ctx.parseErrors.push(`phase5: risk_decisions "${rid}" has invalid decision, ignored`);
-                }
-            }
+            // 先完成选包与异议校验，再按当前草案版本应用书面风险决定。
+            selectedRiskDecisions = raw.risk_decisions;
             // R-06：选定后按最终胜者 top1 与统一 direction 映射生成 required 集合
             // （filteredTop1Pre 已是方向聚合值，直接复用，不再从 ranked 拼装）
             const winnerTop1 = dirById.get(selId).top1;
@@ -1495,22 +1597,35 @@ export async function deliberateV2(topic, config, opts = {}) {
                 dissentItems.push({
                     direction_id: did,
                     strongest_argument_ref: chosen.ref,
-                    rejected_because: `未入选：初投 top1=${fd?.top1 ?? 0}，未达 70% 受保护线且非可行候选；` +
+                    rejected_because: `未入选：初投 top1=${fd?.top1 ?? 0}，${directionBlocked.has(did) ? '精修后不可执行' : '初投排名未入围'}；` +
                         `其${chosen.kind === 'ballot_reason' ? `最强投票理由（${chosen.voter_anon}）` : '目标（回退引用）'}：${chosen.text.slice(0, 200)}`,
                 });
             }
             audit.record('dissent_host_synthesized', { ids: dissentItems.map((x) => x.direction_id) });
         }
-        // R-11：最终组包前处置完整风险台账 —— 适用性评估，非 blanket reject。
-        // 适用（不得自动拒绝）：被最终行动显式引用，或与已选方向风险语义相同（risk_key 重合，
-        // 视为同一风险在不同方向的表述，含共享约束类风险）；适用项保持 open，阻断项由终态校验处理。
-        // 不适用（有证据才 rejected）：来源未入选 + 未被引用 + 语义无重合。
+        // R-08/R-11：最终包变化使旧证据失效；缺少引用不能证明风险不适用。
         const selectedDir0 = dirById.get(selectedDirectionId);
+        replaceRiskDraft(dirRisks(selectedDir0), refined.get(selectedDirectionId).actions, finalPkg.actions, 'phase5:assembly', ctx);
+        const finalDraftHash = actionDraftHash(finalPkg.actions);
+        for (const r of risks) {
+            if ((r.status === 'mitigated' && r.review_draft_hash !== finalDraftHash) ||
+                ((r.status === 'accepted' || r.status === 'rejected') && r.decision_draft_hash !== finalDraftHash)) {
+                transitionRisk(r, 'open', { actor: 'host', reason: 'phase5: prior risk decision does not cover final draft' }, ctx);
+                delete r.decided_by;
+                delete r.review_draft_hash;
+                delete r.decision_draft_hash;
+                delete r.decision_reason;
+                if (r.handling_draft_hash !== finalDraftHash) {
+                    delete r.handling;
+                    delete r.handling_draft_hash;
+                    delete r.linked_actions;
+                }
+            }
+        }
         const selectedOrigins = new Set([...selectedDir0.members, selectedDirectionId]);
         const referencedRiskIds = new Set(finalPkg.actions.flatMap((a) => a.risk_refs));
         const selectedRiskKeys = new Set(risks.filter((r) => selectedOrigins.has(r.origin)).map((r) => r.risk_key));
-        // 适用但来源不在已选包的风险：纳入快照（确认者可见），不因来源未入选而丢失
-        const applicableExtraIds = new Set();
+        const mayReject = new Set();
         for (const r of risks) {
             if (r.status !== 'open')
                 continue;
@@ -1521,20 +1636,16 @@ export async function deliberateV2(topic, config, opts = {}) {
             const isReferenced = referencedRiskIds.has(r.source_risk_id);
             const sameAsSelected = selectedRiskKeys.has(r.risk_key);
             if (isReferenced || sameAsSelected) {
-                applicableExtraIds.add(r.source_risk_id);
                 audit.record('risk_applicable_kept', {
                     risk_id: r.source_risk_id,
                     reason: isReferenced ? 'referenced by final actions' : 'same risk_key as selected direction risk',
                 });
                 continue;
             }
-            transitionRisk(r, 'rejected', {
-                actor: 'host',
-                decided_by: 'host',
-                reason: `不适用已选包（${selectedDirectionId}）的证据：所属来源 ${r.origin} 未入选，` +
-                    `未被最终行动引用，且风险语义（risk_key）与已选方向风险无重合`,
-            }, ctx);
+            mayReject.add(r.source_risk_id); // 仅允许基于完整材料提交明确的不适用证据，默认仍 open。
         }
+        applyRiskDecisions(selectedRiskDecisions, risks.filter((r) => selectionRiskScope.has(r.source_risk_id)), finalPkg.actions, deciderId, c2.risk_accept_authority === 'decider', mayReject, 'phase5:decider', ctx);
+        await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'phase5:riskDisposition');
         // ---- 最终包快照（R-14）：不可变、规范化；哈希对快照计算 ----
         let materialVersion = 1;
         const repProposal = proposalById.get(selectedDir0.representative);
@@ -1549,8 +1660,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                 numeric_conditions: [...repProposal.data.numeric_conditions],
             },
             risks: risks
-                .filter((r) => selectedOrigins.has(r.origin) || r.origin.startsWith('confirmation') || r.origin.startsWith('revision') || applicableExtraIds.has(r.source_risk_id))
-                .map((r) => ({ ...r })), // 完整风险/处理证据（含正文、handling、decided_by）
+                .map((r) => structuredClone(r)), // 完整台账包含低票风险及其明确处置依据。
             dissent: dissentItems.map((x) => ({ ...x })),
         });
         let snapshot = buildSnapshot();
@@ -1580,8 +1690,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             `版本：v${materialVersion} ${material_hash}`,
         ].join('\n');
         const renderRiskText = () => snapshot.risks
-            .filter((r) => r.status === 'open' || r.status === 'mitigated' || r.status === 'accepted')
-            .map((r) => `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}${r.handling ? `（处理：${r.handling}）` : ''}`)
+            .map((r) => `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}${r.handling ? `（处理：${r.handling}）` : ''}${r.decision_reason ? `（书面处置：${r.decision_reason}）` : ''}`)
             .join('\n') || '(无相关风险)';
         const runConfirmation = async () => {
             confirmRound++;
@@ -1675,27 +1784,29 @@ export async function deliberateV2(topic, config, opts = {}) {
                 : finalPkg.actions;
             if (!revisedActions)
                 return false;
-            const revisedIds = new Set(revisedActions.map((a) => a.id));
-            applyRiskHandling(revRaw.risk_handling, risks, revisedIds, advocateId, 'phase6:revise', ctx);
+            replaceRiskDraft(risks, finalPkg.actions, revisedActions, 'phase6:revise', ctx);
+            applyRiskHandling(revRaw.risk_handling, risks, revisedActions, advocateId, 'phase6:revise', ctx);
             registerNewRisks(revRaw.new_risks, risks, `revision-r${confirmRound}`, advocateId, 'phase6:revise', ctx);
             // R-08：修订复核的批评者同样看到完整 handling 证据（绑定修订草案版本）
-            const revDraftHash = sha256Hex(canonicalize(revisedActions)).slice(0, 12);
-            const critText = await call('revise6Review', criticId, criProvider, CRITIC_PROMPT(topic, selectedDirectionId, revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(blockerRisks, revisedActions, revDraftHash), true), 'phase6:review');
+            const revDraftHash = actionDraftHash(revisedActions);
+            const revisionScope = [...risks];
+            const critText = await call('revise6Review', criticId, criProvider, CRITIC_PROMPT(topic, selectedDirectionId, revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(revisionScope, revisedActions, revDraftHash), true), 'phase6:review');
             const critRaw = parseJsonBlock(critText, ctx, 'phase6:review');
             // R-10：修订复核同样严格校验
-            const critValid = validateCriticOutput(critRaw, 'phase6:review', ctx);
+            const critValid = validateCriticOutput(critRaw, revisionScope, 'phase6:review', ctx);
             if (!critValid)
                 return false;
+            recordRiskReview('phase6:review', criticId, revisedActions, revisionScope, ctx);
             const critRawV = critValid;
             registerNewRisks(critRawV.new_risks, risks, `revision-r${confirmRound}`, criticId, 'phase6:review', ctx);
             const stillUnresolved = new Set((critRawV.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
             finalPkg.actions = revisedActions;
-            for (const br of blockerRisks) {
+            for (const br of revisionScope.filter((r) => r.severity === 'blocker' && r.status === 'open')) {
                 if (stillUnresolved.has(br.source_risk_id))
                     continue;
                 // R-12：阻断风险关闭须记录 decided_by（非作者确认）
-                if (br.handling && critRawV.verdict === 'pass') {
-                    transitionRisk(br, 'mitigated', { actor: criticId, decided_by: criticId, reason: 'revision review pass with handling' }, ctx);
+                if (critRawV.verdict === 'pass') {
+                    mitigateReviewedRisk(br, revisedActions, criticId, 'revisionReview', ctx);
                 }
             }
             audit.record('revision_done', {
@@ -1801,12 +1912,17 @@ export async function deliberateV2(topic, config, opts = {}) {
         if (openBlockers.length > 0) {
             finalErrors.push(`open blockers: ${openBlockers.map((r) => r.source_risk_id).join(',')}`);
         }
+        for (const r of snapshot.risks) {
+            if (r.status === 'mitigated' && (!hasCurrentRiskHandling(r, snapshot.action_items) || r.review_draft_hash !== actionDraftHash(snapshot.action_items))) {
+                finalErrors.push(`stale mitigation evidence: ${r.source_risk_id}`);
+            }
+        }
         // dissent 覆盖 required_dissent_ids（选后口径重算）
         {
             const winnerTop1 = dirById.get(selectedDirectionId).top1;
             // R-06：终态 dissent 覆盖用方向聚合值（与选择后口径一致）
             const filteredTop1 = new Map();
-            for (const d of directions) {
+            for (const d of candidateCatalog) {
                 if (d.direction_id === selectedDirectionId)
                     continue;
                 filteredTop1.set(d.direction_id, d.top1);

@@ -23,6 +23,7 @@ export const OUTPUT_CAPS = {
     substitute: 1500, // 批评者候补（critic 口径，R-13）
     select: 2000, // decider 选择 + 最终包草案 + dissent
     authorize: 500, // verdict + reason
+    riskDisposition: 1000, // 每方向淘汰前一次 + 最终包一次书面风险处置
     confirm: 800, // vote + risk_refs + new_risks
     revise6: 2000, // Phase 6 修订（主张者）
     revise6Review: 1500, // Phase 6 修订复核

@@ -12,7 +12,7 @@ import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { type DeliberationResult } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
-import { type ConsensusResultV2, type ValidBallot } from './types.js';
+import { type ConsensusActionItem, type ConsensusResultV2, type RiskDecisionInput, type RiskRecord, type ValidBallot } from './types.js';
 import { EmbeddingProvider } from './embedding.js';
 export interface ConsensusOptions {
     onEvent?: (event: string) => void;
@@ -21,6 +21,14 @@ export interface ConsensusOptions {
     runId?: string;
     /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；CLI 缺省自建。 */
     scheduler?: QuotaScheduler;
+    /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
+    requestRiskDecisions?: (request: {
+        topic: string;
+        direction_id: string;
+        draft_hash: string;
+        action_items: ConsensusActionItem[];
+        risks: RiskRecord[];
+    }) => Promise<RiskDecisionInput[]>;
 }
 interface Direction {
     direction_id: string;
