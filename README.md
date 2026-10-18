@@ -34,7 +34,7 @@
 
 ## 现状
 
-- 架构方案：`~/workspace/architecture-plan.md`（gpt-6.1-sol max 制定，待按"模型无关"原则修订角色章节）
+- 架构方案：`~/workspace/architecture-plan.md`（gpt-6.1-sol max 制定，2026-10-18 已按"模型无关"原则修订角色章节，并将项目名更新为 witan）
 - 原型验证（已完成，代码在 `~/workspace/magpie-debate/`，仅作参考，不直接复用包名）：
   - 双模型辩论协议有效（首轮盲答 → 交叉质疑 → 收敛 → summarizer → verifier）
   - Codex CLI 登录复用打通；Gemini 走 AI Studio 免费 key 打通
