@@ -41,6 +41,13 @@ export function liveCliChildCount() {
 export class CliProviderBase {
     name;
     model;
+    /**
+     * CLI transports run the vendor CLI as a subprocess: the model keeps its
+     * native tool capability inside the CLI's sandbox. Read-only sandbox +
+     * isolated cwd mitigate, but do NOT verifiably disable tools —
+     * v2 zero-tool admission (§2 P5) therefore rejects CLI transports.
+     */
+    toolPolicy = 'sandboxed';
     binary;
     cwd;
     timeoutMs;

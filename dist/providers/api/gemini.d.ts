@@ -2,6 +2,8 @@ import type { AIProvider, ChatMessage, ProviderStatus } from '../types.js';
 export declare class GeminiApiProvider implements AIProvider {
     readonly name: string;
     readonly transport = "gemini-api";
+    /** 纯 chat API：实现从不传递 tools 参数，可验证无工具（v2 zero-tool 准入通过）。 */
+    readonly toolPolicy: "disabled";
     readonly model: string;
     private readonly apiKey;
     private client;

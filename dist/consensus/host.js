@@ -1,0 +1,363 @@
+/**
+ * 共识协议 v2 的 host 侧纯函数（无 IO、可单元测试）。
+ *
+ * 逐字对应 docs/consensus-v2.md：
+ * - §4.2 quorum 与分母口径（冻结 E）
+ * - §5 Phase 2 票面校验、聚合（top1 主分/score 次分/多数保护>50%/K_eff）、平票检测
+ * - §5 Phase 3 合并映射（每人每方向只计一次权重）、代表选择规则
+ * - §6 required_dissent_ids
+ * - Phase 6 共识等级计算（含独立支持条件、A=0 永不授予）
+ * - material_hash（sha256 规范化）
+ *
+ * 所有聚合由 host 计算，不由模型自报（§2 P4）。
+ */
+import { createHash } from 'node:crypto';
+/** 确定性 JSON 序列化（键排序），用于哈希。 */
+export function canonicalize(value) {
+    if (value === null || typeof value !== 'object')
+        return JSON.stringify(value) ?? 'null';
+    if (Array.isArray(value))
+        return `[${value.map(canonicalize).join(',')}]`;
+    const entries = Object.entries(value)
+        .filter(([, v]) => v !== undefined)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalize(v)}`).join(',')}}`;
+}
+export function sha256Hex(input) {
+    return createHash('sha256').update(input, 'utf8').digest('hex');
+}
+/**
+ * material_hash：规范化哈希，覆盖版本号 + 载荷。
+ * 随机展示标签、审计事件不进入哈希（§5 Phase 5）。
+ */
+export function materialHash(version, payload) {
+    return `sha256:${sha256Hex(canonicalize({ version, payload }))}`;
+}
+/** 文本规范化：去首尾空白、压缩空白、转小写。 */
+export function normalizeText(s) {
+    return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+/** risk_key：风险语义等价键 = 规范化文本哈希（§5 Phase 1）。 */
+export function riskKey(text) {
+    return sha256Hex(normalizeText(text)).slice(0, 16);
+}
+/**
+ * 严格票面校验。任一失败 → 整张票作废（invalid_ballot），不计入有效响应。
+ * 含禁自投（§4.3）：排名/打分出现自身 ID 即作废。
+ */
+export function validateBallot(raw, ctx) {
+    const errors = [];
+    const fail = (ok) => ({ ok, errors });
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        errors.push('ballot must be an object');
+        return fail(false);
+    }
+    const b = raw;
+    const validLabels = new Set(ctx.labelToProposal.keys());
+    const ownLabel = [...ctx.labelToProposal.entries()].find(([, pid]) => pid === ctx.ownProposalId)?.[0];
+    // ranked
+    if (!Array.isArray(b.ranked)) {
+        errors.push('ranked must be an array');
+        return fail(false);
+    }
+    const ranked = b.ranked;
+    if (ranked.some((x) => typeof x !== 'string')) {
+        errors.push('ranked must be string[]');
+        return fail(false);
+    }
+    const rankedStr = ranked;
+    if (new Set(rankedStr).size !== rankedStr.length) {
+        errors.push('ranked has duplicates');
+        return fail(false);
+    }
+    if (rankedStr.length > ctx.kTop) {
+        errors.push(`ranked length ${rankedStr.length} exceeds k_top ${ctx.kTop}`);
+        return fail(false);
+    }
+    for (const label of rankedStr) {
+        if (!validLabels.has(label)) {
+            errors.push(`ranked has unknown label "${label}"`);
+            return fail(false);
+        }
+    }
+    // 弃权：空 ranked + 空 scores。R-03：弃权分支同样先做完整票面校验
+    //（reasons 非法同样整票作废），只是不计入 Phase 2 quorum。
+    const scoresRaw = b.scores;
+    const scoresIsEmpty = scoresRaw === undefined ||
+        (typeof scoresRaw === 'object' && scoresRaw !== null && Object.keys(scoresRaw).length === 0);
+    if (rankedStr.length === 0) {
+        if (!scoresIsEmpty) {
+            errors.push('abstain ballot must have empty scores');
+            return fail(false);
+        }
+        if (b.reasons !== undefined) {
+            if (!b.reasons || typeof b.reasons !== 'object' || Array.isArray(b.reasons)) {
+                errors.push('reasons must be an object');
+                return fail(false);
+            }
+            if (Object.keys(b.reasons).length > 0) {
+                errors.push('abstain ballot must not carry reasons');
+                return fail(false);
+            }
+        }
+        return {
+            ok: true,
+            errors,
+            ballot: { voter: ctx.voterId, rankedIds: [], scoresById: {}, reasonsById: {} },
+        };
+    }
+    // scores
+    if (!scoresRaw || typeof scoresRaw !== 'object' || Array.isArray(scoresRaw)) {
+        errors.push('scores must be an object');
+        return fail(false);
+    }
+    const scores = scoresRaw;
+    const scoreLabels = Object.keys(scores);
+    // ranked 与 scores 的候选集合必须一致
+    const rankedSet = new Set(rankedStr);
+    const scoreSet = new Set(scoreLabels);
+    if (rankedSet.size !== scoreSet.size || ![...rankedSet].every((l) => scoreSet.has(l))) {
+        errors.push('ranked and scores must cover the same candidate set');
+        return fail(false);
+    }
+    const scoresByLabel = {};
+    for (const label of scoreLabels) {
+        if (!validLabels.has(label)) {
+            errors.push(`scores has unknown label "${label}"`);
+            return fail(false);
+        }
+        const v = scores[label];
+        if (!Number.isInteger(v) || v < 1 || v > 10) {
+            errors.push(`scores["${label}"] must be an integer 1..10`);
+            return fail(false);
+        }
+        scoresByLabel[label] = v;
+    }
+    // 排名顺序与分数顺序一致
+    for (let i = 1; i < rankedStr.length; i++) {
+        if (scoresByLabel[rankedStr[i]] > scoresByLabel[rankedStr[i - 1]]) {
+            errors.push('ranked order must be consistent with scores order');
+            return fail(false);
+        }
+    }
+    // 禁自投
+    if (ownLabel && (rankedSet.has(ownLabel) || scoreSet.has(ownLabel))) {
+        errors.push('self-vote is prohibited');
+        return fail(false);
+    }
+    // reasons key 合法性
+    const reasonsById = {};
+    if (b.reasons !== undefined) {
+        if (!b.reasons || typeof b.reasons !== 'object' || Array.isArray(b.reasons)) {
+            errors.push('reasons must be an object');
+            return fail(false);
+        }
+        for (const [label, text] of Object.entries(b.reasons)) {
+            if (!rankedSet.has(label)) {
+                errors.push(`reasons has label "${label}" not in ranked`);
+                return fail(false);
+            }
+            if (typeof text !== 'string') {
+                errors.push(`reasons["${label}"] must be a string`);
+                return fail(false);
+            }
+            reasonsById[ctx.labelToProposal.get(label)] = text;
+        }
+    }
+    const rankedIds = rankedStr.map((l) => ctx.labelToProposal.get(l));
+    const scoresById = {};
+    for (const [label, v] of Object.entries(scoresByLabel)) {
+        scoresById[ctx.labelToProposal.get(label)] = v;
+    }
+    return { ok: true, errors, ballot: { voter: ctx.voterId, rankedIds, scoresById, reasonsById } };
+}
+/**
+ * 聚合有效票。mapProposal 将 proposal_id 映射到 direction_id（合并后用；
+ * 未合并时为恒等映射）。每人每方向的主分只计一次 top-1 映射。
+ */
+export function aggregateBallots(ballots, mapProposal = (id) => id) {
+    const agg = new Map();
+    const ensure = (dir) => {
+        let c = agg.get(dir);
+        if (!c) {
+            c = { proposalId: dir, top1: 0, score: 0 };
+            agg.set(dir, c);
+        }
+        return c;
+    };
+    for (const b of ballots) {
+        if (b.rankedIds.length > 0) {
+            const dir = mapProposal(b.rankedIds[0]);
+            ensure(dir).top1 += 1; // 每人 top-1 只映射一次
+        }
+        // 次分：每人对每个成员取 max（合并后防重复计权）；未合并时即其打分
+        const perDir = new Map();
+        for (const [pid, s] of Object.entries(b.scoresById)) {
+            const dir = mapProposal(pid);
+            perDir.set(dir, Math.max(perDir.get(dir) ?? 0, s));
+        }
+        for (const [dir, s] of perDir)
+            ensure(dir).score += s;
+    }
+    return agg;
+}
+/** 按 (top1 desc, score desc) 排序。 */
+export function rankCandidates(agg) {
+    return [...agg.values()]
+        .sort((a, b) => b.top1 - a.top1 || b.score - a.score || (a.proposalId < b.proposalId ? -1 : 1))
+        .map((c, i) => ({ ...c, rank: i + 1 }));
+}
+/**
+ * 多数保护（R2-05）：top1 严格大于 50% 有效票的方向禁止被挤出。
+ * 返回受保护的 proposal_id/direction_id 集合。
+ */
+export function majorityProtected(ranked, validVotes) {
+    const out = new Set();
+    for (const c of ranked) {
+        if (c.top1 > validVotes / 2)
+            out.add(c.proposalId);
+    }
+    return out;
+}
+/** 平票检测：主分、次分都相同的连续组。 */
+export function detectTieGroups(ranked) {
+    const groups = [];
+    let cur = [];
+    for (const c of ranked) {
+        if (cur.length > 0 && (cur[0].top1 !== c.top1 || cur[0].score !== c.score)) {
+            if (cur.length > 1)
+                groups.push(cur);
+            cur = [];
+        }
+        cur.push(c);
+    }
+    if (cur.length > 1)
+        groups.push(cur);
+    return groups;
+}
+/**
+ * quorum：|E| ≥ 2 且有效响应数 ≥ max(quorum_min, ceil(|E|/2))。
+ * |E| < 2 → 准入时直接 blocked（不存在单模型 completed 分支）。
+ */
+export function checkQuorum(eligibleCount, validResponses, quorumMin) {
+    if (eligibleCount < 2) {
+        return { ok: false, reason: `eligible deliberators ${eligibleCount} < 2` };
+    }
+    const need = Math.max(quorumMin, Math.ceil(eligibleCount / 2));
+    if (validResponses < need) {
+        return { ok: false, reason: `valid responses ${validResponses} < quorum ${need}` };
+    }
+    return { ok: true };
+}
+/**
+ * 判定顺序互斥：unanimous → supermajority → plurality_decider → null。
+ * A=0 永不授予任何共识等级（R2-10）。
+ */
+export function computeConsensusLevel(inp) {
+    const { acceptWeight: A, frozenWeight: W_E, independentSupport, deciderAuthorized } = inp;
+    if (W_E <= 0)
+        return null;
+    if (A === 0)
+        return null; // 零赞成永不授予（R2-10）
+    if (!independentSupport)
+        return null; // §4.3 独立支持是必要条件
+    if (A === W_E)
+        return 'unanimous'; // E 全体 accept
+    if (3 * A >= 2 * W_E)
+        return 'supermajority'; // 2/3 含等号，精确整数运算
+    if (deciderAuthorized)
+        return 'plurality_decider';
+    return null;
+}
+/**
+ * required_dissent_ids = {filtered 且 top1 ≥ 70% 胜选者} ∪ {最终被否决} − {被合并}。
+ */
+export function requiredDissentIds(ctx) {
+    const out = new Set();
+    const threshold = 0.7 * ctx.winnerTop1;
+    for (const [id, top1] of ctx.filteredTop1) {
+        if (ctx.mergedIds.has(id))
+            continue;
+        if (top1 >= threshold)
+            out.add(id);
+    }
+    for (const id of ctx.finalRejected) {
+        if (!ctx.mergedIds.has(id))
+            out.add(id);
+    }
+    return [...out].sort();
+}
+/**
+ * 代表选择规则：top1 票数最高；并列取次分高者；仍并列取 proposal_id 字典序最小。
+ * 确定性，无随机。
+ */
+export function selectRepresentative(members) {
+    if (members.length === 0)
+        throw new Error('selectRepresentative: empty members');
+    const sorted = [...members].sort((a, b) => b.top1 - a.top1 || b.score - a.score || (a.proposalId < b.proposalId ? -1 : 1));
+    return sorted[0].proposalId;
+}
+// ---------------------------------------------------------------------------
+// 结构等价检查（§5 Phase 3；R2-06）
+// ---------------------------------------------------------------------------
+function normSet(values) {
+    return new Set((values ?? []).map(normalizeText).filter((s) => s.length > 0));
+}
+/**
+ * 结构等价：goal/constraints/key_actions/numeric_conditions 逐项等价，
+ * 且阻断风险的 risk_key 集合一致。任一字段缺失 → 未证明等价（不自动合并）。
+ */
+export function structuralEquivalent(a, b, blockerRiskKeysA, blockerRiskKeysB) {
+    const problems = [];
+    const requireText = (v, name) => {
+        if (!v || !normalizeText(v)) {
+            problems.push(`missing ${name}`);
+            return false;
+        }
+        return true;
+    };
+    const eqText = (x, y, name) => {
+        if (!requireText(x, `a.${name}`) || !requireText(y, `b.${name}`))
+            return;
+        if (normalizeText(x) !== normalizeText(y))
+            problems.push(`differ ${name}`);
+    };
+    const eqSet = (x, y, name) => {
+        const sx = normSet(x);
+        const sy = normSet(y);
+        if (sx.size === 0 || sy.size === 0) {
+            problems.push(`missing ${name}`);
+            return;
+        }
+        if (sx.size !== sy.size || ![...sx].every((v) => sy.has(v)))
+            problems.push(`differ ${name}`);
+    };
+    eqText(a.goal, b.goal, 'goal');
+    eqSet(a.constraints, b.constraints, 'constraints');
+    eqSet(a.key_actions, b.key_actions, 'key_actions');
+    eqSet(a.numeric_conditions, b.numeric_conditions, 'numeric_conditions');
+    if (blockerRiskKeysA.size === 0 && blockerRiskKeysB.size === 0) {
+        // 双方都无阻断风险：视为一致（不因"缺失"判不等）
+    }
+    else if (blockerRiskKeysA.size !== blockerRiskKeysB.size ||
+        ![...blockerRiskKeysA].every((k) => blockerRiskKeysB.has(k))) {
+        problems.push('differ blocker_risk_keys');
+    }
+    return { equivalent: problems.length === 0, problems };
+}
+/** cosine 相似度（embedding 提名用）。 */
+export function cosineSim(a, b) {
+    if (a.length !== b.length || a.length === 0)
+        return 0;
+    let dot = 0;
+    let na = 0;
+    let nb = 0;
+    for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if (na === 0 || nb === 0)
+        return 0;
+    return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}

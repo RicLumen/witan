@@ -14,6 +14,8 @@ import { withRetry } from '../../utils/retry.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
+    /** 纯 chat API：实现从不传递 tools 参数，可验证无工具（v2 zero-tool 准入通过）。 */
+    toolPolicy = 'disabled';
     model;
     apiKey;
     client = null;

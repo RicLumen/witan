@@ -6,6 +6,8 @@
  * user's subscriptions; it is not a product constraint.
  */
 
+import type { ConsensusV2Config } from '../consensus/types.js';
+
 export interface ParticipantConfig {
   /** Transport: 'codex-cli' | 'claude-code' | 'gemini-cli' | 'openai-compatible' | 'anthropic-api' | 'gemini-api' | 'mock' */
   transport: string;
@@ -39,6 +41,8 @@ export interface WitanConfig {
   deliberation?: {
     max_rounds?: number;
   };
+  /** 共识协议 v2 配置段（可选；缺省用文档 §9 默认值）。 */
+  consensus_v2?: ConsensusV2Config;
 }
 
 export const DEFAULT_CONFIG: WitanConfig = {
