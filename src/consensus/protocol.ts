@@ -392,7 +392,7 @@ function transitionRisk(
  * 3. 仍无 → null（调用方按 require_peer_review 决定阻塞或降级）。
  * 排除：主张者（含候补）、代表原作者、全部 co_authors（R-12 用完整作者集合）。
  */
-function selectCritic(
+export function selectCritic(
   d: Direction,
   E: string[],
   available: Map<string, AIProvider>,
@@ -945,9 +945,11 @@ export async function deliberateV2(
       const decided = new Map<string, GrayVerdict>(); // pairKey -> verdict 缓存
       const pairKey = (a: string, b: string) => [a, b].sort().join('|');
 
-      // embedding 提名（含长度策略校验，R-16）
+      // embedding 提名（含长度策略校验，R-16）：对全部候选编码，
+      // 补位候选同样需要相似度（R-17），故一次编码整个候选池
+      const poolIds = ranked.map((c) => c.proposalId);
       let sims = new Map<string, number>();
-      const vectors = await embedding.embed(selectedIds.map((pid) => proposalById.get(pid)!.data.proposal));
+      const vectors = await embedding.embed(poolIds.map((pid) => proposalById.get(pid)!.data.proposal));
       if (vectors === null || embSpec.model === '') {
         audit.record('dedup_no_embedding', { reason: vectors === null ? 'embed failed' : 'model not configured' });
         emit('dedup: embedding unavailable, conservative no-merge');
@@ -966,11 +968,11 @@ export async function deliberateV2(
           }
           return t.length;
         };
-        const okLen = selectedIds.every((pid) => effLen(proposalById.get(pid)!.data.proposal) >= 0);
+        const okLen = poolIds.every((pid) => effLen(proposalById.get(pid)!.data.proposal) >= 0);
         if (okLen) {
-          for (let i = 0; i < selectedIds.length; i++) {
-            for (let j = i + 1; j < selectedIds.length; j++) {
-              sims.set(pairKey(selectedIds[i], selectedIds[j]), cosineSim(vectors[i], vectors[j]));
+          for (let i = 0; i < poolIds.length; i++) {
+            for (let j = i + 1; j < poolIds.length; j++) {
+              sims.set(pairKey(poolIds[i], poolIds[j]), cosineSim(vectors[i], vectors[j]));
             }
           }
         } else {

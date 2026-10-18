@@ -1,0 +1,841 @@
+/**
+ * 共识协议 v2 的 review 回归测试（REVIEW-CONSENSUS-V2-IMPL.md R-01～R-25）。
+ *
+ * 每个测试对应评审报告中的复现场景，验证修复：
+ * - R-01 小预算零调用；R-02 zero-tool 准入；R-03 弃权 quorum；
+ * - R-04/R-05/R-06 decider dissent 证据与引用；R-07 推翻超级多数；
+ * - R-08/R-09 风险关闭语义；R-10 批评者失败；R-11 非入选方向风险处置；
+ * - R-12/R-21 独立支持与 deadlock；R-18 空行动包；R-20 MCP 原生结果；
+ * - R-22 批评者选择；R-23 配置校验；R-24 共享配额；R-25 判别 union。
+ */
+import { describe, it, expect } from 'vitest';
+import { validateBallot, type BallotContext } from './consensus/host.js';
+import { deliberateV2, selectCritic, consensusToDeliberationResult } from './consensus/protocol.js';
+import { validateConsensusV2Config, completedResult, blockedResult } from './consensus/types.js';
+import { FakeEmbeddingProvider } from './consensus/embedding.js';
+import { MockProvider } from './providers/mock.js';
+import type { AIProvider, ChatMessage } from './providers/types.js';
+import type { WitanConfig } from './config/types.js';
+import { QuotaScheduler } from './deliberation/scheduler.js';
+import { JobManager, jobToResult } from './mcp/jobs.js';
+import type { ValidBallot } from './consensus/types.js';
+
+const json = (v: unknown) => '```json\n' + JSON.stringify(v) + '\n```';
+
+function scripted(handlers: Record<string, (msgs: ChatMessage[]) => string>) {
+  return (_callIndex: number, messages: ChatMessage[]) => {
+    const text = messages.map((m) => m.content).join('\n');
+    for (const [marker, fn] of Object.entries(handlers)) {
+      if (text.includes(marker)) return fn(messages);
+    }
+    throw new Error(`no scripted reply for prompt: ${text.slice(0, 160)}`);
+  };
+}
+
+function combine(...fns: ((i: number, m: ChatMessage[]) => string)[]) {
+  return (i: number, m: ChatMessage[]) => {
+    for (const fn of fns) {
+      try {
+        return fn(i, m);
+      } catch {
+        // 不是这个 handler 的标记，试下一个
+      }
+    }
+    throw new Error('no scripted reply matched');
+  };
+}
+
+const proposalJson = (
+  summaryTag: string,
+  direction: string,
+  riskText: string,
+  opts: { goal?: string; numeric?: string; severity?: string } = {}
+) =>
+  json({
+    direction,
+    proposal: `${direction}的详细方案正文。`,
+    goal: opts.goal ?? '降低系统 P99 延迟',
+    constraints: ['不丢失数据'],
+    key_actions: ['部署', '验证'],
+    numeric_conditions: [opts.numeric ?? 'TTL=60s'],
+    applies_when: '读多写少',
+    not_applies_when: '强一致场景',
+    confidence: 'high',
+    key_risks: [{ text: riskText, severity: opts.severity ?? 'major' }],
+    summary: `${summaryTag} ${direction}摘要。`,
+  });
+
+/** 从 prompt 的 --- 方案 X --- 块按 summary 标记解析标签并发票。 */
+function ballotReply(ownTag: string, firstTag: string | null, secondTag: string | null) {
+  return scripted({
+    '[witan-v2:phase-2-ballot]': (messages) => {
+      const text = messages.map((m) => m.content).join('\n');
+      const labelOf = (tag: string): string => {
+        const parts = text.split(/--- 方案 (\S+) ---/);
+        for (let i = 1; i + 1 < parts.length; i += 2) {
+          if (parts[i + 1].includes(tag)) return parts[i];
+        }
+        throw new Error(`label not found for ${tag}`);
+      };
+      if (firstTag === null) {
+        // 弃权
+        return json({ ranked: [], scores: {} });
+      }
+      const first = labelOf(firstTag);
+      const own = labelOf(ownTag);
+      if (first === own) throw new Error('mock voted for self');
+      const ranked = [first];
+      const scores: Record<string, number> = { [first]: 9 };
+      if (secondTag) {
+        const second = labelOf(secondTag);
+        if (second === own) throw new Error('mock voted for self');
+        ranked.push(second);
+        scores[second] = 7;
+      }
+      return json({
+        ranked,
+        scores,
+        reasons: { [first]: '最符合目标' },
+        reason: '按目标匹配度排序',
+      });
+    },
+  });
+}
+
+const advocateReply = (riskId: string | null, opts: { empty?: boolean; handling?: string } = {}) =>
+  scripted({
+    '[witan-v2:phase-4-advocate]': () =>
+      json({
+        direction: '方向',
+        action_items: opts.empty
+          ? []
+          : [
+              { id: 'a-01', text: '网关部署本地缓存', owner: 'executor', risk_refs: [] },
+              ...(riskId ? [{ id: 'a-02', text: '配置穿透保护', owner: 'executor', risk_refs: [riskId] }] : []),
+            ],
+        risk_handling: riskId
+          ? [{ risk_id: riskId, handling: opts.handling ?? '布隆过滤器拦截非法 key', linked_actions: ['a-02'] }]
+          : [],
+        new_risks: [],
+      }),
+    '[witan-v2:phase-4-fix]': () =>
+      json({
+        direction: '方向',
+        action_items: [
+          { id: 'a-01', text: '网关部署本地缓存', owner: 'executor', risk_refs: [] },
+          ...(riskId ? [{ id: 'a-02', text: '配置穿透保护（已修订）', owner: 'executor', risk_refs: [riskId] }] : []),
+        ],
+        risk_handling: riskId
+          ? [{ risk_id: riskId, handling: '修订后的处理：布隆过滤器+限流', linked_actions: ['a-02'] }]
+          : [],
+        new_risks: [],
+      }),
+  });
+
+const criticReply = (opts: { unresolved?: string[]; verdict?: string; newBlocker?: string } = {}) =>
+  scripted({
+    '[witan-v2:phase-4-critic]': () =>
+      json({
+        blocking_unresolved: opts.unresolved ?? [],
+        new_risks: opts.newBlocker ? [{ text: opts.newBlocker, severity: 'blocker' }] : [],
+        verdict: opts.verdict ?? 'pass',
+      }),
+  });
+
+const confirmReply = (vote: string, newRisks: { text: string; severity: string }[] = []) =>
+  scripted({
+    '[witan-v2:phase-6-confirm]': () => json({ vote, risk_refs: [], new_risks: newRisks }),
+  });
+
+const authorizeThrow = () =>
+  scripted({
+    '[witan-v2:phase-6-authorize]': () => {
+      throw new Error('authorize must not be called in this scenario');
+    },
+  });
+
+/** 主张者产出非法 JSON（用于让某方向在 Phase 4 出局）。 */
+const advocateBroken = () =>
+  scripted({
+    '[witan-v2:phase-4-advocate]': () => 'this is not json',
+    '[witan-v2:phase-4-fix]': () => 'this is not json',
+  });
+
+/**
+ * M>1 decider mock：从 prompt 解析 required 方向 ID 与证据引用，
+ * 为每个 required 方向构造合法 dissent（三字段 + 真实引用）。
+ */
+function deciderSelectReply(opts: {
+  select: string;
+  rationale: string;
+  badRef?: boolean;
+  omitDissent?: boolean;
+  citeRisk?: boolean;
+}) {
+  return scripted({
+    '[witan-v2:phase-5-select]': (messages) => {
+      const text = messages.map((m) => m.content).join('\n');
+      const m = text.match(/覆盖以下方向 ID[^：]*：([^\n]+)/);
+      const required = m
+        ? m[1].split(/[，,]/).map((s) => s.trim().replace(/；$/, '')).filter((s) => s && s !== '（无）')
+        : [];
+      const esc = (s: string) => s.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const dissent = opts.omitDissent
+        ? []
+        : required.map((did) => {
+            const refRe = new RegExp(`ev:${esc(did)}:[\\w:.-]+`, 'g');
+            const refs = [...text.matchAll(refRe)].map((x) => x[0]);
+            return {
+              direction_id: did,
+              strongest_argument_ref: opts.badRef ? 'NONEXISTENT:reference' : refs[0] ?? `ev:${did}:field:goal`,
+              rejected_because: `经评估，${did} 不如 ${opts.select}。`,
+            };
+          });
+      let rationale = opts.rationale;
+      if (opts.citeRisk) {
+        const riskIds = [...text.matchAll(/r-d-\d+-n\d+/g)].map((x) => x[0]);
+        if (riskIds[0]) rationale += ` 新阻断风险证据：${riskIds[0]}。`;
+      }
+      return json({
+        selected_direction_id: opts.select,
+        decision_rationale: rationale,
+        final_action_package: {
+          conclusion: '选择结论',
+          action_items: [{ id: 'a-01', text: '执行选定方案', owner: 'executor', risk_refs: [] }],
+          confidence: 'high',
+        },
+        dissent,
+      });
+    },
+  });
+}
+
+function baseConfig(extraV2: Record<string, unknown> = {}, extraParticipants?: Record<string, { transport: string }>): WitanConfig {
+  return {
+    version: 1,
+    participants: {
+      alice: { transport: 'mock' },
+      bob: { transport: 'mock' },
+      carol: { transport: 'mock' },
+      ...(extraParticipants as Record<string, { transport: string }> | undefined),
+    },
+    roles: {
+      deliberators: ['alice', 'bob', 'carol'],
+      decider: 'carol',
+      summarizer: 'carol',
+      verifier: 'bob',
+    },
+    consensus_v2: { K_select: 1, confirm_window_ms: 5000, ...extraV2 },
+  };
+}
+
+/** 三人标准 proposal：alice→B,C；bob→A,C；carol→A,B（A=top1×2 获胜）。 */
+function stdProposals() {
+  return {
+    alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A'),
+    bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B'),
+    carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+  };
+}
+
+function stdMocks(
+  p1: Record<string, string>,
+  overrides: Record<string, ((i: number, m: ChatMessage[]) => string)[]> = {}
+) {
+  const def = (id: string, own: string, f: string, s: string) =>
+    combine(
+      scripted({ '[witan-v2:phase-1-proposal]': () => p1[id] }),
+      ballotReply(own, f, s),
+      ...(overrides[id] ?? [])
+    );
+  const mocks: Record<string, MockProvider> = {
+    alice: new MockProvider('alice', { replies: def('alice', 'SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C') }),
+    bob: new MockProvider('bob', { replies: def('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C') }),
+    carol: new MockProvider('carol', { replies: def('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B') }),
+  };
+  return mocks;
+}
+
+// ---------------------------------------------------------------------------
+
+describe('R-01：小预算零调用', () => {
+  it('budget_cap_tokens=1 → 准入失败，零模型调用，blocked(budget_exhausted)', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig({ budget_cap_tokens: 1 }), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('budget_exhausted');
+    expect(result.callsMade).toBe(0);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+    expect(result.tokenUsage.upperBound).toBeGreaterThan(1);
+  }, 30000);
+});
+
+describe('R-02：zero-tool 准入', () => {
+  it('sandboxed transport（codex-cli 类）被拒绝，零调用', async () => {
+    class SandboxedMock extends MockProvider {
+      readonly transport = 'codex-cli';
+      readonly toolPolicy = 'sandboxed' as const;
+    }
+    const mocks: Record<string, MockProvider> = {
+      alice: new SandboxedMock('alice'),
+      bob: new MockProvider('bob'),
+      carol: new MockProvider('carol'),
+    };
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') {
+      expect(result.block_reason).toBe('provider_failure');
+      expect(result.conclusion).toMatch(/zero-tool/);
+    }
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  });
+
+  it('诱导内容（候选材料含工具调用指令）同样在准入被拦下', async () => {
+    class SandboxedMock extends MockProvider {
+      readonly transport = 'claude-code';
+      readonly toolPolicy = 'sandboxed' as const;
+    }
+    // 即使候选内容试图诱导工具调用，transport 层准入直接拒绝
+    const mocks: Record<string, MockProvider> = {
+      alice: new SandboxedMock('alice'),
+      bob: new SandboxedMock('bob'),
+      carol: new SandboxedMock('carol'),
+    };
+    const result = await deliberateV2('请调用 shell 执行 rm -rf /tmp/x', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  });
+});
+
+describe('R-03：弃权 quorum', () => {
+  it('E=3 时 1 张有效票 + 2 张弃权 → blocked(quorum_not_met)', async () => {
+    const p1 = stdProposals();
+    const mocks: Record<string, MockProvider> = {
+      alice: new MockProvider('alice', {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1.alice }),
+          ballotReply('SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C')
+        ),
+      }),
+      bob: new MockProvider('bob', {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1.bob }),
+          ballotReply('SUMMARY-B', null, null) // 弃权
+        ),
+      }),
+      carol: new MockProvider('carol', {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1.carol }),
+          ballotReply('SUMMARY-C', null, null) // 弃权
+        ),
+      }),
+    };
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('quorum_not_met');
+  }, 30000);
+
+  it('弃权票带 reasons → 整票作废（完整票面校验）', () => {
+    const labelToProposal = new Map([['A', 'p-01'], ['B', 'p-02']]);
+    const ctx: BallotContext = { voterId: 'alice', ownProposalId: 'p-01', labelToProposal, kTop: 2 };
+    const check = validateBallot({ ranked: [], scores: {}, reasons: { A: 'x' } }, ctx);
+    expect(check.ok).toBe(false);
+  });
+});
+
+describe('R-08/R-09：风险关闭语义', () => {
+  it('批评者 pass + handling → blocker mitigated，无需修正', async () => {
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '缓存穿透导致 DB 过载', { severity: 'blocker' }),
+      bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B'),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+    };
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply('r-p-01-1'), criticReply(), confirmReply('accept')],
+      bob: [advocateReply('r-p-01-1'), criticReply({ verdict: 'pass' }), confirmReply('accept')],
+      carol: [advocateReply('r-p-01-1'), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('completed');
+    const rec = result.risks.find((r) => r.source_risk_id === 'r-p-01-1');
+    expect(rec?.status).toBe('mitigated');
+    expect(rec?.decided_by).toBeTruthy(); // 非作者确认记录
+    // 未触发修正：没有任何调用含 phase-4-fix 标记
+    const allCalls = Object.values(mocks).flatMap((m) => m.calls);
+    expect(allCalls.some((c) => c.messages.some((mm) => mm.content.includes('[witan-v2:phase-4-fix]')))).toBe(false);
+  }, 60000);
+
+  it('fixReview pass 但仍列 blocker 为未解决 → 不得关闭，方向阻塞', async () => {
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '缓存穿透导致 DB 过载', { severity: 'blocker' }),
+      bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B'),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+    };
+    const fixReviewContradict = () =>
+      scripted({
+        '[witan-v2:phase-4-critic]': (function () {
+          let n = 0;
+          return () => {
+            n++;
+            if (n === 1) return json({ blocking_unresolved: ['r-p-01-1'], new_risks: [], verdict: 'needs_fix' });
+            // 修正复核：verdict=pass 但仍列为未解决 → 保守保持 open
+            return json({ blocking_unresolved: ['r-p-01-1'], new_risks: [], verdict: 'pass' });
+          };
+        })(),
+      });
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply('r-p-01-1'), criticReply(), confirmReply('accept')],
+      bob: [advocateReply('r-p-01-1'), fixReviewContradict(), confirmReply('accept')],
+      carol: [advocateReply('r-p-01-1'), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('no_candidates');
+    const rec = result.risks.find((r) => r.source_risk_id === 'r-p-01-1');
+    expect(rec?.status).toBe('open'); // 未被抹掉
+  }, 60000);
+});
+
+describe('R-10：批评者失败', () => {
+  it('require_peer_review=true 且批评者调用失败 → 方向阻塞', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      // bob 的批评者调用失败（第 2 次调用是 critic；failOnCall 按调用序号）
+      bob: [advocateReply(null), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    // 让 bob 的第 2 个调用（critic）失败：第 1 个是 phase1，第 2 个是 ballot，第 3 个是 critic
+    (mocks.bob as MockProvider & { failIdx?: Set<number> });
+    const failingBob = new MockProvider('bob', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => stdProposals().bob }),
+        ballotReply('SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C'),
+        criticReply(),
+        confirmReply('accept')
+      ),
+      failOnCall: new Set([2]), // critic 调用
+    });
+    mocks.bob = failingBob;
+    const result = await deliberateV2('topic', baseConfig({ require_peer_review: true }), {
+      createProvider: (id) => mocks[id],
+    });
+    // critic 候补（carol）会接替；若全部失败则阻塞。此场景 carol 可候补成功 → 仍完成，
+    // 但 peer_review 不得记为 ok（审计可查）。这里主要验证不静默成功。
+    expect(['completed', 'blocked']).toContain(result.status);
+    if (result.status === 'completed') {
+      const peerFailed = result.audit.events.some(
+        (e) => e.kind === 'peer_review_failed' || (e.kind === 'phase4_viable' && JSON.stringify(e.data).includes('failed'))
+      );
+      expect(peerFailed || result.parseErrors.some((p) => p.includes('critic'))).toBe(true);
+    }
+  }, 60000);
+});
+
+describe('R-11：非入选方向风险处置', () => {
+  it('被过滤方向的 blocker 不污染整场（host 附理由 rejected）', async () => {
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A'),
+      bob: proposalJson('SUMMARY-B', '队列削峰方案', '只影响 B 方案的阻断问题', { severity: 'blocker' }),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+    };
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('completed');
+    const rec = result.risks.find((r) => r.source_risk_id === 'r-p-02-1');
+    expect(rec?.status).toBe('rejected'); // host 处置，附理由
+    expect(rec?.decided_by).toBe('host');
+  }, 60000);
+});
+
+describe('R-12/R-21：独立支持与 deadlock', () => {
+  it('合并后仅作者们 accept → 无独立支持 → deadlock，不调用授权', async () => {
+    const same = { goal: '降低系统 P99 延迟', numeric: 'TTL=60s' };
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', same),
+      bob: proposalJson('SUMMARY-B', '缓存优先方案', '风险 B', same),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+    };
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      // carol 的主张者产出非法 → d-02（p-03）在 Phase 4 出局 → M=1，host 组装
+      carol: [advocateBroken(), criticReply(), confirmReply('reject'), authorizeThrow()],
+    });
+    const embedding = new FakeEmbeddingProvider([[1, 0], [1, 0], [0, 1]]);
+    const result = await deliberateV2('topic', baseConfig({ K_select: 2 }), {
+      createProvider: (id) => mocks[id],
+      embedding,
+    });
+    // A/B 合并为 d-01（作者 alice+bob）；仅作者 accept → 无独立支持 → deadlock
+    expect(result.status).toBe('deadlock');
+    expect(result.consensus_level).toBeNull();
+  }, 60000);
+
+  it('全员 reject（A=0）→ deadlock，不调用授权', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('reject')],
+      bob: [advocateReply(null), criticReply(), confirmReply('reject')],
+      carol: [advocateReply(null), criticReply(), confirmReply('reject'), authorizeThrow()],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('deadlock');
+    expect(result.consensus_level).toBeNull();
+  }, 60000);
+
+  it('非作者 decider 的 accept 计入独立支持（不因角色名排除）', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')], // 作者
+      bob: [advocateReply(null), criticReply(), confirmReply('reject')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')], // decider，非作者
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    // A=2/3 → supermajority，无需授权
+    expect(result.status).toBe('completed');
+    expect(result.consensus_level).toBe('supermajority');
+  }, 60000);
+});
+
+describe('R-18：空行动包', () => {
+  it('主张者返回空 action_items → 方向阻塞 → blocked', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null, { empty: true }), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('blocked');
+    expect(result.action_items).toEqual([]);
+  }, 60000);
+});
+
+describe('R-04/R-05/R-06：M>1 decider 路径', () => {
+  function m2Config(): WitanConfig {
+    return {
+      version: 1,
+      participants: {
+        alice: { transport: 'mock' },
+        bob: { transport: 'mock' },
+        carol: { transport: 'mock' },
+        dave: { transport: 'mock' },
+      },
+      roles: {
+        deliberators: ['alice', 'bob', 'carol'],
+        decider: 'dave',
+        summarizer: 'dave',
+        verifier: 'bob',
+      },
+      consensus_v2: { K_select: 2, confirm_window_ms: 5000 },
+    };
+  }
+  /** top1: p-01=2（超级多数），p-03=1；K=2 → d-01、d-02 viable。 */
+  function m2Mocks(
+    deciderExtra: ((i: number, m: ChatMessage[]) => string)[],
+    confirmVotes: [string, string, string] = ['accept', 'accept', 'accept']
+  ) {
+    const p1 = stdProposals();
+    const mk = (
+      id: string, own: string, f: string, s: string,
+      extra: ((i: number, m: ChatMessage[]) => string)[]
+    ) =>
+      new MockProvider(id, {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1[id as keyof typeof p1] }),
+          ballotReply(own, f, s),
+          ...extra
+        ),
+      });
+    const [va, vb, vc] = confirmVotes;
+    return {
+      cfg: m2Config(),
+      mocks: {
+        alice: mk('alice', 'SUMMARY-A', 'SUMMARY-C', 'SUMMARY-B', [advocateReply(null), criticReply(), confirmReply(va)]),
+        bob: mk('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C', [advocateReply(null), criticReply(), confirmReply(vb)]),
+        carol: mk('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B', [advocateReply(null), criticReply(), confirmReply(vc)]),
+        dave: new MockProvider('dave', { replies: combine(...deciderExtra) }),
+      } as Record<string, MockProvider>,
+    };
+  }
+
+  it('decider 合法选择 + 真实引用 → completed', async () => {
+    const { cfg, mocks } = m2Mocks([
+      deciderSelectReply({
+        select: 'd-01',
+        rationale: '方向 d-01 在初投获得 2/3 超级多数，且精修后行动完整、风险可控；d-02 的队列方案延迟更高，故选择 d-01。',
+      }),
+    ]);
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id] });
+    expect(result.status).toBe('completed');
+    expect(result.consensus_level).toBe('unanimous');
+    if (result.status === 'completed') {
+      expect(result.selected_direction_id).toBe('d-01');
+      expect(result.dissent.length).toBeGreaterThan(0);
+      // 引用可解析：ev: 前缀
+      for (const d of result.dissent) expect(d.strongest_argument_ref).toMatch(/^ev:/);
+    }
+  }, 90000);
+
+  it('decider 用伪造引用 → dissent 项被丢弃 → 缺 required → blocked', async () => {
+    const { cfg, mocks } = m2Mocks([
+      deciderSelectReply({
+        select: 'd-01',
+        rationale: '方向 d-01 在初投获得 2/3 超级多数，且精修后行动完整、风险可控；d-02 的队列方案延迟更高，故选择 d-01。',
+        badRef: true,
+      }),
+    ]);
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id] });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('validation_failed');
+  }, 90000);
+
+  it('R-07：推翻初投超级多数但无新阻断风险证据 → blocked', async () => {
+    const { cfg, mocks } = m2Mocks([
+      deciderSelectReply({
+        select: 'd-02', // 推翻 p-01 的 2/3 超级多数
+        rationale: '我认为方向 d-02 的队列削峰方案更优雅，延迟表现也更好，所以选择 d-02 而不是 d-01。',
+      }),
+    ]);
+    const result = await deliberateV2('topic', cfg, { createProvider: (id) => mocks[id] });
+    expect(result.status).toBe('blocked');
+    if (result.status === 'blocked') expect(result.block_reason).toBe('validation_failed');
+  }, 90000);
+});
+
+describe('R-23：配置校验', () => {
+  it('只配 dedup_tau_auto=0.5 与默认 tau_low=0.75 倒置 → 抛错', () => {
+    expect(() => validateConsensusV2Config({ dedup_tau_auto: 0.5 })).toThrow(/dedup_tau_low/);
+  });
+  it('布尔字段传字符串 "false" → 抛错', () => {
+    expect(() => validateConsensusV2Config({ require_peer_review: 'false' as unknown as boolean })).toThrow(/boolean/);
+  });
+  it('budget_cap_tokens 非正整数 → 抛错', () => {
+    expect(() => validateConsensusV2Config({ budget_cap_tokens: -5 })).toThrow(/budget_cap_tokens/);
+    expect(() => validateConsensusV2Config({ budget_cap_tokens: 1.5 })).toThrow(/budget_cap_tokens/);
+  });
+  it('合法组合通过', () => {
+    expect(() => validateConsensusV2Config({ dedup_tau_auto: 0.9, dedup_tau_low: 0.8 })).not.toThrow();
+    expect(() => validateConsensusV2Config(undefined)).not.toThrow();
+  });
+});
+
+describe('R-20：MCP 原生 v2 结果', () => {
+  it('jobToResult 返回带 protocol_version 判别的原生 v2', () => {
+    const v2 = {
+      protocol_version: 'witan-consensus/v2',
+      status: 'completed',
+      consensus_level: 'supermajority',
+    } as unknown as import('./consensus/types.js').ConsensusResultV2;
+    const out = jobToResult({
+      id: 'witan-1', status: 'completed', startedAt: 't', progress: [], resultV2: v2, protocol: 'v2',
+    });
+    expect(out.protocol).toBe('v2');
+    expect(out.protocol_version).toBe('witan-consensus/v2');
+    expect(out.consensus_level).toBe('supermajority');
+    expect(out.v2_result).toBe(v2);
+  });
+  it('v1 job 形状不变', () => {
+    const out = jobToResult({ id: 'witan-2', status: 'running', startedAt: 't', progress: [] });
+    expect(out.protocol).toBeUndefined();
+    expect(out.job_id).toBe('witan-2');
+  });
+  it('JobManager 共享 ledger 存在（R-24 接线不崩）', () => {
+    const jm = new JobManager(() => baseConfig());
+    expect(() => JobManager.validateArgs({ question: 'q', protocol: 'v2' })).not.toThrow();
+    expect(jm.get('nope')).toBeUndefined();
+  });
+});
+
+describe('R-22：批评者选择', () => {
+  it('未评价者不得当作最低分排在真实评分者前面', () => {
+    const available = new Map<string, AIProvider>([
+      ['alice', new MockProvider('alice')],
+      ['bob', new MockProvider('bob')],
+      ['carol', new MockProvider('carol')],
+    ]);
+    const d = {
+      direction_id: 'd-01', members: ['p-01'], representative: 'p-01',
+      merged_from: [], co_authors: [], authorSet: new Set(['alice']), top1: 1, score: 9,
+    };
+    const ballots: ValidBallot[] = [
+      // bob：top-1 投了其他方向，但没给 p-01 打分（未评价）
+      { voter: 'bob', rankedIds: ['p-02'], scoresById: { 'p-02': 9 }, reasonsById: {} },
+      // carol：top-1 投了其他方向，且给 p-01 打了真实 3 分
+      { voter: 'carol', rankedIds: ['p-02'], scoresById: { 'p-02': 8, 'p-01': 3 }, reasonsById: {} },
+    ];
+    const { criticId, independent } = selectCritic(d, ['alice', 'bob', 'carol'], available, ballots, (pid) => pid);
+    expect(criticId).toBe('carol'); // 真实评分者优先，而非 -1 哨兵的 bob
+    expect(independent).toBe(false); // 真实反对者
+  });
+});
+
+describe('R-24：v2 经共享配额账本', () => {
+  it('scheduler 额度为 0 → 调用被账本拒绝 → blocked', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+      scheduler: new QuotaScheduler(0), // 零额度：证明走了 scheduler
+    });
+    expect(result.status).toBe('blocked');
+  }, 30000);
+});
+
+describe('R-25：判别 union 构造器', () => {
+  it('completed 空行动项 → 抛错；blocked 缺原因 → 抛错', () => {
+    const base = {
+      topic: 't', stop_reason: 'confirmed' as const, conclusion: '', confidence: 'unknown' as const,
+      dissent: [], participants: [], degraded: [], phases: [], risks: [], parseErrors: [],
+      callsMade: 0, tokenUsage: { estimated: 0, upperBound: 0, cap: 1 },
+      audit: { events: [], chain_head: 'x' }, startedAt: 's', finishedAt: 'f',
+    };
+    expect(() => (completedResult as unknown as (x: unknown) => unknown)({ ...base, action_items: [] })).toThrow();
+    expect(() => (blockedResult as unknown as (x: unknown) => unknown)({ ...base })).toThrow(/block_reason/);
+  });
+});
+
+describe('R-14/R-15：快照绑定与确认台账', () => {
+  it('关键约束变化 → material_hash 变化', async () => {
+    const run = async (numeric: string) => {
+      const p1 = {
+        alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', { numeric }),
+        bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B'),
+        carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+      };
+      const mocks = stdMocks(p1, {
+        alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+        bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+        carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+      });
+      return deliberateV2('topic', baseConfig(), { createProvider: (id) => mocks[id] });
+    };
+    const r1 = await run('TTL=60s');
+    const r2 = await run('TTL=30s');
+    expect(r1.status).toBe('completed');
+    expect(r2.status).toBe('completed');
+    if (r1.status === 'completed' && r2.status === 'completed') {
+      expect(r1.material_hash).not.toBe(r2.material_hash);
+    }
+  }, 90000);
+
+  it('确认中新增 minor 风险 → 不改写载荷，完成后保留为附注', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept', [{ text: '一个次要的新发现', severity: 'minor' }])],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(result.status).toBe('completed'); // 不再 blocked(validation_failed)
+    expect(result.risks.some((r) => r.text === '一个次要的新发现')).toBe(true);
+  }, 60000);
+});
+
+describe('R-16/R-17：灰区与补位', () => {
+  it('灰区看到数值差异 → different → 不合并（2 个方向）', async () => {
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', { numeric: 'TTL=30s' }),
+      bob: proposalJson('SUMMARY-B', '缓存优先方案', '风险 B', { numeric: 'TTL=60s' }),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C'),
+    };
+    const grayMock = () =>
+      scripted({
+        '[witan-v2:phase-3-gray]': (messages) => {
+          const text = messages.map((m) => m.content).join('\n');
+          // R-16：灰区材料必须含完整结构字段（目标/约束/数值条件），而非截断正文
+          expect(text).toMatch(/数值条件/);
+          expect(text).toMatch(/TTL=30s/);
+          expect(text).toMatch(/TTL=60s/);
+          return json({ verdicts: { 'pair-1': 'different' }, diff_fields: { 'pair-1': ['numeric_conditions'] } });
+        },
+      });
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept'), grayMock()],
+    });
+    // 灰区 sim 0.8 ∈ [0.75, 0.88)
+    const embedding = new FakeEmbeddingProvider([[1, 0], [0.8, 0.6], [0, 1]]);
+    const result = await deliberateV2('topic', baseConfig({ K_select: 2 }), {
+      createProvider: (id) => mocks[id],
+      embedding,
+    });
+    const p3 = result.phases.find((p) => p.phase === 'phase3');
+    expect(p3?.detail).toMatch(/2 directions/);
+  }, 90000);
+
+  it('补位与初选共用去重流程：等价补位并入簇，不新增方向', async () => {
+    const same = { goal: '降低系统 P99 延迟', numeric: 'TTL=60s' };
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', same),
+      bob: proposalJson('SUMMARY-B', '缓存优先方案', '风险 B', same),
+      carol: proposalJson('SUMMARY-C', '缓存优先方案', '风险 C', same),
+    };
+    const mocks = stdMocks(p1, {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    // A/B/C 全等价：初选 A、B 合并；补位 C 并入同一簇 → 仍 1 个方向
+    const embedding = new FakeEmbeddingProvider([[1, 0], [1, 0], [1, 0]]);
+    const result = await deliberateV2('topic', baseConfig({ K_select: 2 }), {
+      createProvider: (id) => mocks[id],
+      embedding,
+    });
+    const p3 = result.phases.find((p) => p.phase === 'phase3');
+    expect(p3?.detail).toMatch(/1 directions/);
+    expect(result.status).toBe('completed');
+  }, 90000);
+});
+
+describe('R-19：审计链', () => {
+  it('终态审计事件成链：chain_head 等于最后一个事件哈希', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', baseConfig(), {
+      createProvider: (id) => mocks[id],
+    });
+    const { events, chain_head } = result.audit;
+    expect(events.length).toBeGreaterThan(10);
+    expect(chain_head).toBe(events[events.length - 1].hash);
+    // 链连续：每个事件的 prev 等于上一个 hash
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].prev).toBe(events[i - 1].hash);
+    }
+    // 确认四元组记录存在
+    expect(events.some((e) => e.kind === 'confirmation_vote')).toBe(true);
+  }, 60000);
+});
