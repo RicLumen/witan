@@ -1,4 +1,5 @@
 import type { WitanConfig } from '../config/types.js';
+import type { ConsensusResultV2 } from '../consensus/types.js';
 import { type DeliberationResult } from '../deliberation/protocol.js';
 export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
 export interface Job {
@@ -7,7 +8,14 @@ export interface Job {
     startedAt: string;
     finishedAt?: string;
     progress: string[];
+    /** v1 原生结果（v1 job）。 */
     result?: DeliberationResult;
+    /**
+     * v2 原生结果（R-20）：带 protocol_version 判别，不经过 v1 适配。
+     * v1 job 此字段为空；v2 job 的 result 为空。
+     */
+    resultV2?: ConsensusResultV2;
+    protocol?: 'v1' | 'v2';
     error?: string;
 }
 export interface DeliberateArgs {
@@ -20,6 +28,8 @@ export interface DeliberateArgs {
     }[];
     effort?: 'quick' | 'standard' | 'deep';
     max_duration_ms?: number;
+    /** Deliberation protocol: 'v1' (default) or 'v2' (consensus protocol). */
+    protocol?: 'v1' | 'v2';
 }
 export declare class JobManager {
     private readonly getConfig;
@@ -81,6 +91,11 @@ export declare const DELIBERATE_TOOL: {
             };
             max_duration_ms: {
                 type: string;
+                description: string;
+            };
+            protocol: {
+                type: string;
+                enum: string[];
                 description: string;
             };
         };

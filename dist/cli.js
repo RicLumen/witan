@@ -31,6 +31,7 @@ program
     .argument('<topic>', 'the question or task to deliberate')
     .option('-c, --config <path>', 'config file path')
     .option('-r, --rounds <n>', 'debate rounds (overrides config)')
+    .option('--protocol <v>', 'deliberation protocol: v1|v2 (default v1)')
     .option('-o, --output <path>', 'write JSON result to path')
     .option('--report <path>', 'write markdown report to path')
     .action(async (topic, opts) => {
@@ -43,7 +44,15 @@ program
             throw new Error(`--rounds must be an integer, got "${opts.rounds}"`);
         config.deliberation = { ...config.deliberation, max_rounds: n };
     }
+    const protocol = opts.protocol ?? 'v1';
+    if (protocol !== 'v1' && protocol !== 'v2') {
+        throw new Error(`--protocol must be v1|v2, got "${opts.protocol}"`);
+    }
     validateConfig(config);
+    if (protocol === 'v2') {
+        await runDeliberateV2(topic, config, opts);
+        return;
+    }
     console.log(`Deliberating: ${topic}`);
     const result = await deliberate(topic, config, {
         onEvent: (e) => console.log(`  [${e}]`),
@@ -137,6 +146,71 @@ program
         onShutdown: () => killAllCliChildren(),
     });
 });
+/** v2 协议的 CLI 输出（v1 的打印逻辑不动）。 */
+async function runDeliberateV2(topic, config, opts) {
+    const { deliberateV2 } = await import('./consensus/protocol.js');
+    console.log(`Deliberating (protocol v2): ${topic}`);
+    const result = await deliberateV2(topic, config, {
+        onEvent: (e) => console.log(`  [${e}]`),
+    });
+    console.log(`\nStatus: ${result.status}`);
+    console.log(`Consensus level: ${result.consensus_level ?? '(none)'}`);
+    if (result.status === 'completed') {
+        console.log(`Selected direction: ${result.selected_direction_id}`);
+        console.log(`Material: v${result.material_version} ${result.material_hash}`);
+    }
+    for (const s of result.phases) {
+        console.log(`  ${s.phase}: ${s.status}${s.detail ? ` (${s.detail})` : ''}`);
+    }
+    if (result.status !== 'completed' && result.block_reason)
+        console.log(`Block reason: ${result.block_reason}`);
+    if (result.stop_reason)
+        console.log(`Stop reason: ${result.stop_reason}`);
+    if (result.degraded.length > 0) {
+        console.log('Degraded participants (excluded):');
+        for (const d of result.degraded)
+            console.log(`  - ${d.id}: ${d.reason} ${d.detail ?? ''}`);
+    }
+    console.log(`\nConclusion:`);
+    console.log((result.conclusion || '(no conclusion produced)').slice(0, 800));
+    if (result.dissent.length > 0) {
+        console.log('Recorded dissent:');
+        for (const d of result.dissent)
+            console.log(`  - ${d.direction_id}: ${d.rejected_because.slice(0, 200)}`);
+    }
+    console.log(`\nApproved action items (${result.action_items.length}):`);
+    for (const a of result.action_items) {
+        console.log(`  [${a.id}] ${a.text.slice(0, 160)} (owner: ${a.owner})`);
+    }
+    if (result.parseErrors.length > 0) {
+        console.log('\nParse problems (explicit, not silent):');
+        for (const e of result.parseErrors)
+            console.log(`  ! ${e}`);
+    }
+    console.log(`\nModel calls made: ${result.callsMade}`);
+    if (opts.output) {
+        writeFileSync(opts.output, JSON.stringify(result, null, 2));
+        console.log(`\nJSON saved to ${opts.output}`);
+    }
+    if (opts.report) {
+        const lines = [
+            `# Deliberation (protocol v2): ${result.topic}`,
+            ``,
+            `Status: ${result.status}`,
+            `Consensus level: ${result.consensus_level ?? '(none)'}`,
+            `Material: v${result.status === 'completed' ? result.material_version : '?'} ${result.status === 'completed' ? result.material_hash : ''}`,
+            `Participants: ${result.participants.join(', ') || '(none)'}`,
+            `Phases: ${result.phases.map((s) => `${s.phase}=${s.status}`).join(', ')}`,
+            ``,
+            `## Conclusion`, ``, result.conclusion || '(none)', ``,
+            `## Action items`, ``,
+            ...result.action_items.map((a) => `- [${a.id}] ${a.text} (owner: ${a.owner})`),
+            ``,
+        ];
+        writeFileSync(opts.report, lines.join('\n'));
+        console.log(`Report saved to ${opts.report}`);
+    }
+}
 function renderReport(result) {
     const lines = [
         `# Deliberation: ${result.topic}`,

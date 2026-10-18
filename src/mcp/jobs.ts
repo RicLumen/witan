@@ -17,6 +17,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { WitanConfig } from '../config/types.js';
+import type { ConsensusResultV2 } from '../consensus/types.js';
 import { deliberate, type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 
@@ -28,7 +29,14 @@ export interface Job {
   startedAt: string;
   finishedAt?: string;
   progress: string[];
+  /** v1 原生结果（v1 job）。 */
   result?: DeliberationResult;
+  /**
+   * v2 原生结果（R-20）：带 protocol_version 判别，不经过 v1 适配。
+   * v1 job 此字段为空；v2 job 的 result 为空。
+   */
+  resultV2?: ConsensusResultV2;
+  protocol?: 'v1' | 'v2';
   error?: string;
 }
 
@@ -39,6 +47,8 @@ export interface DeliberateArgs {
   candidates?: { label: string; description?: string }[];
   effort?: 'quick' | 'standard' | 'deep';
   max_duration_ms?: number;
+  /** Deliberation protocol: 'v1' (default) or 'v2' (consensus protocol). */
+  protocol?: 'v1' | 'v2';
 }
 
 const EFFORT_ROUNDS: Record<string, number> = { quick: 1, standard: 2, deep: 3 };
@@ -106,6 +116,9 @@ export class JobManager {
         err(`max_duration_ms: exceeds product cap of ${MAX_BUDGET_MS}ms`);
       }
     }
+    if (a.protocol !== undefined && a.protocol !== 'v1' && a.protocol !== 'v2') {
+      err('protocol: must be one of v1|v2');
+    }
     if (errors.length > 0) {
       throw new Error(`deliberate: invalid arguments: ${errors.join('; ')}`);
     }
@@ -116,6 +129,7 @@ export class JobManager {
       candidates: a.candidates as DeliberateArgs['candidates'],
       effort: (a.effort as DeliberateArgs['effort']) ?? 'standard',
       max_duration_ms: a.max_duration_ms as number | undefined,
+      protocol: (a.protocol as DeliberateArgs['protocol']) ?? 'v1',
     };
   }
 
@@ -171,12 +185,31 @@ export class JobManager {
       const config = this.getConfig();
       const { validateConfig } = await import('../config/loader.js');
       validateConfig(config);
+
+      const topic = buildTopic(args);
+      if (args.protocol === 'v2') {
+        const { deliberateV2 } = await import('../consensus/protocol.js');
+        // R-24：v2 走与 v1 同一共享配额账本（rpm/rpd 跨 job 统一记账）
+        const v2 = await deliberateV2(topic, config, {
+          onEvent: push,
+          scheduler: new QuotaScheduler(200, this.ledger),
+        });
+        clearTimeout(budgetTimer);
+        // R-20：保存原生 v2 结果（带 protocol_version 判别），不丢共识等级/哈希/确认/审计
+        job.resultV2 = v2;
+        job.protocol = 'v2';
+        job.finishedAt = new Date().toISOString();
+        job.status = v2.status === 'completed' ? 'completed'
+          : v2.status === 'blocked' ? 'blocked' : 'partial'; // job 层 rollup；原生状态在 v2_result
+        push(`finished: ${job.status} (protocol v2, status=${v2.status}, consensus_level=${v2.consensus_level ?? 'none'})`);
+        return;
+      }
+
       config.deliberation = {
         ...config.deliberation,
         max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
       };
 
-      const topic = buildTopic(args);
       const result = await deliberate(topic, config, {
         onEvent: push,
         // Shared ledger: rpm/rpd enforced across jobs (R02).
@@ -225,10 +258,23 @@ export function jobToResult(job: Job): Record<string, unknown> {
     finished_at: job.finishedAt ?? null,
   };
   if (job.error) return { ...base, error: job.error };
+  // R-20：v2 返回原生 result-v2（带 protocol_version 判别）；v1 形状保持原样
+  if (job.resultV2) {
+    const v2 = job.resultV2;
+    return {
+      ...base,
+      protocol: 'v2' as const,
+      protocol_version: v2.protocol_version,
+      status_v2: v2.status,
+      consensus_level: v2.consensus_level,
+      v2_result: v2,
+    };
+  }
   const r = job.result;
   if (!r) return base;
   return {
     ...base,
+    protocol: 'v1' as const,
     topic: r.topic,
     conclusion: r.decision.conclusion || null,
     confidence: r.decision.confidence,
@@ -283,6 +329,13 @@ export const DELIBERATE_TOOL = {
         description: 'Server-side time budget for the deliberation (default 15 min, max 1h). ' +
           'This is NOT the MCP transport timeout — if the budget expires, the job is marked ' +
           'timeout but keeps running; poll again for the real result.',
+      },
+      protocol: {
+        type: 'string',
+        enum: ['v1', 'v2'],
+        description: 'Deliberation protocol: v1 (default, debate + decider) or v2 ' +
+          '(consensus protocol: blind proposals, anonymous voting, dedup, refinement, ' +
+          'convergence, final confirmation). Default: v1.',
       },
     },
     required: ['question'],

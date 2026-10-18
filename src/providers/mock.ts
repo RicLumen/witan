@@ -12,6 +12,8 @@ export class MockProvider implements AIProvider {
   readonly name: string;
   readonly transport = 'mock';
   readonly model = 'mock';
+  /** 测试替身：无工具能力，v2 zero-tool 准入通过。 */
+  readonly toolPolicy = 'disabled' as const;
   readonly calls: { messages: ChatMessage[]; systemPrompt?: string }[] = [];
   private behavior: MockBehavior;
 

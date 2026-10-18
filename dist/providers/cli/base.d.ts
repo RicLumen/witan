@@ -31,6 +31,13 @@ export declare abstract class CliProviderBase implements AIProvider {
     readonly name: string;
     abstract readonly transport: string;
     readonly model: string;
+    /**
+     * CLI transports run the vendor CLI as a subprocess: the model keeps its
+     * native tool capability inside the CLI's sandbox. Read-only sandbox +
+     * isolated cwd mitigate, but do NOT verifiably disable tools —
+     * v2 zero-tool admission (§2 P5) therefore rejects CLI transports.
+     */
+    readonly toolPolicy: "sandboxed";
     protected readonly binary: string;
     protected readonly cwd: string;
     protected readonly timeoutMs: number;

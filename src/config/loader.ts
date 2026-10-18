@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { DEFAULT_CONFIG, type WitanConfig } from './types.js';
+import { validateConsensusV2Config } from '../consensus/types.js';
 
 export function defaultConfigPath(): string {
   return join(homedir(), '.witan', 'config.yaml');
@@ -66,6 +67,11 @@ export function validateConfig(config: WitanConfig): void {
   const maxRounds = config.deliberation?.max_rounds ?? 3;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) {
     throw new Error(`deliberation.max_rounds must be an integer 1..10, got ${maxRounds}`);
+  }
+
+  // Consensus v2 section: range-checked when present (defaults fill the rest).
+  if (config.consensus_v2 !== undefined) {
+    validateConsensusV2Config(config.consensus_v2);
   }
 
   // Quota hints must be sane numbers when present.
