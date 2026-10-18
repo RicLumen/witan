@@ -3,25 +3,39 @@
  *
  * - 逐字按设计文档实现；v1（src/deliberation/）不动，两者共存。
  * - 所有聚合/校验走 host.ts 纯函数；provider 只做"发 prompt 收 JSON"。
- * - 预算：§7.3 请求清单的调用计数硬上限，超限即停并 blocked(budget_exhausted)，不静默。
- * - 失败模型：每调用隔离；终态走 §3 completed/blocked/deadlock。
+ * - 预算（R-01/§7.3）：名义估算 + token 上界 + 两层预留（准入原子预留、
+ *   每次实际尝试预留/结算）；usage 缺失按上界计入；小预算零调用。
+ * - zero-tool 准入（R-02/§2 P5）：只接受 toolPolicy='disabled' 的 provider。
+ * - 失败模型：每调用隔离；终态走 §3 completed/blocked/deadlock（R-25 判别 union）。
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { resolveParticipants } from '../providers/factory.js';
 import { extractJsonBlock, type ActionItem, type DeliberationResult, type StageStatus } from '../deliberation/output.js';
+import type { QuotaConfig } from '../deliberation/scheduler.js';
+import { QuotaScheduler } from '../deliberation/scheduler.js';
 import {
   type BallotV1,
   type BlockReason,
   type ConsensusActionItem,
+  type ConsensusAudit,
   type ConsensusDissent,
   type ConsensusResultV2,
-  type ConsensusStatus,
+  type CriticOutput,
+  type DeciderSelectOutput,
+  type EvidenceRef,
+  type FinalPackageSnapshot,
+  type GrayVerdict,
   type ProposalEnvelope,
   type ProposalV1,
   type RefinedDirectionV1,
+  type RiskHandlingInput,
   type RiskRecord,
+  type StopReason,
   type ValidBallot,
+  blockedResult,
+  completedResult,
+  deadlockResult,
   resolveConsensusV2Config,
   validateConsensusV2Config,
 } from './types.js';
@@ -41,7 +55,6 @@ import {
   sha256Hex,
   structuralEquivalent,
   validateBallot,
-  type CandidateScore,
 } from './host.js';
 import {
   ADVOCATE_PROMPT,
@@ -55,68 +68,49 @@ import {
   PHASE2_PROMPT,
   TIEBREAK_PROMPT,
   type BallotMaterial,
+  type GrayPairMaterial,
 } from './prompts.js';
 import { EmbeddingProvider, NullEmbeddingProvider } from './embedding.js';
+import { AuditLedger } from './audit.js';
+import {
+  type AttemptUsage,
+  type CallClass,
+  type ClassSpec,
+  BudgetExceeded,
+  CallBudget,
+  TokenBudget,
+  estimateTokens,
+  meteredCall,
+} from './metering.js';
 
 export interface ConsensusOptions {
   onEvent?: (event: string) => void;
   createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
   embedding?: EmbeddingProvider;
   runId?: string;
-}
-
-/** 预算耗尽：内部信号，转为 blocked(budget_exhausted)。 */
-class BudgetExceeded extends Error {
-  constructor(cls: string) {
-    super(`budget exhausted: call class "${cls}" over cap`);
-    this.name = 'BudgetExceeded';
-  }
-}
-
-/** §7.3 调用计数硬上限。 */
-class CallBudget {
-  private counts = new Map<string, number>();
-  constructor(private readonly caps: Record<string, number>) {}
-  consume(cls: string): void {
-    const n = (this.counts.get(cls) ?? 0) + 1;
-    if (n > (this.caps[cls] ?? 0)) throw new BudgetExceeded(cls);
-    this.counts.set(cls, n);
-  }
-  get total(): number {
-    let t = 0;
-    for (const v of this.counts.values()) t += v;
-    return t;
-  }
+  /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；CLI 缺省自建。 */
+  scheduler?: QuotaScheduler;
 }
 
 interface Ctx {
   emit: (e: string) => void;
   parseErrors: string[];
-  events: string[];
-  budget: CallBudget;
+  phases: { phase: string; status: 'ok' | 'partial' | 'failed' | 'skipped'; detail?: string }[];
+  degraded: { id: string; reason?: string; detail?: string }[];
+  calls: CallBudget;
+  tokens: TokenBudget;
+  usage: AttemptUsage[];
+  audit: AuditLedger;
   cfg: ReturnType<typeof resolveConsensusV2Config>;
   topic: string;
   runId: string;
-}
-
-async function callModel(
-  ctx: Ctx,
-  cls: string,
-  provider: AIProvider,
-  prompt: string,
-  what: string
-): Promise<string | null> {
-  ctx.budget.consume(cls);
-  ctx.events.push(`call:${cls}:${provider.name}`);
-  try {
-    const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
-    return await provider.chat(messages);
-  } catch (err) {
-    const msg = (err as Error).message?.slice(0, 200) ?? 'unknown';
-    ctx.parseErrors.push(`${what}: call failed (${msg})`);
-    ctx.events.push(`call_failed:${cls}:${provider.name}`);
-    return null;
-  }
+  scheduler?: QuotaScheduler;
+  quotaOf: (id: string) => QuotaConfig | undefined;
+  /** 冻结名单 E（Phase 1 后设置；所有终态保留，R-19）。 */
+  frozenE: string[];
+  /** 准入预算摘要（审计/结果用）。 */
+  admission: { upper: number; nominal: number } | null;
+  startedAt: string;
 }
 
 function parseJsonBlock(text: string | null, ctx: Ctx, what: string): unknown | null {
@@ -124,14 +118,6 @@ function parseJsonBlock(text: string | null, ctx: Ctx, what: string): unknown | 
   const raw = extractJsonBlock(text);
   if (raw === null) ctx.parseErrors.push(`${what}: no \`\`\`json block found`);
   return raw;
-}
-
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), ms);
-  });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
 }
 
 /** Fisher-Yates 洗牌（protocol 层做，host.ts 保持纯函数无随机）。 */
@@ -247,8 +233,371 @@ interface Direction {
   representative: string; // proposal_id
   merged_from: string[];
   co_authors: string[];
+  /** 完整作者集合：代表作者 + co_authors（R-12 独立性判定用）。 */
+  authorSet: Set<string>;
   top1: number;
   score: number;
+}
+
+/**
+ * 严格行动 schema（R-18）：草案 / 裁决包 / 修订包共用。
+ * 非空列表、合法唯一 ID、非空 text/owner、risk_refs 必须引用已知风险。
+ * 不合法返回 null（调用方按阶段语义处理：方向阻塞或整场 blocked）。
+ */
+function validateActionItems(
+  raw: unknown,
+  knownRiskIds: Set<string>,
+  what: string,
+  ctx: Ctx
+): ConsensusActionItem[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    ctx.parseErrors.push(`${what}: action_items must be a non-empty array (§3 completed 要求非空)`);
+    return null;
+  }
+  if (raw.length > 30) {
+    ctx.parseErrors.push(`${what}: action_items cap 30, got ${raw.length}`);
+    return null;
+  }
+  const seen = new Set<string>();
+  const out: ConsensusActionItem[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i] as Record<string, unknown>;
+    const id = typeof a?.id === 'string' && a.id.trim() ? a.id.trim() : '';
+    const text = typeof a?.text === 'string' && a.text.trim() ? a.text : '';
+    const owner = typeof a?.owner === 'string' && a.owner.trim() ? a.owner : '';
+    if (!id || !text || !owner) {
+      ctx.parseErrors.push(`${what}: action[${i}] must have non-empty id/text/owner`);
+      return null;
+    }
+    if (seen.has(id)) {
+      ctx.parseErrors.push(`${what}: duplicate action id "${id}"`);
+      return null;
+    }
+    seen.add(id);
+    const refs = Array.isArray(a.risk_refs) ? a.risk_refs : [];
+    for (const r of refs) {
+      if (typeof r !== 'string' || !knownRiskIds.has(r)) {
+        ctx.parseErrors.push(`${what}: action "${id}" references unknown risk "${String(r).slice(0, 60)}"`);
+        return null;
+      }
+    }
+    out.push({ id, text, owner, risk_refs: refs as string[] });
+  }
+  return out;
+}
+
+/** 统一风险处理意见应用（R-08）：草案与修正同一 schema。 */
+function applyRiskHandling(
+  list: unknown,
+  risks: RiskRecord[],
+  actionIds: Set<string>,
+  actorId: string,
+  what: string,
+  ctx: Ctx
+): void {
+  if (list === undefined) return;
+  if (!Array.isArray(list)) {
+    ctx.parseErrors.push(`${what}: risk_handling must be an array`);
+    return;
+  }
+  for (const e of list as unknown[]) {
+    const rh = e as Record<string, unknown>;
+    const rid = typeof rh?.risk_id === 'string' ? rh.risk_id : '';
+    const handling = typeof rh?.handling === 'string' ? rh.handling : '';
+    if (!rid || !handling.trim()) {
+      ctx.parseErrors.push(`${what}: risk_handling item must have risk_id and non-empty handling`);
+      continue;
+    }
+    const rec = risks.find((r) => r.source_risk_id === rid);
+    if (!rec) {
+      ctx.parseErrors.push(`${what}: risk_handling references unknown risk "${rid.slice(0, 60)}"`);
+      continue;
+    }
+    if (rec.status !== 'open') continue; // 已关闭的不再改写
+    const linked = Array.isArray(rh.linked_actions) ? rh.linked_actions.filter((x): x is string => typeof x === 'string') : [];
+    for (const a of linked) {
+      if (!actionIds.has(a)) {
+        ctx.parseErrors.push(`${what}: risk_handling "${rid}" links unknown action "${a}"`);
+      }
+    }
+    rec.handling = handling;
+    rec.linked_actions = linked;
+    rec.actor = actorId;
+    ctx.audit.record('risk_handling', { risk_id: rid, actor: actorId, linked_actions: linked, what });
+  }
+}
+
+/** 新增风险单调登记（R-08/R-09/§2 P1）：只增不改，host 分配 ID。 */
+function registerNewRisks(
+  list: unknown,
+  risks: RiskRecord[],
+  origin: string,
+  actorId: string,
+  what: string,
+  ctx: Ctx
+): string[] {
+  const ids: string[] = [];
+  if (list === undefined) return ids;
+  if (!Array.isArray(list)) {
+    ctx.parseErrors.push(`${what}: new_risks must be an array`);
+    return ids;
+  }
+  for (const e of list as { text?: string; severity?: string }[]) {
+    if (!e || typeof e.text !== 'string' || !e.text.trim() || e.text.length > 2000) {
+      ctx.parseErrors.push(`${what}: new_risks[].text invalid, skipped`);
+      continue;
+    }
+    if (!['blocker', 'major', 'minor'].includes(e.severity as string)) {
+      ctx.parseErrors.push(`${what}: new_risks[].severity invalid, skipped`);
+      continue;
+    }
+    const sid = `r-${origin}-n${risks.length + 1}`;
+    risks.push({
+      source_risk_id: sid,
+      risk_key: riskKey(e.text),
+      text: e.text,
+      severity: e.severity as RiskRecord['severity'],
+      status: 'open',
+      origin,
+      actor: actorId,
+    });
+    ids.push(sid);
+    ctx.audit.record('risk_registered', { risk_id: sid, severity: e.severity, origin, actor: actorId, what });
+  }
+  return ids;
+}
+
+/** 风险状态转换（带审计；R-11 权限语义由调用方保证）。 */
+function transitionRisk(
+  rec: RiskRecord,
+  to: RiskRecord['status'],
+  opts: { actor: string; decided_by?: string; reason?: string },
+  ctx: Ctx
+): void {
+  const from = rec.status;
+  rec.status = to;
+  if (opts.reason) rec.handling = rec.handling ?? opts.reason;
+  rec.actor = opts.actor;
+  if (opts.decided_by) rec.decided_by = opts.decided_by;
+  ctx.audit.record('risk_transition', {
+    risk_id: rec.source_risk_id, from, to,
+    actor: opts.actor, decided_by: opts.decided_by ?? null, reason: (opts.reason ?? '').slice(0, 300),
+  });
+}
+
+/**
+ * 批评者选择（R-22）：区分"是否评价过"与分数，不用 -1 哨兵。
+ * 1. 首选：有真实不同偏好（top-1 投了其他方向）且给本方向打过分的非作者，按真实最低分排序；
+ * 2. 无 → 任一可用非作者，标记 independent_reviewer（明确不是实际反对者）；
+ * 3. 仍无 → null（调用方按 require_peer_review 决定阻塞或降级）。
+ * 排除：主张者（含候补）、代表原作者、全部 co_authors（R-12 用完整作者集合）。
+ */
+function selectCritic(
+  d: Direction,
+  E: string[],
+  available: Map<string, AIProvider>,
+  validBallots: ValidBallot[],
+  dirOf: (pid: string) => string,
+  excludeExtra: Set<string> = new Set()
+): { criticId: string | null; independent: boolean } {
+  const excluded = new Set<string>([...d.authorSet, ...excludeExtra]);
+  const eligible = E.filter((id) => available.has(id) && !excluded.has(id));
+  const info = eligible.map((id) => {
+    const b = validBallots.find((x) => x.voter === id);
+    const votedOther = !!b && b.rankedIds.length > 0 && dirOf(b.rankedIds[0]) !== d.direction_id;
+    const scores = d.members
+      .map((m) => b?.scoresById[m])
+      .filter((s): s is number => typeof s === 'number');
+    return { id, votedOther, hasScore: scores.length > 0, minScore: scores.length > 0 ? Math.min(...scores) : null };
+  });
+  // 首选池：真实不同偏好 + 有合法评分，按真实最低分升序
+  const preferred = info
+    .filter((x) => x.votedOther && x.hasScore)
+    .sort((a, b) => (a.minScore! - b.minScore!) || (a.id < b.id ? -1 : 1));
+  if (preferred.length > 0) return { criticId: preferred[0].id, independent: false };
+  // 降级：任一可用非作者（有评分离散优先），标记 independent_reviewer
+  const fallback = [...info].sort(
+    (a, b) => Number(b.hasScore) - Number(a.hasScore) || (a.id < b.id ? -1 : 1)
+  );
+  if (fallback.length > 0) return { criticId: fallback[0].id, independent: true };
+  return { criticId: null, independent: false };
+}
+
+/**
+ * 异议证据引用表（R-05）：引用绑定稳定来源、方向、字段。
+ * - ballot_reason：去标识投票者（V1..Vn）的投票理由；
+ * - proposal_field：无投票理由时的回退（goal/key_actions，注明回退）；
+ * - risk：该方向的风险条目。
+ */
+function buildEvidenceTable(
+  dirs: Direction[],
+  validBallots: ValidBallot[],
+  proposalById: Map<string, ProposalEnvelope>,
+  risks: RiskRecord[],
+  dirOf: (pid: string) => string,
+  excludeVoter?: string
+): { table: Map<string, EvidenceRef>; byDirection: Map<string, EvidenceRef[]> } {
+  const table = new Map<string, EvidenceRef>();
+  const byDirection = new Map<string, EvidenceRef[]>();
+  const anonOf = new Map<string, string>();
+  validBallots.forEach((b, i) => anonOf.set(b.voter, `V${i + 1}`));
+  const push = (e: EvidenceRef) => {
+    table.set(e.ref, e);
+    const arr = byDirection.get(e.direction_id) ?? [];
+    arr.push(e);
+    byDirection.set(e.direction_id, arr);
+  };
+  for (const d of dirs) {
+    let n = 0;
+    // 投票理由（归属该方向的成员 proposal）
+    for (const b of validBallots) {
+      for (const [pid, reason] of Object.entries(b.reasonsById)) {
+        if (dirOf(pid) !== d.direction_id) continue;
+        n++;
+        push({
+          ref: `ev:${d.direction_id}:reason:${n}`,
+          kind: 'ballot_reason',
+          direction_id: d.direction_id,
+          voter_anon: anonOf.get(b.voter) ?? b.voter,
+          text: reason,
+        });
+        // 内部审计保留真实投票者（R-05：引用归属可查）
+        (table.get(`ev:${d.direction_id}:reason:${n}`) as EvidenceRef & { voter?: string }).voter = b.voter;
+      }
+    }
+    void excludeVoter;
+    // 回退：proposal 结构字段（注明回退）
+    const rep = proposalById.get(d.representative);
+    if (rep) {
+      n++;
+      push({
+        ref: `ev:${d.direction_id}:field:goal`,
+        kind: 'proposal_field',
+        direction_id: d.direction_id,
+        field: 'goal',
+        text: `（回退引用）目标：${rep.data.goal}`,
+      });
+      n++;
+      push({
+        ref: `ev:${d.direction_id}:field:key_actions`,
+        kind: 'proposal_field',
+        direction_id: d.direction_id,
+        field: 'key_actions',
+        text: `（回退引用）关键动作：${rep.data.key_actions.join('；')}`,
+      });
+    }
+    // 风险条目
+    for (const r of risks) {
+      if (!(d.members.includes(r.origin) || r.origin === d.direction_id)) continue;
+      n++;
+      push({
+        ref: `ev:${d.direction_id}:risk:${r.source_risk_id}`,
+        kind: 'risk',
+        direction_id: d.direction_id,
+        field: r.source_risk_id,
+        text: `[${r.severity}/${r.status}] ${r.text}`,
+      });
+    }
+  }
+  return { table, byDirection };
+}
+
+/**
+ * dissent 引用校验（R-05）：
+ * 1. 引用存在（解析到证据表）；
+ * 2. 归属被回应的方向；
+ * 3. 来自其他模型（非 decider 本人，§4.3 No self-approval）。
+ * 返回合法条目；非法记入 parseErrors 并丢弃。
+ */
+function validateDissentRefs(
+  items: { direction_id?: string; strongest_argument_ref?: string; rejected_because?: string }[],
+  table: Map<string, EvidenceRef>,
+  deciderId: string,
+  what: string,
+  ctx: Ctx
+): ConsensusDissent[] {
+  const out: ConsensusDissent[] = [];
+  for (const x of items) {
+    const did = typeof x?.direction_id === 'string' ? x.direction_id : '';
+    const ref = typeof x?.strongest_argument_ref === 'string' ? x.strongest_argument_ref : '';
+    const because = typeof x?.rejected_because === 'string' ? x.rejected_because : '';
+    if (!did || !ref || !because.trim()) {
+      ctx.parseErrors.push(`${what}: dissent item malformed (direction_id/strongest_argument_ref/rejected_because 必填)`);
+      continue;
+    }
+    const ev = table.get(ref);
+    if (!ev) {
+      ctx.parseErrors.push(`${what}: dissent ref "${ref.slice(0, 80)}" 不存在于证据表`);
+      continue;
+    }
+    if (ev.direction_id !== did) {
+      ctx.parseErrors.push(`${what}: dissent ref "${ref.slice(0, 80)}" 归属方向 ${ev.direction_id}，不是被回应的 ${did}`);
+      continue;
+    }
+    const voter = (ev as EvidenceRef & { voter?: string }).voter;
+    if (ev.kind === 'ballot_reason' && voter === deciderId) {
+      ctx.parseErrors.push(`${what}: dissent ref "${ref.slice(0, 80)}" 来自 decider 本人，违反 No self-approval`);
+      continue;
+    }
+    out.push({ direction_id: did, strongest_argument_ref: ref, rejected_because: because });
+  }
+  return out;
+}
+
+/** 准入预算的输入估算：按实际 prompt 模板测量（R-01/§7.2"按实际 prompt 计算"）。 */
+function estimateAdmissionInputs(
+  topic: string,
+  N0: number,
+  K: number,
+  kTop: number,
+  revoteMax: number,
+  batchGray: boolean,
+  maxPairs: number
+): ClassSpec[] {
+  const t = estimateTokens;
+  const sampleProposal = 'x'.repeat(3000); // 代表性正文长度
+  const sampleSummary = 'y'.repeat(400);
+  const sampleMaterials: BallotMaterial[] = Array.from({ length: N0 }, (_, i) => ({
+    label: LABELS[i] ?? '?',
+    summary: sampleSummary,
+    keyRisks: '风险描述 (major)',
+    appliesWhen: '适用条件',
+    notAppliesWhen: '不适用条件',
+  }));
+  const Mworst = N0; // 最坏：平票失败保留全部（R-13）
+  const grayPairs: GrayPairMaterial[] = [];
+  const nGrayPairs = Math.min(Math.max(1, (Mworst * (Mworst - 1)) / 2), maxPairs);
+  for (let i = 0; i < Math.min(nGrayPairs, 3); i++) {
+    grayPairs.push({
+      pairId: `pair-${i + 1}`,
+      a: { directionId: 'd-01', goal: 'g', constraints: ['c'], keyActions: ['a'], numericConditions: ['n'], blockers: [], text: sampleProposal },
+      b: { directionId: 'd-02', goal: 'g', constraints: ['c'], keyActions: ['a'], numericConditions: ['n'], blockers: [], text: sampleProposal },
+    });
+  }
+  const dirs = Array.from({ length: Mworst }, (_, i) => ({
+    id: `d-0${i + 1}`, direction: '方向', actions: '- a-01: 行动', top1: 1, score: 8,
+  }));
+  const specs: ClassSpec[] = [
+    { cls: 'phase1', logicalMax: N0, inputEst: t(PHASE1_PROMPT(topic)) },
+    { cls: 'phase2', logicalMax: N0, inputEst: t(PHASE2_PROMPT(topic, sampleMaterials, 'A', kTop)) },
+    { cls: 'tiebreak', logicalMax: 1, inputEst: t(TIEBREAK_PROMPT(topic, ['p-01', 'p-02'])) },
+    {
+      cls: 'gray',
+      logicalMax: batchGray ? 1 : Math.max(1, nGrayPairs),
+      inputEst: t(GRAY_ZONE_PROMPT(batchGray ? grayPairs : grayPairs.slice(0, 1))),
+    },
+    { cls: 'advocate', logicalMax: Mworst, inputEst: t(ADVOCATE_PROMPT(topic, '方向', sampleProposal, '- r-1 [blocker/open]: 风险')) },
+    { cls: 'critic', logicalMax: Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'fix4', logicalMax: Mworst, inputEst: t(FIX_PROMPT(topic, '方向', '未解决阻断风险: r-1')) },
+    { cls: 'fixReview4', logicalMax: Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'substitute', logicalMax: Mworst, inputEst: t(ADVOCATE_PROMPT(topic, '方向', sampleProposal, '')) },
+    { cls: 'select', logicalMax: 1, inputEst: t(DECIDER_SELECT_PROMPT(topic, dirs, '证据', ['d-01'])) },
+    { cls: 'authorize', logicalMax: 1, inputEst: t(AUTHORIZE_PROMPT(topic, 'sha256:x', 'A=1, W_E=3', '异议')) },
+    { cls: 'confirm', logicalMax: N0 * (1 + revoteMax), inputEst: t(CONFIRM_PROMPT(topic, '行动包', 'sha256:x', '风险')) },
+    { cls: 'revise6', logicalMax: Math.max(revoteMax, 1), inputEst: t(FIX_PROMPT(topic, 'd-01', '阻断风险')) },
+    { cls: 'revise6Review', logicalMax: Math.max(revoteMax, 1), inputEst: t(CRITIC_PROMPT(topic, 'd-01', '行动', '风险', false)) },
+  ];
+  return specs;
 }
 
 export async function deliberateV2(
@@ -259,66 +608,92 @@ export async function deliberateV2(
   const emit = opts.onEvent ?? (() => {});
   const startedAt = new Date().toISOString();
   const runId = opts.runId ?? `v2-${Date.now().toString(36)}`;
+  validateConsensusV2Config(config.consensus_v2);
   const c2 = resolveConsensusV2Config(config.consensus_v2);
-  validateConsensusV2Config(config.consensus_v2 ?? {});
 
   const parseErrors: string[] = [];
-  const events: string[] = [`run_start:${runId}`];
-  const phases: ConsensusResultV2['phases'] = [];
-  const degraded: ConsensusResultV2['degraded'] = [];
+  const phases: Ctx['phases'] = [];
+  const degraded: Ctx['degraded'] = [];
   const risks: RiskRecord[] = [];
+  /** 确认中新发现：独立台账，不改写计票中的载荷（R-15）。 */
+  const pendingRisks: RiskRecord[] = [];
+  const usage: AttemptUsage[] = [];
+  const audit = new AuditLedger();
 
-  // §7.3 预算：按请求清单设调用计数硬上限（N0 取配置 deliberator 数）。
+  // §7.3 逻辑调用硬上限（R-13：fix4/fixReview4 与 revise6/revise6Review 独立计数器）。
   const N0 = Math.max(config.roles.deliberators.length, 2);
   const K = c2.K_select;
   const R = c2.refine_rounds;
-  const budget = new CallBudget({
-    phase1: N0,
-    phase2: N0,
-    tiebreak: 1,
-    gray: 2,
-    advocate: R * K,
-    critic: R * K,
-    fix: K,
-    fixReview: K,
-    substitute: K,
-    select: 1,
-    authorize: 1,
+  const Mworst = N0;
+  const calls = new CallBudget({
+    phase1: N0, phase2: N0, tiebreak: 1,
+    gray: c2.gray_zone_batch ? 1 : c2.max_pairs,
+    advocate: R * Mworst, critic: R * Mworst,
+    fix4: Mworst, fixReview4: Mworst, substitute: Mworst,
+    select: 1, authorize: 1,
     confirm: N0 * (1 + c2.confirm_revote_max),
+    revise6: Math.max(c2.confirm_revote_max, 1),
+    revise6Review: Math.max(c2.confirm_revote_max, 1),
   });
-  const ctx: Ctx = { emit, parseErrors, events, budget, cfg: c2, topic, runId };
+  const tokens = new TokenBudget(c2.budget_cap_tokens);
+  const quotaOf = (id: string): QuotaConfig | undefined => config.participants[id]?.quota;
+  const ctx: Ctx = {
+    emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
+    cfg: c2, topic, runId, scheduler: opts.scheduler, quotaOf,
+    frozenE: [], admission: null, startedAt,
+  };
+  const call = (
+    cls: CallClass, providerId: string, provider: AIProvider,
+    prompt: string, what: string, extra: { timeoutMs?: number } = {}
+  ): Promise<string | null> =>
+    meteredCall(ctx, cls, providerId, provider, prompt, what, {
+      scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
+    });
 
-  const finish = (
-    status: ConsensusResultV2['status'],
-    extra: Partial<ConsensusResultV2> & { block_reason?: BlockReason; stop_reason: ConsensusResultV2['stop_reason'] }
-  ): ConsensusResultV2 => {
-    const { stop_reason, ...rest } = extra;
-    return {
-    protocol_version: 'witan-consensus/v2',
+  // 配置快照（脱敏）入审计（R-19）
+  audit.record('config_snapshot', {
+    run_id: runId, topic_hash: sha256Hex(topic).slice(0, 16),
+    consensus_v2: { ...c2 },
+    deliberators: config.roles.deliberators, decider: config.roles.decider,
+  });
+
+  const tokenUsage = () => ({
+    estimated: tokens.consumed,
+    upperBound: tokens.bound,
+    cap: c2.budget_cap_tokens,
+  });
+  const baseFields = (extra: { conclusion?: string; stop_reason: StopReason }) => ({
     topic,
-    status,
-    consensus_level: null,
-    stop_reason,
-    conclusion: '',
-    confidence: 'unknown',
-    action_items: [],
-    dissent: [],
-    participants: [],
+    stop_reason: extra.stop_reason,
+    conclusion: extra.conclusion ?? '',
+    confidence: 'unknown' as const,
+    dissent: [] as ConsensusDissent[],
+    participants: [...ctx.frozenE], // R-19：所有终态保留冻结 E
     degraded,
     phases,
-    risks,
+    risks: [...risks, ...pendingRisks],
     parseErrors,
-    callsMade: budget.total,
-    audit: { events: [...events], chain_head: sha256Hex(canonicalize(events)) },
+    callsMade: calls.total,
+    tokenUsage: tokenUsage(),
+    audit: audit.snapshot(),
     startedAt,
     finishedAt: new Date().toISOString(),
-    ...rest,
-    };
-  };
-  const blocked = (reason: BlockReason, detail: string, stopReason: ConsensusResultV2['stop_reason'] = 'quorum_failed'): ConsensusResultV2 => {
+  });
+  const blocked = (
+    reason: BlockReason, detail: string, stopReason: StopReason = 'quorum_failed',
+    extra: { conclusion?: string } = {}
+  ): ConsensusResultV2 => {
     emit(`blocked: ${reason} — ${detail}`);
-    events.push(`blocked:${reason}`);
-    return finish('blocked', { block_reason: reason, stop_reason: stopReason, conclusion: detail });
+    audit.record('terminal', { status: 'blocked', block_reason: reason, stop_reason: stopReason });
+    return blockedResult({ ...baseFields({ stop_reason: stopReason, conclusion: extra.conclusion ?? detail }), block_reason: reason });
+  };
+  const deadlock = (detail: string): ConsensusResultV2 => {
+    emit(`deadlock: ${detail}`);
+    audit.record('terminal', { status: 'deadlock', stop_reason: 'undecidable' as StopReason });
+    return deadlockResult({
+      ...baseFields({ stop_reason: 'undecidable', conclusion: detail }),
+      block_reason: 'undecidable',
+    });
   };
 
   try {
@@ -330,6 +705,26 @@ export async function deliberateV2(
       degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });
       emit(`participant ${r.id} unavailable (${r.status.reason}), excluded`);
     }
+
+    // ---- R-02 zero-tool 准入（§2 P5）：只有可验证无工具的 transport 能进 v2 ----
+    const toolOffenders: string[] = [];
+    for (const r of resolved) {
+      if (!needed.includes(r.id) || !r.status.available) continue;
+      const policy = r.provider.toolPolicy ?? 'unknown';
+      audit.record('toolfree_check', { participant: r.id, transport: r.provider.transport, toolPolicy: policy });
+      if (policy !== 'disabled') toolOffenders.push(`${r.id} (transport=${r.provider.transport}, toolPolicy=${policy})`);
+    }
+    if (toolOffenders.length > 0) {
+      phases.push({ phase: 'admission', status: 'failed', detail: 'zero-tool' });
+      return blocked(
+        'provider_failure',
+        `zero-tool admission failed (§2 P5): ${toolOffenders.join('; ')}. ` +
+        `v2 requires providers with verifiably disabled tools (API transports); ` +
+        `CLI transports keep native tool capability inside their sandbox and cannot be used for v2 deliberation.`,
+        'quorum_failed'
+      );
+    }
+
     const deliberators = config.roles.deliberators
       .map((id) => ({ id, provider: available.get(id)! }))
       .filter((x) => x.provider);
@@ -339,12 +734,34 @@ export async function deliberateV2(
     }
     const deciderId = config.roles.decider;
 
+    // ---- R-01 预算准入：名义估算 + 上界，原子检查（零调用前） ----
+    try {
+      const specs = estimateAdmissionInputs(topic, N0, K, c2.k_top, c2.confirm_revote_max, c2.gray_zone_batch, c2.max_pairs);
+      const { upper, nominal } = tokens.admit(specs);
+      ctx.admission = { upper, nominal };
+      audit.record('budget_admission', { upper, nominal, cap: c2.budget_cap_tokens, specs: specs.map((s) => ({ cls: s.cls, logicalMax: s.logicalMax, inputEst: s.inputEst })) });
+      emit(`budget admitted: nominal≈${nominal} tokens, upper=${upper} (cap ${c2.budget_cap_tokens})`);
+    } catch (err) {
+      if (err instanceof BudgetExceeded) {
+        phases.push({ phase: 'admission', status: 'failed', detail: 'budget' });
+        audit.record('budget_admission_failed', { detail: err.detail ?? err.message });
+        return blocked('budget_exhausted', err.detail ?? err.message, 'budget_exhausted');
+      }
+      throw err;
+    }
+
     // ---- Phase 1：独立发言 ----
     emit('phase 1/6: independent proposals (blind)');
     const p1 = await Promise.all(
       deliberators.map(async ({ id, provider }) => {
-        const text = await callModel(ctx, 'phase1', provider, PHASE1_PROMPT(topic), `phase1:${id}`);
+        const text = await call('phase1', id, provider, PHASE1_PROMPT(topic), `phase1:${id}`);
         const data = validateProposalFields(parseJsonBlock(text, ctx, `phase1:${id}`), ctx, id);
+        if (data) {
+          audit.record('model_output', {
+            cls: 'phase1', provider: id, what: `phase1:${id}`,
+            output_hash: sha256Hex(text ?? '').slice(0, 16), output_len: (text ?? '').length,
+          });
+        }
         return { id, data };
       })
     );
@@ -374,16 +791,19 @@ export async function deliberateV2(
       return { proposal_id, author: x.id, data: x.data!, risks: riskRecs };
     });
     const proposalById = new Map(proposals.map((p) => [p.proposal_id, p]));
+    const proposalIds = new Set(proposals.map((p) => p.proposal_id));
 
     // ---- 冻结 E + quorum 准入 ----
     const E = proposals.map((p) => p.author);
+    ctx.frozenE = [...E];
     const W_E = E.length; // 等权
     const q = checkQuorum(E.length, E.length, c2.quorum_min);
     if (!q.ok) {
       phases.push({ phase: 'admission', status: 'failed', detail: q.reason });
       return blocked('quorum_not_met', q.reason!);
     }
-    events.push(`frozen_E:${E.join(',')}`);
+    audit.record('frozen_E', { E, W_E });
+    emit(`frozen E: ${E.join(',')}`);
 
     // ---- Phase 2：摘要盲投 ----
     emit('phase 2/6: blind ballot on summaries');
@@ -404,9 +824,13 @@ export async function deliberateV2(
             notAppliesWhen: env.data.not_applies_when || '未声明',
           };
         });
+        audit.record('ballot_materials', {
+          voter: p.author,
+          mapping: Object.fromEntries(labelToProposal), // 审计层保留匿名映射（R-19）
+        });
         const provider = available.get(p.author)!;
-        const text = await callModel(
-          ctx, 'phase2', provider,
+        const text = await call(
+          'phase2', p.author, provider,
           PHASE2_PROMPT(topic, materials, ownLabel, c2.k_top),
           `phase2:${p.author}`
         );
@@ -419,31 +843,43 @@ export async function deliberateV2(
         });
         if (!check.ok) {
           ctx.parseErrors.push(`phase2:${p.author}: invalid ballot (${check.errors.join('; ')})`);
-          ctx.events.push(`invalid_ballot:${p.author}`);
+          audit.record('invalid_ballot', { voter: p.author, errors: check.errors });
           return null;
         }
+        audit.record('valid_ballot', {
+          voter: p.author,
+          ranked: check.ballot!.rankedIds,
+          scores: check.ballot!.scoresById,
+          abstain: check.ballot!.rankedIds.length === 0,
+        });
         return check.ballot!;
       })
     );
     const validBallots = ballotResults.filter((b): b is ValidBallot => b !== null);
-    const q2 = checkQuorum(E.length, validBallots.length, c2.quorum_min);
+    // R-03：quorum 只计合法且非弃权的票；弃权保留为审计记录
+    const nonAbstain = validBallots.filter((b) => b.rankedIds.length > 0).length;
+    const abstains = validBallots.length - nonAbstain;
+    const q2 = checkQuorum(E.length, nonAbstain, c2.quorum_min);
     if (!q2.ok) {
       phases.push({ phase: 'phase2', status: 'failed', detail: q2.reason });
-      return blocked('quorum_not_met', q2.reason!);
+      return blocked('quorum_not_met', `${q2.reason}（${abstains} abstain 不计入 quorum，§4.2）`);
     }
-    const validVotes = validBallots.filter((b) => b.rankedIds.length > 0).length;
-    phases.push({ phase: 'phase2', status: validBallots.length === E.length ? 'ok' : 'partial', detail: `${validBallots.length}/${E.length} valid ballots` });
+    phases.push({
+      phase: 'phase2',
+      status: validBallots.length === E.length ? 'ok' : 'partial',
+      detail: `${validBallots.length}/${E.length} valid ballots (${nonAbstain} voting, ${abstains} abstain)`,
+    });
 
-    // 聚合 + 多数保护 + K_eff
-    let agg = aggregateBallots(validBallots);
-    let ranked = rankCandidates(agg);
+    // 聚合 + 多数保护 + K_eff（有效票 = 非弃权合法票）
+    const agg0 = aggregateBallots(validBallots);
+    let ranked = rankCandidates(agg0);
     const supported = ranked.filter((c) => c.top1 > 0).length;
     if (supported === 0) {
       phases.push({ phase: 'phase2', status: 'failed', detail: 'no supported candidates' });
       return blocked('no_candidates', 'No candidate received any top-1 vote.');
     }
     const K_eff = Math.min(c2.K_select, supported);
-    const protectedSet = majorityProtected(ranked, validVotes);
+    const protectedSet = majorityProtected(ranked, nonAbstain);
     // 边界平票：取前 K_eff 时若平票组横跨边界 → decider 裁决（有界 1 次）
     let selected = ranked.slice(0, K_eff);
     {
@@ -457,7 +893,7 @@ export async function deliberateV2(
           (c) => c.top1 === lastIn.top1 && c.score === lastIn.score
         ).map((c) => c.proposalId);
         emit(`tie at selection boundary (${tied.join(',')}), decider tie-break`);
-        const text = await callModel(ctx, 'tiebreak', deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak');
+        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak');
         const raw = parseJsonBlock(text, ctx, 'phase2:tiebreak') as { ordered_ids?: string[] } | null;
         const ordered = raw?.ordered_ids;
         const isPermutation =
@@ -472,9 +908,11 @@ export async function deliberateV2(
             return 0; // stable sort keeps other relative order
           });
           selected = ranked.slice(0, K_eff);
+          audit.record('tiebreak', { tied, ordered });
         } else {
-          // 失败 → 保留全部并列（实际候选数可超 K；预算按候选池覆盖）
+          // 失败 → 保留全部并列（实际候选数可超 K；预算按候选池覆盖，R-13）
           ctx.parseErrors.push('phase2:tiebreak failed or invalid, keeping all tied');
+          audit.record('tiebreak_failed', { tied });
           const tiedSet = new Set(tied);
           selected = ranked.filter((c) => ranked.indexOf(c) < K_eff || tiedSet.has(c.proposalId));
         }
@@ -485,39 +923,59 @@ export async function deliberateV2(
       if (!selected.some((c) => c.proposalId === pid)) {
         const found = ranked.find((c) => c.proposalId === pid)!;
         selected.push(found);
-        ctx.events.push(`majority_protected_kept:${pid}`);
+        audit.record('majority_protected_kept', { proposal: pid });
       }
     }
-    events.push(`selected:${selected.map((c) => c.proposalId).join(',')}`);
+    audit.record('phase2_selected', { selected: selected.map((c) => c.proposalId), K_eff });
+    emit(`selected: ${selected.map((c) => c.proposalId).join(',')}`);
 
     // ---- Phase 3：去重合并 ----
     emit('phase 3/6: dedup & merge');
     const embedding: EmbeddingProvider = opts.embedding ?? new NullEmbeddingProvider();
+    const embSpec = embedding.describe();
+    audit.record('embedding_spec', { name: embedding.name, ...embSpec });
     const directions: Direction[] = [];
     // proposal_id → direction_id 映射（Phase 3 块内填充，Phase 4/5 复用）
     const dirIndex = new Map<string, string>();
     const dirOf = (pid: string): string => dirIndex.get(pid) ?? pid;
+    let grayPairsUsed = 0;
     {
       const selectedIds = selected.map((c) => c.proposalId);
-      // cluster：按排名顺序，新成员须与簇内全部成员通过等价检查
       const clusters: string[][] = []; // proposal_id 簇
-      const decided = new Map<string, 'same' | 'different' | 'uncertain'>(); // pairKey -> verdict 缓存
+      const decided = new Map<string, GrayVerdict>(); // pairKey -> verdict 缓存
       const pairKey = (a: string, b: string) => [a, b].sort().join('|');
 
-      // embedding 提名
+      // embedding 提名（含长度策略校验，R-16）
       let sims = new Map<string, number>();
       const vectors = await embedding.embed(selectedIds.map((pid) => proposalById.get(pid)!.data.proposal));
-      if (vectors === null) {
-        events.push('dedup: embedding unavailable, conservative no-merge');
+      if (vectors === null || embSpec.model === '') {
+        audit.record('dedup_no_embedding', { reason: vectors === null ? 'embed failed' : 'model not configured' });
+        emit('dedup: embedding unavailable, conservative no-merge');
         if (c2.dedup_strict) {
           phases.push({ phase: 'phase3', status: 'failed', detail: 'embedding unavailable in strict mode' });
           return blocked('provider_failure', 'Embedding unavailable (dedup_strict=true).');
         }
       } else {
-        for (let i = 0; i < selectedIds.length; i++) {
-          for (let j = i + 1; j < selectedIds.length; j++) {
-            sims.set(pairKey(selectedIds[i], selectedIds[j]), cosineSim(vectors[i], vectors[j]));
+        // 长度策略：超长按固定策略处理并记录（R-16）
+        const effLen = (t: string): number => {
+          if (embSpec.maxInputChars > 0 && t.length > embSpec.maxInputChars) {
+            if (embSpec.truncation === 'none') return -1; // 无法完成 → 该对不合并
+            audit.record('embedding_truncated', {
+              chars: t.length, max: embSpec.maxInputChars, policy: embSpec.truncation,
+            });
           }
+          return t.length;
+        };
+        const okLen = selectedIds.every((pid) => effLen(proposalById.get(pid)!.data.proposal) >= 0);
+        if (okLen) {
+          for (let i = 0; i < selectedIds.length; i++) {
+            for (let j = i + 1; j < selectedIds.length; j++) {
+              sims.set(pairKey(selectedIds[i], selectedIds[j]), cosineSim(vectors[i], vectors[j]));
+            }
+          }
+        } else {
+          audit.record('dedup_no_merge', { reason: 'length policy cannot complete' });
+          sims = new Map();
         }
       }
 
@@ -525,22 +983,21 @@ export async function deliberateV2(
         const env = proposalById.get(pid)!;
         return new Set(env.risks.filter((r) => r.severity === 'blocker').map((r) => r.risk_key));
       };
-      // 灰区对收集
       const grayPairs: [string, string][] = [];
       const tryMerge = async (a: string, b: string): Promise<boolean> => {
         const key = pairKey(a, b);
         if (decided.has(key)) return decided.get(key) === 'same';
         const sim = sims.get(key) ?? 0;
-        if (sim >= c2.dedup_tau_auto) {
+        if (sims.size > 0 && sim >= c2.dedup_tau_auto) {
           const envA = proposalById.get(a)!;
           const envB = proposalById.get(b)!;
           const chk = structuralEquivalent(envA.data, envB.data, blockerKeysOf(a), blockerKeysOf(b));
           const same = chk.equivalent;
           decided.set(key, same ? 'same' : 'different');
-          events.push(`dedup:auto:${key}:${same ? 'same' : 'different'}:${chk.problems.join('|') || 'ok'}`);
+          audit.record('dedup_auto', { pair: key, sim: +sim.toFixed(4), verdict: same ? 'same' : 'different', problems: chk.problems });
           return same;
         }
-        if (sim >= c2.dedup_tau_low) {
+        if (sims.size > 0 && sim >= c2.dedup_tau_low) {
           grayPairs.push([a, b]);
           return false; // 待灰区裁决
         }
@@ -548,10 +1005,10 @@ export async function deliberateV2(
         return false;
       };
 
-      for (const pid of selectedIds) {
-        let placed = false;
+      // 增量去重流程（R-17：初选与补位共用）
+      const processCandidate = async (pid: string): Promise<void> => {
         for (const cluster of clusters) {
-          // 须与簇内全部成员通过等价检查
+          // 须与簇内全部成员通过等价检查（禁桥接）
           let okAll = true;
           for (const member of cluster) {
             if (!(await tryMerge(pid, member))) {
@@ -561,105 +1018,138 @@ export async function deliberateV2(
           }
           if (okAll) {
             cluster.push(pid);
-            placed = true;
-            break;
+            audit.record('dedup_joined', { proposal: pid, cluster: [...cluster] });
+            return;
           }
         }
-        if (!placed) clusters.push([pid]);
+        clusters.push([pid]);
+        audit.record('dedup_new_cluster', { proposal: pid });
+      };
+
+      for (const pid of selectedIds) {
+        await processCandidate(pid);
       }
 
-      // 灰区批量裁决（计入 max_pairs 上限）
-      if (grayPairs.length > 0) {
+      // 灰区批量裁决（计入 max_pairs 上限；R-16 完整结构材料）
+      const runGrayZone = async (): Promise<void> => {
+        if (grayPairs.length === 0) return;
         if (grayPairs.length > c2.max_pairs) {
-          events.push(`dedup: gray pairs ${grayPairs.length} exceed max_pairs ${c2.max_pairs}, conservative no-merge`);
-        } else {
-          const pairs = grayPairs.map(([a, b], i) => ({
-            pairId: `pair-${i + 1}`,
-            aText: proposalById.get(a)!.data.proposal.slice(0, 4000),
-            bText: proposalById.get(b)!.data.proposal.slice(0, 4000),
-            a, b,
-          }));
-          const text = await callModel(
-            ctx, 'gray', deciderProvider,
-            GRAY_ZONE_PROMPT(pairs.map(({ pairId, aText, bText }) => ({ pairId, aText, bText }))),
-            'phase3:gray'
-          );
-          const raw = parseJsonBlock(text, ctx, 'phase3:gray') as { verdicts?: Record<string, string> } | null;
-          const verdicts = raw?.verdicts ?? {};
-          for (const p of pairs) {
-            const v = verdicts[p.pairId];
-            const key = pairKey(p.a, p.b);
-            if (v === 'same' || v === 'different') {
-              decided.set(key, v);
-            } else {
-              decided.set(key, 'uncertain'); // uncertain/非法 → 不合并
-            }
-            events.push(`dedup:gray:${key}:${decided.get(key)}`);
-          }
-          // 灰区 same 的对：按簇规则重跑归属（简化：仅当双方当前各为单元素簇且通过全成员检查时合并）
-          // 为保持确定性，这里只做第二轮簇遍历
-          const flat = clusters.flat();
-          clusters.length = 0;
-          for (const pid of selectedIds.filter((id) => flat.includes(id))) {
-            let placed = false;
-            for (const cluster of clusters) {
-              const okAll = cluster.every((m) => decided.get(pairKey(pid, m)) === 'same');
-              if (okAll && cluster.length > 0) {
-                cluster.push(pid);
-                placed = true;
-                break;
-              }
-            }
-            if (!placed) clusters.push([pid]);
-          }
+          audit.record('dedup_gray_over_cap', { pairs: grayPairs.length, max_pairs: c2.max_pairs });
+          emit(`dedup: gray pairs ${grayPairs.length} exceed max_pairs ${c2.max_pairs}, conservative no-merge`);
+          for (const [a, b] of grayPairs) decided.set(pairKey(a, b), 'uncertain');
+          grayPairs.length = 0;
+          return;
         }
-      }
+        grayPairsUsed += grayPairs.length;
+        const mats: GrayPairMaterial[] = grayPairs.map(([a, b], i) => {
+          const envA = proposalById.get(a)!;
+          const envB = proposalById.get(b)!;
+          const side = (env: ProposalEnvelope) => ({
+            directionId: env.proposal_id,
+            goal: env.data.goal,
+            constraints: env.data.constraints,
+            keyActions: env.data.key_actions,
+            numericConditions: env.data.numeric_conditions,
+            blockers: env.risks.filter((r) => r.severity === 'blocker').map((r) => r.text),
+            text: env.data.proposal, // 全文，无静默截断（R-16）
+          });
+          return { pairId: `pair-${i + 1}`, a: side(envA), b: side(envB) };
+        });
+        const sentIds = new Set(mats.map((m) => m.pairId));
+        const text = await call('gray', deciderId, deciderProvider, GRAY_ZONE_PROMPT(mats), 'phase3:gray');
+        const raw = parseJsonBlock(text, ctx, 'phase3:gray') as {
+          verdicts?: Record<string, string>; diff_fields?: Record<string, string[]>;
+        } | null;
+        const verdicts = raw?.verdicts ?? {};
+        const diffs = raw?.diff_fields ?? {};
+        for (const m of mats) {
+          const v = verdicts[m.pairId];
+          const key = pairKey(m.a.directionId, m.b.directionId);
+          // R-16：校验判定结构、pair 归属
+          if (v !== 'same' && v !== 'different' && v !== 'uncertain') {
+            ctx.parseErrors.push(`phase3:gray: pair ${m.pairId} verdict invalid (${String(v).slice(0, 40)}), treated as uncertain`);
+            decided.set(key, 'uncertain');
+          } else if (!sentIds.has(m.pairId)) {
+            ctx.parseErrors.push(`phase3:gray: unknown pair ${m.pairId} ignored`);
+          } else {
+            decided.set(key, v);
+          }
+          const df = diffs[m.pairId];
+          audit.record('dedup_gray', {
+            pair: key, verdict: decided.get(key),
+            diff_fields: Array.isArray(df) ? df : [],
+          });
+        }
+        grayPairs.length = 0;
+        // 灰区 same 的对：按簇规则重跑归属（仅 decided='same' 且通过全成员检查的合并）
+        const flat = clusters.flat();
+        clusters.length = 0;
+        for (const pid of flat) {
+          let placed = false;
+          for (const cluster of clusters) {
+            const okAll = cluster.length > 0 && cluster.every((member) => decided.get(pairKey(pid, member)) === 'same');
+            if (okAll) {
+              cluster.push(pid);
+              placed = true;
+              break;
+            }
+          }
+          if (!placed) clusters.push([pid]);
+        }
+      };
+      await runGrayZone();
 
-      // 建 direction（填充外层 dirIndex）
-      clusters.forEach((members, i) => {
-        const direction_id = `d-${String(i + 1).padStart(2, '0')}`;
+      const buildDirection = (members: string[]): Direction => {
+        const direction_id = `d-${String(directions.length + 1).padStart(2, '0')}`;
         const scored = members.map((pid) => {
           const c = ranked.find((x) => x.proposalId === pid)!;
           return { proposalId: pid, top1: c.top1, score: c.score };
         });
         const representative = selectRepresentative(scored);
-        const rep = proposalById.get(representative)!;
-        const coAuthors = members.filter((m) => m !== representative).map((m) => proposalById.get(m)!.author);
+        const repAuthor = proposalById.get(representative)!.author;
+        const coAuthors = [...new Set(members.filter((m) => m !== representative).map((m) => proposalById.get(m)!.author))];
         for (const m of members) dirIndex.set(m, direction_id);
-        const c0 = scored[0];
-        directions.push({
+        const d: Direction = {
           direction_id,
-          members,
+          members: [...members],
           representative,
           merged_from: members.filter((m) => m !== representative),
-          co_authors: [...new Set(coAuthors)],
-          top1: members.reduce((t, m) => t + (ranked.find((x) => x.proposalId === m)?.top1 ?? 0), 0),
-          score: c0 ? Math.max(...scored.map((s) => s.score)) : 0,
+          co_authors: coAuthors,
+          authorSet: new Set([repAuthor, ...coAuthors]),
+          top1: 0,
+          score: 0,
+        };
+        directions.push(d);
+        audit.record('direction_built', {
+          direction_id, members, representative, merged_from: d.merged_from, co_authors: coAuthors,
         });
-        void rep;
-      });
+        return d;
+      };
 
-      // 补位：方向数 < K_eff 时按原排名补
+      for (const cluster of clusters) buildDirection(cluster);
+
+      // 补位（R-17）：与初选共用增量去重流程；等价入簇则继续向后补位
       if (directions.length < K_eff) {
         for (const c of ranked) {
           if (directions.length >= K_eff) break;
           if (dirIndex.has(c.proposalId)) continue;
-          const direction_id = `d-${String(directions.length + 1).padStart(2, '0')}`;
-          dirIndex.set(c.proposalId, direction_id);
-          directions.push({
-            direction_id,
-            members: [c.proposalId],
-            representative: c.proposalId,
-            merged_from: [],
-            co_authors: [],
-            top1: c.top1,
-            score: c.score,
-          });
-          events.push(`backfill:${c.proposalId}->${direction_id}`);
+          const before = clusters.length;
+          await processCandidate(c.proposalId);
+          await runGrayZone(); // 补位新增的灰区对计入同一上限
+          if (clusters.length > before) {
+            // 新簇 → 建方向
+            buildDirection(clusters[clusters.length - 1]);
+            audit.record('backfill', { proposal: c.proposalId, direction: directions[directions.length - 1].direction_id });
+          } else {
+            // 并入已有簇 → 继续向后补位
+            const did = dirOf(c.proposalId);
+            audit.record('backfill_merged', { proposal: c.proposalId, direction: did });
+          }
         }
       }
+
       // top1/score 按合并后重算（主分映射一次，次分取 max）
-      agg = aggregateBallots(validBallots, dirOf);
+      const agg = aggregateBallots(validBallots, dirOf);
       for (const d of directions) {
         const s = agg.get(d.direction_id);
         d.top1 = s?.top1 ?? 0;
@@ -667,215 +1157,243 @@ export async function deliberateV2(
       }
       directions.sort((a, b) => b.top1 - a.top1 || b.score - a.score);
     }
-    phases.push({ phase: 'phase3', status: 'ok', detail: `${directions.length} directions` });
+    phases.push({ phase: 'phase3', status: 'ok', detail: `${directions.length} directions (gray pairs: ${grayPairsUsed})` });
     const M = directions.length;
     if (M === 0) {
       return blocked('no_candidates', 'No directions survived Phase 3.');
     }
     const dirById = new Map(directions.map((d) => [d.direction_id, d]));
+    // 初投超级多数方向（R-07 推翻检查用；合并后 top1 口径）
+    const phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
+    if (phase2Supermajority) audit.record('phase2_supermajority', { direction: phase2Supermajority });
 
     // ---- Phase 4：定向精修 ----
     emit(`phase 4/6: refine ${M} direction(s)`);
     const authorOf = (pid: string) => proposalById.get(pid)!.author;
-    const refined = new Map<string, { actions: { id: string; text: string; owner: string; risk_refs: string[] }[]; conclusion: string }>();
+    const refined = new Map<string, { actions: ConsensusActionItem[]; conclusion: string; peerReview: string }>();
     const directionBlocked = new Set<string>();
+    const riskIds = () => new Set(risks.map((r) => r.source_risk_id));
+    const dirRisks = (d: Direction) => risks.filter((r) => d.members.includes(r.origin) || r.origin === d.direction_id);
 
     for (const d of directions) {
       const repEnv = proposalById.get(d.representative)!;
-      // 主张者：原作者；候补：给它 top1 票中分数最高者；再无则 host 指定合资格非作者
-      let advocateId = repEnv.author;
-      let advocateMarked = '';
       const providerOf = (id: string) => available.get(id);
+      // 主张者：原作者；候补：给它 top-1 票中分数最高者；再无则 host 指定合资格非作者
+      let advocateId = repEnv.author;
       if (!providerOf(advocateId)) {
+        calls.consume('substitute');
         const scorers = validBallots
           .filter((b) => b.rankedIds[0] && dirOf(b.rankedIds[0]) === d.direction_id)
           .sort((a, b) => (b.scoresById[d.representative] ?? 0) - (a.scoresById[d.representative] ?? 0));
         const cand = scorers.find((b) => providerOf(b.voter) && b.voter !== advocateId);
         if (cand) {
           advocateId = cand.voter;
-          advocateMarked = ' (substitute)';
+          audit.record('advocate_substitute', { direction: d.direction_id, advocate: advocateId });
         } else {
           const fallback = E.find((id) => providerOf(id) && id !== advocateId);
           if (!fallback) {
             directionBlocked.add(d.direction_id);
-            ctx.events.push(`direction_blocked:${d.direction_id}:no_advocate`);
+            audit.record('direction_blocked', { direction: d.direction_id, reason: 'no_advocate' });
             continue;
           }
           advocateId = fallback;
-          advocateMarked = ' (host-designated)';
+          audit.record('advocate_host_designated', { direction: d.direction_id, advocate: advocateId });
         }
       }
       const advocateProvider = providerOf(advocateId)!;
 
-      // 批评者：排除主张者/原作者/co_authors；首选真实不同偏好者
-      const excludedCritics = new Set([advocateId, repEnv.author, ...d.co_authors]);
-      const eligibleCritics = E.filter((id) => providerOf(id) && !excludedCritics.has(id));
-      const dirTop1Voters = new Set(
-        validBallots.filter((b) => b.rankedIds[0] && dirOf(b.rankedIds[0]) === d.direction_id).map((b) => b.voter)
-      );
-      const scoredCritics = eligibleCritics
-        .map((id) => {
-          const b = validBallots.find((x) => x.voter === id);
-          const votedOther = b ? b.rankedIds.length > 0 && !dirTop1Voters.has(id) : false;
-          const scoreOnDir = b ? Math.max(...d.members.map((m) => b.scoresById[m] ?? -1)) : -1;
-          return { id, votedOther, scoreOnDir };
-        })
-        .sort((a, b) =>
-          Number(b.votedOther) - Number(a.votedOther) || a.scoreOnDir - b.scoreOnDir || (a.id < b.id ? -1 : 1)
-        );
-      let criticId: string | null = null;
-      let criticIndependent = false;
-      if (scoredCritics.length > 0) {
-        const pick = scoredCritics[0];
-        criticId = pick.id;
-        criticIndependent = !pick.votedOther; // 非真实反对者 → 标记 independent_reviewer
+      // 批评者（R-22 选择；排除完整作者集合）
+      const { criticId, independent } = selectCritic(d, E, available, validBallots, dirOf, new Set([advocateId]));
+      let peerReview: 'ok' | 'failed' | 'skipped_unavailable' = 'ok';
+      if (!criticId && c2.require_peer_review) {
+        directionBlocked.add(d.direction_id);
+        audit.record('direction_blocked', { direction: d.direction_id, reason: 'no_critic_required' });
+        continue;
       }
-      let peerReview: 'ok' | 'skipped_unavailable' = 'ok';
-      if (!criticId) {
-        peerReview = 'skipped_unavailable';
-        if (c2.require_peer_review) {
-          directionBlocked.add(d.direction_id);
-          ctx.events.push(`direction_blocked:${d.direction_id}:no_critic`);
-          continue;
+      if (!criticId) peerReview = 'skipped_unavailable';
+      // 有界候补顺序：首选批评者 + 其余 eligible（R-10）
+      const criticOrder: string[] = [];
+      if (criticId) {
+        criticOrder.push(criticId);
+        const seen = new Set([criticId, advocateId, ...d.authorSet]);
+        for (const id of E) {
+          if (available.has(id) && !seen.has(id)) criticOrder.push(id);
         }
-        emit(`direction ${d.direction_id}: no independent critic, peer review skipped (marked)`);
       }
-      const criticProvider = criticId ? providerOf(criticId)! : null;
 
       const riskText = (list: RiskRecord[]) =>
         list.map((r) => `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}`).join('\n') || '(无)';
-      const dirRisks = () => risks.filter((r) => d.members.some((m) => r.origin === m || r.origin === d.direction_id));
 
       for (let round = 1; round <= R; round++) {
-        // 主张者草案
-        const draftText = await callModel(
-          ctx, 'advocate', advocateProvider,
-          ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal, riskText(dirRisks())),
+        // 主张者草案（统一 risk_handling schema，R-08）
+        const draftText = await call(
+          'advocate', advocateId, advocateProvider,
+          ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal, riskText(dirRisks(d))),
           `phase4:${d.direction_id}:advocate`
         );
         const draftRaw = parseJsonBlock(draftText, ctx, `phase4:${d.direction_id}:advocate`) as RefinedDirectionV1 | null;
-        if (!draftRaw || !Array.isArray(draftRaw.action_items)) {
+        const draftActions = draftRaw ? validateActionItems(draftRaw.action_items, riskIds(), `phase4:${d.direction_id}:advocate`, ctx) : null;
+        if (!draftRaw || !draftActions) {
           ctx.parseErrors.push(`phase4:${d.direction_id}: invalid advocate draft`);
           directionBlocked.add(d.direction_id);
+          audit.record('direction_blocked', { direction: d.direction_id, reason: 'invalid_draft' });
           break;
         }
-        const draftActions = draftRaw.action_items.slice(0, 20).map((a, i) => ({
-          id: typeof a.id === 'string' && a.id ? a.id : `a-${i + 1}`,
-          text: String(a.text ?? ''),
-          owner: String(a.owner ?? 'executor'),
-          risk_refs: Array.isArray(a.risk_refs) ? a.risk_refs.filter((x) => typeof x === 'string') : [],
-        }));
-        // 草案中的风险处理意见 → 台账
-        if (Array.isArray(draftRaw.residual_risks)) {
-          for (const rr of draftRaw.residual_risks) {
-            const rec = risks.find((x) => x.source_risk_id === (rr as { source_risk_id?: string }).source_risk_id);
-            if (rec && (rr as { handling?: string }).handling) {
-              rec.handling = String((rr as { handling?: string }).handling);
-              rec.actor = advocateId;
+        const actionIdSet = new Set(draftActions.map((a) => a.id));
+        applyRiskHandling(draftRaw.risk_handling, risks, actionIdSet, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
+        registerNewRisks(draftRaw.new_risks, risks, d.direction_id, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
+
+        // 批评者审查（R-10：区分"选到角色"与"完成审查"；有界候补）
+        let review: CriticOutput | null = null;
+        let reviewCriticId: string | null = null;
+        if (criticOrder.length > 0) {
+          for (const cid of criticOrder) {
+            const cp = providerOf(cid);
+            if (!cp) continue;
+            const reviewText = await call(
+              'critic', cid, cp,
+              CRITIC_PROMPT(
+                topic, repEnv.data.direction,
+                draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'),
+                riskText(dirRisks(d)),
+                cid !== criticId || independent
+              ),
+              `phase4:${d.direction_id}:critic`
+            );
+            const parsed = parseJsonBlock(reviewText, ctx, `phase4:${d.direction_id}:critic`) as CriticOutput | null;
+            if (parsed && (parsed.verdict === 'pass' || parsed.verdict === 'needs_fix' || parsed.blocking_unresolved || parsed.new_risks)) {
+              review = parsed;
+              reviewCriticId = cid;
+              break;
             }
+            ctx.parseErrors.push(`phase4:${d.direction_id}: critic ${cid} review failed/unparseable, trying substitute`);
+            try { calls.consume('substitute'); } catch (e) { if (e instanceof BudgetExceeded) throw e; }
+          }
+        }
+        if (criticOrder.length > 0 && !review) {
+          // R-10：没有成功审查
+          peerReview = 'failed';
+          audit.record('peer_review_failed', { direction: d.direction_id, tried: criticOrder });
+          if (c2.require_peer_review) {
+            directionBlocked.add(d.direction_id);
+            audit.record('direction_blocked', { direction: d.direction_id, reason: 'peer_review_failed_required' });
+            break;
+          }
+          emit(`direction ${d.direction_id}: peer review failed (recorded), continuing degraded`);
+        }
+        if (criticOrder.length === 0) peerReview = 'skipped_unavailable';
+
+        // 风险判定（R-08/R-09）：先登记新增，再逐项验证
+        const blocking = new Set<string>();
+        if (review && reviewCriticId) {
+          const newBlockerIds = registerNewRisks(review.new_risks, risks, d.direction_id, reviewCriticId, `phase4:${d.direction_id}:critic`, ctx);
+          for (const id of newBlockerIds) {
+            const rec = risks.find((r) => r.source_risk_id === id);
+            if (rec?.severity === 'blocker') blocking.add(id);
+          }
+          const claimed = new Set((review.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
+          for (const rid of claimed) {
+            if (!risks.some((r) => r.source_risk_id === rid)) {
+              ctx.parseErrors.push(`phase4:${d.direction_id}: blocking_unresolved references unknown risk "${rid.slice(0, 60)}"`);
+            }
+          }
+          for (const r of dirRisks(d).filter((x) => x.severity === 'blocker' && x.status === 'open')) {
+            if (claimed.has(r.source_risk_id)) {
+              blocking.add(r.source_risk_id); // 批评者明确未解决 → 保持 open
+              continue;
+            }
+            if (r.handling && review.verdict === 'pass') {
+              // 非作者（批评者）确认缓解（R-08；主张者单方不得关闭）
+              transitionRisk(r, 'mitigated', { actor: reviewCriticId, decided_by: reviewCriticId, reason: 'critic pass with handling' }, ctx);
+            } else {
+              blocking.add(r.source_risk_id); // 无 handling 或非 pass → 仍未解决
+            }
+          }
+        } else {
+          // 无成功审查：既有 open blocker 视为未解决（保守）
+          for (const r of dirRisks(d).filter((x) => x.severity === 'blocker' && x.status === 'open')) {
+            blocking.add(r.source_risk_id);
           }
         }
 
-        // 批评者审查（无批评者则跳过）
-        let unresolved: string[] = dirRisks().filter((r) => r.severity === 'blocker' && r.status === 'open').map((r) => r.source_risk_id);
-        if (criticProvider) {
-          const reviewText = await callModel(
-            ctx, 'critic', criticProvider,
-            CRITIC_PROMPT(
-              topic, repEnv.data.direction,
-              draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'),
-              riskText(dirRisks()),
-              criticIndependent
-            ),
-            `phase4:${d.direction_id}:critic`
+        // 至多一次修正（R-08/R-09：修正与复核同一 risk schema；复核解析 new_risks）
+        if (blocking.size > 0) {
+          emit(`direction ${d.direction_id}: ${blocking.size} blocking risk(s), one fix round`);
+          const fixText = await call(
+            'fix4', advocateId, advocateProvider,
+            FIX_PROMPT(topic, repEnv.data.direction, `未解决阻断风险: ${[...blocking].join(', ')}`),
+            `phase4:${d.direction_id}:fix`
           );
-          const review = parseJsonBlock(reviewText, ctx, `phase4:${d.direction_id}:critic`) as {
-            blocking_unresolved?: string[]; new_risks?: { text: string; severity: string }[]; verdict?: string;
-          } | null;
-          if (!review) {
-            ctx.parseErrors.push(`phase4:${d.direction_id}: invalid critic review`);
-          } else {
-            // 新增风险并入统一台账
-            for (const nr of review.new_risks ?? []) {
-              if (!nr || typeof nr.text !== 'string' || !['blocker', 'major', 'minor'].includes(nr.severity)) continue;
-              const sid = `r-${d.direction_id}-n${risks.length + 1}`;
-              risks.push({
-                source_risk_id: sid,
-                risk_key: riskKey(nr.text),
-                text: nr.text,
-                severity: nr.severity as RiskRecord['severity'],
-                status: 'open',
-                origin: d.direction_id,
-                actor: criticId!,
-              });
-              if (nr.severity === 'blocker') unresolved.push(sid);
-            }
-            const claimed = (review.blocking_unresolved ?? []).filter((x) => typeof x === 'string');
-            // 批评者确认的 mitigated：其 handling 已在草案中给出 → 标记需复核
-            unresolved = [...new Set([...unresolved, ...claimed])].filter((id) =>
-              risks.some((r) => r.source_risk_id === id && r.status === 'open')
-            );
+          const fixRaw = parseJsonBlock(fixText, ctx, `phase4:${d.direction_id}:fix`) as RefinedDirectionV1 | null;
+          const fixActions = fixRaw ? validateActionItems(fixRaw.action_items, riskIds(), `phase4:${d.direction_id}:fix`, ctx) : null;
+          if (!fixRaw || !fixActions) {
+            ctx.parseErrors.push(`phase4:${d.direction_id}: invalid fix draft`);
+            directionBlocked.add(d.direction_id);
+            audit.record('direction_blocked', { direction: d.direction_id, reason: 'invalid_fix' });
+            break;
           }
+          draftActions.length = 0;
+          draftActions.push(...fixActions);
+          const fixActionIds = new Set(fixActions.map((a) => a.id));
+          applyRiskHandling(fixRaw.risk_handling, risks, fixActionIds, advocateId, `phase4:${d.direction_id}:fix`, ctx);
+          registerNewRisks(fixRaw.new_risks, risks, d.direction_id, advocateId, `phase4:${d.direction_id}:fix`, ctx);
 
-          // 至多一次修正
-          if (unresolved.length > 0) {
-            emit(`direction ${d.direction_id}: ${unresolved.length} blocking risk(s), one fix round`);
-            const fixText = await callModel(
-              ctx, 'fix', advocateProvider,
-              FIX_PROMPT(topic, repEnv.data.direction, `未解决阻断风险: ${unresolved.join(', ')}`),
-              `phase4:${d.direction_id}:fix`
-            );
-            const fixRaw = parseJsonBlock(fixText, ctx, `phase4:${d.direction_id}:fix`) as RefinedDirectionV1 | null;
-            if (fixRaw && Array.isArray(fixRaw.action_items)) {
-              draftActions.length = 0;
-              fixRaw.action_items.slice(0, 20).forEach((a, i) => {
-                draftActions.push({
-                  id: typeof a.id === 'string' && a.id ? a.id : `a-${i + 1}`,
-                  text: String(a.text ?? ''),
-                  owner: String(a.owner ?? 'executor'),
-                  risk_refs: Array.isArray(a.risk_refs) ? a.risk_refs.filter((x) => typeof x === 'string') : [],
-                });
-              });
-            }
-            // 批评者有界复核（非主张者本人）
-            const reText = await callModel(
-              ctx, 'fixReview', criticProvider,
+          // 批评者有界复核（非主张者本人；完整风险解析，R-09）
+          let re: CriticOutput | null = null;
+          let reCritic: string | null = null;
+          for (const cid of criticOrder.length > 0 ? criticOrder : []) {
+            const cp = providerOf(cid);
+            if (!cp) continue;
+            const reText = await call(
+              'fixReview4', cid, cp,
               CRITIC_PROMPT(topic, repEnv.data.direction,
                 draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
-                riskText(dirRisks()), criticIndependent),
+                riskText(dirRisks(d)), cid !== criticId || independent),
               `phase4:${d.direction_id}:fixReview`
             );
-            const re = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`) as { blocking_unresolved?: string[]; verdict?: string } | null;
-            const stillOpen = (re?.blocking_unresolved ?? []).filter((x) => typeof x === 'string');
-            // mitigated 确认：批评者 verdict=pass 且 handling 已给 → 非作者确认
-            if (re?.verdict === 'pass') {
-              for (const rid of unresolved) {
-                const rec = risks.find((r) => r.source_risk_id === rid);
-                if (rec && rec.handling) {
-                  rec.status = 'mitigated';
-                  rec.decided_by = criticId!;
-                }
-              }
-              unresolved = stillOpen.filter((id) => risks.some((r) => r.source_risk_id === id && r.status === 'open'));
+            const parsed = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`) as CriticOutput | null;
+            if (parsed) { re = parsed; reCritic = cid; break; }
+            ctx.parseErrors.push(`phase4:${d.direction_id}: fixReview critic ${cid} failed`);
+          }
+          if (!re || !reCritic) {
+            directionBlocked.add(d.direction_id);
+            audit.record('direction_blocked', { direction: d.direction_id, reason: 'fix_review_failed' });
+            break;
+          }
+          // R-09：先登记复核新增风险
+          const reNewBlockers = registerNewRisks(re.new_risks, risks, d.direction_id, reCritic, `phase4:${d.direction_id}:fixReview`, ctx)
+            .filter((id) => risks.find((r) => r.source_risk_id === id)?.severity === 'blocker');
+          const still = new Set<string>();
+          const reClaimed = new Set((re.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
+          for (const id of blocking) {
+            const rec = risks.find((r) => r.source_risk_id === id);
+            if (!rec || rec.status !== 'open') continue;
+            if (reClaimed.has(id)) {
+              still.add(id); // R-09：blocking_unresolved 中的项目不得关闭
+              continue;
+            }
+            if (rec.handling && re.verdict === 'pass') {
+              transitionRisk(rec, 'mitigated', { actor: reCritic, decided_by: reCritic, reason: 'fix review pass with handling' }, ctx);
             } else {
-              unresolved = stillOpen.length > 0 ? stillOpen : unresolved;
+              still.add(id); // 矛盾/未明确解决 → 保守视为未解决
+              if (re.verdict === 'pass') {
+                ctx.parseErrors.push(`phase4:${d.direction_id}: fixReview pass but blocker ${id} has no handling; kept open`);
+              }
             }
           }
-        }
-
-        if (unresolved.length > 0) {
-          directionBlocked.add(d.direction_id);
-          ctx.events.push(`direction_blocked:${d.direction_id}:unresolved_blockers:${unresolved.join(',')}`);
-          emit(`direction ${d.direction_id} blocked: unresolved blockers`);
+          for (const id of reNewBlockers) still.add(id);
+          if (still.size > 0) {
+            // R-08：一轮修正后仍有 blocker → direction_blocked
+            directionBlocked.add(d.direction_id);
+            audit.record('direction_blocked', { direction: d.direction_id, reason: 'unresolved_after_fix', blockers: [...still] });
+            emit(`direction ${d.direction_id} blocked: unresolved blockers after fix`);
+          } else {
+            refined.set(d.direction_id, { actions: draftActions, conclusion: repEnv.data.direction, peerReview });
+          }
         } else {
-          refined.set(d.direction_id, {
-            actions: draftActions,
-            conclusion: repEnv.data.direction,
-          });
+          refined.set(d.direction_id, { actions: draftActions, conclusion: repEnv.data.direction, peerReview });
         }
-        void advocateMarked;
-        void peerReview;
-        break; // R 轮：默认 1 轮即收敛检查点（收敛即停）
+        break; // R 轮：默认 1 轮即收敛检查点
       }
     }
     const viable = directions.filter((d) => !directionBlocked.has(d.direction_id));
@@ -884,35 +1402,74 @@ export async function deliberateV2(
       status: viable.length === M ? 'ok' : viable.length > 0 ? 'partial' : 'failed',
       detail: `${viable.length}/${M} directions viable`,
     });
+    audit.record('phase4_viable', {
+      viable: viable.map((d) => d.direction_id),
+      blocked: [...directionBlocked],
+      peer_reviews: viable.map((d) => ({ direction: d.direction_id, peer_review: refined.get(d.direction_id)?.peerReview ?? 'n/a' })),
+    });
     if (viable.length === 0) {
       return blocked('no_candidates', 'All directions blocked in Phase 4 (unresolved blocking risks).', 'no_actionable_issues');
     }
 
     // ---- Phase 5：收敛判定 ----
     emit('phase 5/6: convergence');
-    // required_dissent_ids（§6）：filtered≥70% ∪ 最终被否决 − 被合并
-    const winnerTop1 = Math.max(...viable.map((d) => d.top1), 0);
-    const filteredTop1 = new Map<string, number>();
-    for (const c of ranked) {
-      const did = dirOf(c.proposalId);
-      if (!viable.some((d) => d.direction_id === did)) filteredTop1.set(c.proposalId, c.top1);
-    }
     const mergedIds = new Set<string>();
     for (const d of directions) for (const m of d.merged_from) mergedIds.add(m);
-    // 最终被否决 = viable 之外且非 merged 的方向（M>1 时 decider 会产生；先占位）
-    let finalRejected: string[] = [];
-    const requiredIds = (): string[] =>
-      requiredDissentIds({ filteredTop1, winnerTop1, finalRejected, mergedIds });
 
     interface FinalPackage {
       conclusion: string;
-      actions: { id: string; text: string; owner: string; risk_refs: string[] }[];
+      actions: ConsensusActionItem[];
       confidence: 'high' | 'medium' | 'low';
     }
     let selectedDirectionId: string;
     let decisionRationale: string;
     let finalPkg: FinalPackage;
     let assembledBy: string;
+
+    // 异议证据表（R-04/R-05）：选择前提供完整潜在异议证据（去标识），
+    // 覆盖全部 viable 方向 + 被过滤的候选（proposal 级伪方向）
+    const filteredTop1Pre = new Map<string, number>();
+    for (const c of ranked) {
+      const did = dirOf(c.proposalId);
+      if (!viable.some((d) => d.direction_id === did)) {
+        filteredTop1Pre.set(did, Math.max(filteredTop1Pre.get(did) ?? 0, c.top1));
+      }
+    }
+    const pseudoFiltered: Direction[] = [];
+    for (const did of filteredTop1Pre.keys()) {
+      const members = ranked.filter((c) => dirOf(c.proposalId) === did).map((c) => c.proposalId)
+        .filter((pid) => proposalIds.has(pid));
+      if (members.length === 0) continue;
+      const rep = members[0];
+      pseudoFiltered.push({
+        direction_id: did,
+        members,
+        representative: rep,
+        merged_from: [],
+        co_authors: [],
+        authorSet: new Set(members.map((m) => authorOf(m))),
+        top1: filteredTop1Pre.get(did) ?? 0,
+        score: 0,
+      });
+    }
+    const { table: evidenceTable } = buildEvidenceTable([...viable, ...pseudoFiltered], validBallots, proposalById, risks, dirOf);
+    const evidenceTextFor = (did: string): string => {
+      const out: string[] = [];
+      const entries = [...evidenceTable.values()].filter((e) => e.direction_id === did);
+      for (const e of entries) {
+        const who = e.voter_anon ? `[${e.voter_anon}] ` : '';
+        out.push(`${e.ref} ${who}${e.text}`);
+      }
+      return out.join('\n') || '（无证据条目）';
+    };
+    // 选择前 required 候选：全部 viable（作为潜在被否决）+ filtered 中达 70% 线者
+    const maxViableTop1 = Math.max(...viable.map((d) => d.top1), 0);
+    const preRequired = requiredDissentIds({
+      filteredTop1: filteredTop1Pre,
+      winnerTop1: maxViableTop1,
+      finalRejected: viable.map((d) => d.direction_id),
+      mergedIds,
+    });
 
     if (viable.length === 1) {
       // M=1：跳过竞争，不跳过组装 —— host 组装（R2-02）
@@ -921,25 +1478,15 @@ export async function deliberateV2(
       selectedDirectionId = d.direction_id;
       decisionRationale = '唯一候选，免竞争';
       assembledBy = 'host';
-      finalPkg = {
-        conclusion: r.conclusion,
-        actions: r.actions,
-        confidence: 'high',
-      };
-      // host 从 ballot reasons 合成 dissent（无 decider 调用）
-      finalRejected = [];
+      finalPkg = { conclusion: r.conclusion, actions: r.actions, confidence: 'high' };
+      audit.record('phase5_host_assembled', { direction: d.direction_id });
       emit('phase 5: single direction, host-assembled package');
     } else {
-      const evidence = requiredIds()
-        .map((pid) => {
-          const env = proposalById.get(pid);
-          if (!env) return null;
-          return `--- ${pid}（${env.data.direction}）---\n${env.data.summary}`;
-        })
-        .filter(Boolean)
+      const dissentEvidence = preRequired
+        .map((did) => `=== 方向 ${did} 的异议证据 ===\n${evidenceTextFor(did)}`)
         .join('\n\n') || '(无受保护异议)';
-      const text = await callModel(
-        ctx, 'select', deciderProvider,
+      const text = await call(
+        'select', deciderId, deciderProvider,
         DECIDER_SELECT_PROMPT(
           topic,
           viable.map((d) => {
@@ -952,29 +1499,20 @@ export async function deliberateV2(
               score: d.score,
             };
           }),
-          evidence
+          dissentEvidence,
+          preRequired
         ),
         'phase5:decider'
       );
-      const raw = parseJsonBlock(text, ctx, 'phase5:decider') as {
-        selected_direction_id?: string; decision_rationale?: string;
-        final_action_package?: { conclusion?: string; action_items?: unknown[]; confidence?: string };
-        undecidable?: boolean; undecidable_reason?: string;
-        dissent?: { direction_id?: string; strongest_argument_ref?: string; rejected_because?: string }[];
-      } | null;
+      const raw = parseJsonBlock(text, ctx, 'phase5:decider') as DeciderSelectOutput | null;
       if (!raw) {
         phases.push({ phase: 'phase5', status: 'failed', detail: 'decider output unparseable' });
         return blocked('provider_failure', 'Decider output unparseable in Phase 5.');
       }
       if (raw.undecidable) {
         phases.push({ phase: 'phase5', status: 'failed', detail: 'decider undecidable' });
-        events.push('decider:undecidable');
-        return finish('deadlock', {
-          block_reason: 'undecidable',
-          stop_reason: 'undecidable',
-          conclusion: String(raw.undecidable_reason ?? 'decider 明确无法裁决'),
-          participants: E,
-        });
+        audit.record('decider_undecidable', { reason: String(raw.undecidable_reason ?? '').slice(0, 300) });
+        return deadlock(`decider 明确无法裁决：${String(raw.undecidable_reason ?? '').slice(0, 300)}`);
       }
       const selId = raw.selected_direction_id;
       if (typeof selId !== 'string' || !viable.some((d) => d.direction_id === selId)) {
@@ -982,136 +1520,222 @@ export async function deliberateV2(
         return blocked('validation_failed', 'Decider selected an unknown direction.');
       }
       selectedDirectionId = selId;
-      finalRejected = viable.filter((d) => d.direction_id !== selId).map((d) => d.direction_id);
+      const finalRejected = viable.filter((d) => d.direction_id !== selId).map((d) => d.direction_id);
+
+      // R-18：裁决包严格校验（空包不得进入确认）
       const pkg = raw.final_action_package ?? {};
-      const actionsRaw = Array.isArray(pkg.action_items) ? pkg.action_items : [];
+      const pkgActions = validateActionItems(pkg.action_items, riskIds(), 'phase5:decider:final_action_package', ctx);
+      if (!pkgActions) {
+        phases.push({ phase: 'phase5', status: 'failed', detail: 'invalid final action package' });
+        return blocked('validation_failed', 'Decider final action package failed strict validation (non-empty, unique ids, known risk_refs).');
+      }
       finalPkg = {
         conclusion: String(pkg.conclusion ?? ''),
-        actions: actionsRaw.slice(0, 30).map((a, i) => {
-          const e = a as Record<string, unknown>;
-          return {
-            id: typeof e.id === 'string' && e.id ? e.id : `a-${i + 1}`,
-            text: String(e.text ?? ''),
-            owner: String(e.owner ?? 'executor'),
-            risk_refs: Array.isArray(e.risk_refs) ? (e.risk_refs as unknown[]).filter((x): x is string => typeof x === 'string') : [],
-          };
-        }),
+        actions: pkgActions,
         confidence: ['high', 'medium', 'low'].includes(pkg.confidence as string)
           ? (pkg.confidence as 'high' | 'medium' | 'low') : 'medium',
       };
       decisionRationale = String(raw.decision_rationale ?? '');
+      // R-07：rationale ≥50 字由 host 硬校验（不能只写 prompt）
       if (decisionRationale.length < 50) {
-        ctx.parseErrors.push('phase5: decision_rationale < 50 chars');
+        phases.push({ phase: 'phase5', status: 'failed', detail: 'decision_rationale < 50 chars' });
+        return blocked('validation_failed', `decision_rationale must be ≥50 chars (§5 Phase 5), got ${decisionRationale.length}.`);
+      }
+      // R-07：推翻初投超级多数 → 必须有初投不可见的新阻断风险证据
+      if (phase2Supermajority && phase2Supermajority !== selId) {
+        const newBlockers = risks.filter(
+          (r) => r.severity === 'blocker' && !proposalIds.has(r.origin) && r.origin !== 'confirmation'
+        );
+        const cited = newBlockers.filter(
+          (r) => decisionRationale.includes(r.source_risk_id) || decisionRationale.includes(r.text.slice(0, 40))
+        );
+        audit.record('supermajority_overturn', {
+          overturned: phase2Supermajority, selected: selId,
+          new_blockers: newBlockers.map((r) => r.source_risk_id),
+          cited: cited.map((r) => r.source_risk_id),
+        });
+        if (cited.length === 0) {
+          phases.push({ phase: 'phase5', status: 'failed', detail: 'supermajority overturn without new blocker evidence' });
+          return blocked(
+            'validation_failed',
+            `推翻初投超级多数方向 ${phase2Supermajority} 须有精修暴露的新阻断风险书面证据（§5 Phase 5），未找到。`
+          );
+        }
       }
       assembledBy = deciderId;
-      // decider 的 dissent 覆盖校验（§6）
-      const got = new Set(
-        (Array.isArray(raw.dissent) ? raw.dissent : [])
-          .filter((x) => x && typeof x.direction_id === 'string')
-          .map((x) => (x as { direction_id: string }).direction_id)
-      );
-      const need = requiredIds();
-      const missing = need.filter((id) => !got.has(id));
-      // dissent 引用归属校验：strongest_argument_ref 须归属该方向
-      const dissentItems: ConsensusDissent[] = [];
-      for (const x of (Array.isArray(raw.dissent) ? raw.dissent : []) as {
-        direction_id?: string; strongest_argument_ref?: string; rejected_because?: string;
-      }[]) {
-        if (typeof x.direction_id !== 'string' || typeof x.strongest_argument_ref !== 'string' ||
-            typeof x.rejected_because !== 'string' || !x.rejected_because.trim()) {
-          ctx.parseErrors.push(`phase5: dissent item malformed for ${x.direction_id}`);
+
+      // R-11：decider 风险处置（accepted 仅当 risk_accept_authority=decider）
+      for (const rd of raw.risk_decisions ?? []) {
+        const rid = typeof rd?.risk_id === 'string' ? rd.risk_id : '';
+        const decision = rd?.decision;
+        const reason = typeof rd?.reason === 'string' ? rd.reason : '';
+        const rec = risks.find((r) => r.source_risk_id === rid);
+        if (!rid || !rec) {
+          ctx.parseErrors.push(`phase5: risk_decisions references unknown risk "${rid.slice(0, 60)}"`);
           continue;
         }
-        dissentItems.push({
-          direction_id: x.direction_id,
-          strongest_argument_ref: x.strongest_argument_ref,
-          rejected_because: x.rejected_because,
-        });
+        if (rec.status !== 'open') {
+          ctx.parseErrors.push(`phase5: risk_decisions on non-open risk "${rid}" ignored`);
+          continue;
+        }
+        if (!reason.trim()) {
+          ctx.parseErrors.push(`phase5: risk_decisions "${rid}" missing written reason, ignored`);
+          continue;
+        }
+        if (decision === 'accepted') {
+          if (c2.risk_accept_authority !== 'decider') {
+            ctx.parseErrors.push(`phase5: risk_accept_authority=${c2.risk_accept_authority}, decider cannot accept risk "${rid}"`);
+            continue;
+          }
+          transitionRisk(rec, 'accepted', { actor: deciderId, decided_by: deciderId, reason }, ctx);
+        } else if (decision === 'rejected') {
+          transitionRisk(rec, 'rejected', { actor: deciderId, decided_by: deciderId, reason }, ctx);
+        } else {
+          ctx.parseErrors.push(`phase5: risk_decisions "${rid}" has invalid decision, ignored`);
+        }
       }
+
+      // R-06：选定后按最终胜者 top1 与统一 direction 映射生成 required 集合
+      const winnerTop1 = dirById.get(selId)!.top1;
+      const filteredTop1 = new Map<string, number>();
+      for (const c of ranked) {
+        const did = dirOf(c.proposalId);
+        if (!viable.some((d) => d.direction_id === did)) {
+          filteredTop1.set(did, Math.max(filteredTop1.get(did) ?? 0, c.top1));
+        }
+      }
+      const need = requiredDissentIds({ filteredTop1, winnerTop1, finalRejected, mergedIds });
+      audit.record('required_dissent_ids', { winner: selId, winnerTop1, required: need });
+      // R-04/R-05：dissent 覆盖 + 引用校验
+      const dissentItems = validateDissentRefs(raw.dissent ?? [], evidenceTable, deciderId, 'phase5:decider', ctx);
+      const got = new Set(dissentItems.map((d) => d.direction_id));
+      const missing = need.filter((id) => !got.has(id));
       if (missing.length > 0) {
         phases.push({ phase: 'phase5', status: 'failed', detail: `dissent missing: ${missing.join(',')}` });
-        return blocked('validation_failed', `Decider dissent missing required ids: ${missing.join(', ')}.`);
+        return blocked('validation_failed', `Decider dissent missing required ids: ${missing.join(', ')} (§6).`);
       }
-      // 暂存 dissent（Phase 6 输出用）
       (ctx as unknown as { _dissent: ConsensusDissent[] })._dissent = dissentItems;
+      audit.record('dissent_validated', { count: dissentItems.length, ids: dissentItems.map((d) => d.direction_id) });
     }
     phases.push({ phase: 'phase5', status: 'ok', detail: `selected ${selectedDirectionId} (assembled by ${assembledBy})` });
 
-    // M=1 时 host 合成 dissent（requiredIds 可能为空； filtered 异议仍需记录）
+    // M=1：host 按证据表合成 dissent（R-05：真实引用与处置依据，非固定模板）
     let dissentItems: ConsensusDissent[] =
       (ctx as unknown as { _dissent?: ConsensusDissent[] })._dissent ?? [];
     if (viable.length === 1) {
+      const d = viable[0];
+      const need = requiredDissentIds({
+        filteredTop1: filteredTop1Pre,
+        winnerTop1: d.top1,
+        finalRejected: [],
+        mergedIds,
+      });
       dissentItems = [];
-      for (const pid of requiredIds()) {
-        const env = proposalById.get(pid);
-        const reasonTexts = validBallots
-          .flatMap((b) => Object.entries(b.reasonsById).filter(([id]) => id === pid).map(([, t]) => t));
+      for (const did of need) {
+        const entries = [...evidenceTable.values()].filter((e) => e.direction_id === did);
+        const reason = entries.find((e) => e.kind === 'ballot_reason');
+        const chosen = reason ?? entries.find((e) => e.kind === 'proposal_field');
+        if (!chosen) {
+          ctx.parseErrors.push(`phase5: M=1 dissent for ${did} has no evidence, skipped`);
+          continue;
+        }
+        const fd = dirById.get(did);
         dissentItems.push({
-          direction_id: pid,
-          strongest_argument_ref: reasonTexts.length > 0 ? `ballot:reason:${pid}` : `proposal:${pid}:goal`,
-          rejected_because: `唯一候选方向 ${selectedDirectionId} 胜出；该方向初投未获多数支持。${reasonTexts[0] ? `其最强论点：${reasonTexts[0]}` : `其目标：${env?.data.goal ?? ''}`}`,
+          direction_id: did,
+          strongest_argument_ref: chosen.ref,
+          rejected_because:
+            `未入选：初投 top1=${fd?.top1 ?? 0}，未达 70% 受保护线且非可行候选；` +
+            `其${chosen.kind === 'ballot_reason' ? `最强投票理由（${chosen.voter_anon}）` : '目标（回退引用）'}：${chosen.text.slice(0, 200)}`,
         });
       }
+      audit.record('dissent_host_synthesized', { ids: dissentItems.map((x) => x.direction_id) });
     }
 
-    // 最终包版本 + 哈希
+    // R-11：最终组包前处置完整风险台账 —— 非入选方向的 open 风险若与已选包无关，
+    // 由 host 附理由 rejected（保留全部来源 ID 与历史，不删除绕过检查）
+    const selectedDir0 = dirById.get(selectedDirectionId)!;
+    const selectedOrigins = new Set([...selectedDir0.members, selectedDirectionId]);
+    for (const r of risks) {
+      if (r.status !== 'open') continue;
+      if (selectedOrigins.has(r.origin)) continue;
+      if (r.origin.startsWith('confirmation')) continue; // Phase 6 发现的，包相关
+      transitionRisk(r, 'rejected', {
+        actor: 'host',
+        decided_by: 'host',
+        reason: `所属来源 ${r.origin} 未入选最终包（${selectedDirectionId}）；该风险不适用已选行动，无需处理`,
+      }, ctx);
+    }
+
+    // ---- 最终包快照（R-14）：不可变、规范化；哈希对快照计算 ----
     let materialVersion = 1;
-    const packagePayload = () => ({
+    const repProposal = proposalById.get(selectedDir0.representative)!;
+    const buildSnapshot = (): FinalPackageSnapshot => ({
+      version: materialVersion,
       selected_direction_id: selectedDirectionId,
       conclusion: finalPkg.conclusion,
-      action_items: finalPkg.actions,
-      confidence: finalPkg.confidence,
+      action_items: finalPkg.actions.map((a) => ({ ...a, risk_refs: [...a.risk_refs] })),
+      key_constraints: {
+        goal: repProposal.data.goal,
+        constraints: [...repProposal.data.constraints],
+        numeric_conditions: [...repProposal.data.numeric_conditions],
+      },
       risks: risks
-        .filter((r) => r.status !== 'rejected')
-        .map((r) => ({ id: r.source_risk_id, severity: r.severity, status: r.status })),
+        .filter((r) => selectedOrigins.has(r.origin) || r.origin.startsWith('confirmation') || r.origin.startsWith('revision'))
+        .map((r) => ({ ...r })), // 完整风险/处理证据（含正文、handling、decided_by）
+      dissent: dissentItems.map((x) => ({ ...x })),
     });
-    let material_hash = materialHash(materialVersion, packagePayload());
-    events.push(`package:v${materialVersion}:${material_hash}`);
+    let snapshot = buildSnapshot();
+    let material_hash = materialHash(materialVersion, snapshot);
+    audit.record('package_snapshot', {
+      version: materialVersion, material_hash,
+      snapshot_hash: sha256Hex(canonicalize(snapshot)).slice(0, 16),
+    });
+    emit(`package v${materialVersion}: ${material_hash}`);
 
     // ---- Phase 6：最终确认 ----
     emit('phase 6/6: final confirmation');
     const selectedDir = dirById.get(selectedDirectionId)!;
-    const selectedAuthor = proposalById.get(selectedDir.representative)!.author;
+    const authorSet = selectedDir.authorSet;
     let confirmRound = 0;
-    let revotesUsed = 0;
+    let revotesUsed = 0; // 整场共享计数，不重置（§5 Phase 6）
     let finalA = 0;
     let respondents = 0;
     let accepts: string[] = [];
 
-    // 单轮确认：确认记录=(run_id, round, material_hash, voter)；同一轮同一人只计一次；
-    // 超时=缺席（非 accept 非 abstain）；迟到响应只入审计，不改变结果
+    const renderPackageText = (): string =>
+      [
+        `结论：${finalPkg.conclusion}`,
+        '行动：',
+        ...finalPkg.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
+        '关键约束：',
+        `- 目标：${repProposal.data.goal}`,
+        ...repProposal.data.constraints.map((c) => `- 约束：${c}`),
+        ...repProposal.data.numeric_conditions.map((c) => `- 数值条件：${c}`),
+        `版本：v${materialVersion} ${material_hash}`,
+      ].join('\n');
+    const renderRiskText = (): string =>
+      snapshot.risks
+        .filter((r) => r.status === 'open' || r.status === 'mitigated' || r.status === 'accepted')
+        .map((r) => `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}${r.handling ? `（处理：${r.handling}）` : ''}`)
+        .join('\n') || '(无相关风险)';
+
     const runConfirmation = async (): Promise<{
       tally: { A: number; respondents: number; accepts: string[] };
       newBlockers: string[];
     } | null> => {
       confirmRound++;
-      const pkgText = [
-        `结论：${finalPkg.conclusion}`,
-        '行动：',
-        ...finalPkg.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
-        `版本：v${materialVersion} ${material_hash}`,
-      ].join('\n');
-      const riskText = risks
-        .filter((r) => r.status === 'open')
-        .map((r) => `- ${r.source_risk_id} [${r.severity}]: ${r.text}`)
-        .join('\n') || '(无未解决风险)';
       const results = await Promise.all(
         E.map(async (voter) => {
           const provider = available.get(voter);
           if (!provider) return { voter, res: null as null };
-          const text = await withTimeout(
-            (async () => {
-              try {
-                ctx.budget.consume('confirm');
-                return await provider.chat([{ role: 'user', content: CONFIRM_PROMPT(topic, pkgText, material_hash, riskText) }]);
-              } catch {
-                return null;
-              }
-            })(),
-            c2.confirm_window_ms
+          const text = await call(
+            'confirm', voter, provider,
+            CONFIRM_PROMPT(topic, renderPackageText(), material_hash, renderRiskText()),
+            `phase6:${voter}:r${confirmRound}`,
+            { timeoutMs: c2.confirm_window_ms }
           );
           if (text === null) {
-            ctx.events.push(`confirm_timeout:${voter}:r${confirmRound}`);
+            // 超时/失败 = 缺席（非 accept 非 abstain）；迟到只入审计（meteredCall 已处理）
             return { voter, res: null as null };
           }
           const raw = parseJsonBlock(text, ctx, `phase6:${voter}`) as {
@@ -1120,6 +1744,13 @@ export async function deliberateV2(
           if (!raw || !['accept', 'reject', 'abstain'].includes(raw.vote as string)) {
             ctx.parseErrors.push(`phase6:${voter}: invalid confirmation`);
             return { voter, res: null as null };
+          }
+          if (Array.isArray(raw.risk_refs)) {
+            for (const rr of raw.risk_refs) {
+              if (typeof rr !== 'string' || !risks.some((r) => r.source_risk_id === rr)) {
+                ctx.parseErrors.push(`phase6:${voter}: risk_refs references unknown risk "${String(rr).slice(0, 60)}"`);
+              }
+            }
           }
           return {
             voter,
@@ -1137,6 +1768,7 @@ export async function deliberateV2(
       const acc: string[] = [];
       const newBlockers: string[] = [];
       for (const { voter, res } of results) {
+        // 确认记录 = (run_id, round, material_hash, voter)；同一轮同一人只计一次（R-19）
         if (seen.has(voter) || !res) continue;
         seen.add(voter);
         resp++;
@@ -1144,111 +1776,87 @@ export async function deliberateV2(
           A++;
           acc.push(voter);
         }
-        for (const nr of res.new_risks ?? []) {
-          if (!nr || typeof nr.text !== 'string' || !['blocker', 'major', 'minor'].includes(nr.severity)) continue;
-          const sid = `r-confirm-r${confirmRound}-${risks.length + 1}`;
-          risks.push({
-            source_risk_id: sid,
-            risk_key: riskKey(nr.text),
-            text: nr.text,
-            severity: nr.severity as RiskRecord['severity'],
-            status: 'open',
-            origin: `confirmation:r${confirmRound}`,
-            actor: voter,
-          });
-          if (nr.severity === 'blocker') newBlockers.push(sid);
+        audit.record('confirmation_vote', {
+          run_id: runId, round: confirmRound, material_hash, voter, vote: res.vote,
+        });
+        // R-15：新发现进独立台账，不改写计票中的载荷
+        const ids = registerNewRisks(res.new_risks, pendingRisks, `confirmation-r${confirmRound}`, voter, `phase6:${voter}`, ctx);
+        for (const id of ids) {
+          const rec = pendingRisks.find((r) => r.source_risk_id === id);
+          if (rec?.severity === 'blocker') newBlockers.push(id);
         }
       }
       return { tally: { A, respondents: resp, accepts: acc }, newBlockers };
     };
 
-    // 有界修订（§4.7.2）：主张者修订 → 批评者复核（Phase 4 规则）；调用失败 → false
+    // 有界修订（Phase 4 规则；R-12 修订角色排除完整作者集合并记录 decided_by）
     const reviseForBlockers = async (blockerIds: string[]): Promise<boolean> => {
+      const pool = [...risks, ...pendingRisks];
       const blockerRisks = blockerIds
-        .map((id) => risks.find((r) => r.source_risk_id === id))
+        .map((id) => pool.find((r) => r.source_risk_id === id))
         .filter((r): r is RiskRecord => !!r && r.status === 'open');
+      // pending blocker 先并入主台账（新版本的一部分）
+      for (const br of blockerRisks) {
+        const pi = pendingRisks.indexOf(br);
+        if (pi >= 0) {
+          pendingRisks.splice(pi, 1);
+          risks.push(br);
+          br.origin = `revision-r${confirmRound}`;
+        }
+      }
       if (blockerRisks.length === 0) return true;
-      const advocateId = selectedAuthor;
-      const criticId = E[(E.indexOf(advocateId) + 1) % E.length];
+      const advocateId = proposalById.get(selectedDir.representative)!.author;
+      const { criticId } = selectCritic(selectedDir, E, available, validBallots, dirOf, new Set([advocateId]));
       const advProvider = available.get(advocateId);
-      const criProvider = available.get(criticId);
-      if (!advProvider || !criProvider || advocateId === criticId) {
-        ctx.parseErrors.push('phase6: revision roles unavailable');
+      const criProvider = criticId ? available.get(criticId) : undefined;
+      if (!advProvider || !criProvider || !criticId || advocateId === criticId) {
+        ctx.parseErrors.push('phase6: revision roles unavailable (no independent critic)');
         return false;
       }
-      const draftText = [
-        `结论：${finalPkg.conclusion}`,
-        '行动：',
-        ...finalPkg.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
-      ].join('\n');
+      const draftText = renderPackageText();
       const blockerText = blockerRisks.map((r) => `- ${r.source_risk_id}: ${r.text}`).join('\n');
-      const revText = await callModel(ctx, 'fix', advProvider,
+      const revText = await call(
+        'revise6', advocateId, advProvider,
         FIX_PROMPT(topic, selectedDirectionId,
-          `当前行动包：
-${draftText}
-
-确认轮中新发现的阻断风险（必须处理）：
-${blockerText}`),
+          `当前行动包：\n${draftText}\n\n确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`),
         'phase6:revise');
       const revRaw = parseJsonBlock(revText, ctx, 'phase6:revise') as {
         action_items?: { id?: string; text?: string; owner?: string; risk_refs?: string[] }[];
-        risk_handling?: { risk_id?: string; handling?: string; linked_actions?: string[] }[];
+        risk_handling?: RiskHandlingInput[];
+        new_risks?: { text: string; severity: string }[];
       } | null;
       if (!revRaw) return false;
-      // 主张者的修订先生效（action_items），再交批评者复核
-      const revisedActions = Array.isArray(revRaw.action_items) && revRaw.action_items.length > 0
-        ? revRaw.action_items.slice(0, 30).map((a, i) => ({
-            id: typeof a.id === 'string' && a.id ? a.id : `a-${i + 1}`,
-            text: String(a.text ?? ''),
-            owner: typeof a.owner === 'string' && a.owner ? a.owner : 'executor',
-            risk_refs: Array.isArray(a.risk_refs)
-              ? (a.risk_refs as unknown[]).filter((x): x is string => typeof x === 'string') : [],
-          }))
+      const revisedActions = revRaw.action_items && revRaw.action_items.length > 0
+        ? validateActionItems(revRaw.action_items, riskIds(), 'phase6:revise', ctx)
         : finalPkg.actions;
-      const revisedDraftText = [
-        `结论：${finalPkg.conclusion}`,
-        '行动：',
-        ...revisedActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
-      ].join('\n');
-      const critText = await callModel(ctx, 'fixReview', criProvider,
-        CRITIC_PROMPT(topic, selectedDirectionId, revisedDraftText, blockerText, false),
+      if (!revisedActions) return false;
+      const revisedIds = new Set(revisedActions.map((a) => a.id));
+      applyRiskHandling(revRaw.risk_handling, risks, revisedIds, advocateId, 'phase6:revise', ctx);
+      registerNewRisks(revRaw.new_risks, risks, `revision-r${confirmRound}`, advocateId, 'phase6:revise', ctx);
+      const critText = await call(
+        'revise6Review', criticId, criProvider,
+        CRITIC_PROMPT(topic, selectedDirectionId,
+          revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
+          blockerText, true),
         'phase6:review');
-      const critRaw = parseJsonBlock(critText, ctx, 'phase6:review') as {
-        blocking_unresolved?: string[];
-        new_risks?: { text: string; severity: string }[];
-        verdict?: string;
-      } | null;
-      // 批评者新发现的风险并入台账
-      for (const nr of critRaw?.new_risks ?? []) {
-        if (!nr || typeof nr.text !== 'string' || !['blocker', 'major', 'minor'].includes(nr.severity)) continue;
-        risks.push({
-          source_risk_id: `r-review-r${confirmRound}-${risks.length + 1}`,
-          risk_key: riskKey(nr.text), text: nr.text,
-          severity: nr.severity as RiskRecord['severity'], status: 'open',
-          origin: `confirmation-revision:r${confirmRound}`, actor: criticId,
-        });
-      }
+      const critRaw = parseJsonBlock(critText, ctx, 'phase6:review') as CriticOutput | null;
+      if (!critRaw) return false;
+      registerNewRisks(critRaw.new_risks, risks, `revision-r${confirmRound}`, criticId, 'phase6:review', ctx);
       const stillUnresolved = new Set(
-        (critRaw?.blocking_unresolved ?? []).filter((x) => typeof x === 'string')
+        (critRaw.blocking_unresolved ?? []).filter((x) => typeof x === 'string')
       );
-      // 修订生效
       finalPkg.actions = revisedActions;
-      // 主张者给出的 handling 先记到台账（仅记录，不关闭）
-      for (const rh of revRaw.risk_handling ?? []) {
-        if (typeof rh.risk_id !== 'string' || typeof rh.handling !== 'string' || !rh.handling.trim()) continue;
-        const rec = risks.find((r) => r.source_risk_id === rh.risk_id);
-        if (rec && rec.status === 'open') {
-          rec.handling = rh.handling;
-          rec.actor = advocateId;
-        }
-      }
-      // 阻断风险关闭：handling 已给 + 批评者 pass + 批评者未列为未解决 → mitigated（主张者单方不得关闭）
       for (const br of blockerRisks) {
         if (stillUnresolved.has(br.source_risk_id)) continue;
-        if (br.handling && critRaw?.verdict === 'pass') {
-          br.status = 'mitigated';
+        // R-12：阻断风险关闭须记录 decided_by（非作者确认）
+        if (br.handling && critRaw.verdict === 'pass') {
+          transitionRisk(br, 'mitigated', { actor: criticId, decided_by: criticId, reason: 'revision review pass with handling' }, ctx);
         }
       }
+      audit.record('revision_done', {
+        round: confirmRound, advocate: advocateId, critic: criticId,
+        still_unresolved: [...stillUnresolved],
+      });
       return true;
     };
 
@@ -1264,6 +1872,7 @@ ${blockerText}`),
       respondents = out.tally.respondents;
       accepts = out.tally.accepts;
       const needResp = Math.max(c2.quorum_min, Math.ceil(E.length / 2));
+      // Phase 6 quorum：accept+reject+abstain 计响应（与 Phase 2 口径不同，R-03）
       if (respondents < needResp) {
         phases.push({ phase: 'phase6', status: 'failed', detail: `quorum ${respondents}/${needResp}` });
         return blocked('quorum_not_met', `Confirmation quorum not met: ${respondents}/${needResp}.`, 'quorum_failed');
@@ -1280,26 +1889,41 @@ ${blockerText}`),
           phases.push({ phase: 'phase6', status: 'failed', detail: 'revision failed' });
           return blocked('provider_failure', 'Bounded revision failed.', 'quorum_failed');
         }
+        // 新版本：pending 非阻断风险并入台账（审计附注保留），重建快照
+        for (const pr of pendingRisks.splice(0)) risks.push(pr);
         materialVersion++;
-        material_hash = materialHash(materialVersion, packagePayload());
-        events.push(`package:v${materialVersion}:${material_hash}:revise`);
+        snapshot = buildSnapshot();
+        material_hash = materialHash(materialVersion, snapshot);
+        audit.record('package_snapshot', { version: materialVersion, material_hash, reason: 'revision' });
+        emit(`package v${materialVersion}: ${material_hash} (re-confirming)`);
         continue; // 对新版本完整重确认
       }
       break;
     }
     phases.push({ phase: 'phase6', status: 'ok', detail: `round ${confirmRound}: A=${finalA}/${W_E}` });
 
-    // 分级：分母=冻结 E；独立支持=至少一个 ∉ {原作者, decider} 的投票者在同一版本 accept；A=0 永不授予
-    const independentSupport = accepts.some((v) => v !== selectedAuthor && v !== deciderId);
+    // R-12：独立支持按完整作者集合判定；M=1 非作者 decider 的票不因角色名排除
+    const independentSupport = accepts.some((v) => !authorSet.has(v));
+    audit.record('independence', { accepts, authors: [...authorSet], independentSupport });
+
+    // R-21：A=0 或无独立支持 → 直接 deadlock，不消耗授权调用
+    if (finalA === 0 || !independentSupport) {
+      phases.push({ phase: 'phase6', status: 'failed', detail: 'no grantable support (A=0 or no independent accept)' });
+      return deadlock(
+        `无法形成决策：${finalA === 0 ? '零赞成' : '缺少非作者独立支持'}（§4.3，A=0 永不授予共识等级）。`
+      );
+    }
+
     let level = computeConsensusLevel({
       acceptWeight: finalA, frozenWeight: W_E,
       independentSupport, deciderAuthorized: false,
     });
 
-    // 低于阈值 → decider 授权调用（≤1 次）；refuse/undecidable → deadlock；调用失败 → blocked
+    // 低于阈值 → decider 授权调用（整场 ≤1 次）；refuse/undecidable → deadlock；调用失败 → blocked
     let authorized: 'authorize' | 'refuse' | 'undecidable' | null = null;
     if (level === null) {
-      const text = await callModel(ctx, 'authorize', deciderProvider,
+      const text = await call(
+        'authorize', deciderId, deciderProvider,
         AUTHORIZE_PROMPT(
           topic, material_hash,
           `A=${finalA}, W_E=${W_E}, respondents=${respondents}`,
@@ -1309,113 +1933,116 @@ ${blockerText}`),
       const raw = parseJsonBlock(text, ctx, 'phase6:authorize') as { verdict?: string; reason?: string } | null;
       const v = raw?.verdict;
       authorized = v === 'authorize' || v === 'refuse' || v === 'undecidable' ? v : null;
+      audit.record('authorize_call', { verdict: authorized, reason: String(raw?.reason ?? '').slice(0, 200) });
       if (authorized === 'authorize') {
-        events.push('authorize:granted');
         level = computeConsensusLevel({
           acceptWeight: finalA, frozenWeight: W_E,
           independentSupport, deciderAuthorized: true,
         });
         if (level === null) {
-          // 授权也救不回来（独立支持缺失或 A=0）→ blocked
           phases.push({ phase: 'phase6', status: 'failed', detail: 'authorized but level still null' });
-          return blocked('validation_failed', 'Decider authorized but consensus level still not grantable (independent support or A=0).');
+          return blocked('validation_failed', 'Decider authorized but consensus level still not grantable.');
         }
       } else if (authorized === 'refuse' || authorized === 'undecidable') {
         phases.push({ phase: 'phase6', status: 'failed', detail: `authorize ${authorized}` });
-        events.push(`authorize:${authorized}`);
-        return finish('deadlock', {
-          block_reason: 'undecidable',
-          stop_reason: 'undecidable',
-          conclusion: `Decider ${authorized === 'refuse' ? '拒绝' : '无法裁决'}授权：${String(raw?.reason ?? '')}`.slice(0, 500),
-          participants: E,
-        });
+        return deadlock(`Decider ${authorized === 'refuse' ? '拒绝' : '无法裁决'}授权：${String(raw?.reason ?? '').slice(0, 500)}`);
       } else {
         phases.push({ phase: 'phase6', status: 'failed', detail: 'authorize call failed' });
         return blocked('provider_failure', 'Decider authorization call failed.');
       }
     }
 
-    // ---- 终态校验（§6 host 校验清单） ----
+    // ---- 终态校验（R-18 严格行动 schema + §6 host 校验清单） ----
     const finalErrors: string[] = [];
-    // 1. 所选 direction 存在
     if (!dirById.has(selectedDirectionId)) finalErrors.push('selected direction missing');
-    // 2. 行动属于已确认版本（哈希一致）：finalPkg 即哈希输入，构造一致
-    const checkHash = materialHash(materialVersion, packagePayload());
-    if (checkHash !== material_hash) finalErrors.push('material hash mismatch');
-    // 3. 行动 ID 全局唯一
-    const actionIds = finalPkg.actions.map((a) => a.id);
-    if (new Set(actionIds).size !== actionIds.length) finalErrors.push('duplicate action ids');
-    // 4. 风险台账无未处理阻断项
-    const openBlockers = risks.filter((r) => r.status === 'open' && r.severity === 'blocker');
+    // 哈希一致：快照不可变，重算必须一致
+    if (materialHash(materialVersion, snapshot) !== material_hash) finalErrors.push('material hash mismatch');
+    // 行动 schema（针对已确认快照再验一次）
+    const revalidated = validateActionItems(snapshot.action_items, new Set(risks.map((r) => r.source_risk_id)), 'final', ctx);
+    if (!revalidated || revalidated.length === 0) finalErrors.push('final action items invalid or empty');
+    // 风险台账无未处理阻断项（包相关范围）
+    const openBlockers = snapshot.risks.filter((r) => r.status === 'open' && r.severity === 'blocker');
     if (openBlockers.length > 0) {
       finalErrors.push(`open blockers: ${openBlockers.map((r) => r.source_risk_id).join(',')}`);
     }
-    // 5. dissent 覆盖 required_dissent_ids
+    // dissent 覆盖 required_dissent_ids（选后口径重算）
     {
-      const need = new Set(requiredIds());
+      const winnerTop1 = dirById.get(selectedDirectionId)!.top1;
+      const filteredTop1 = new Map<string, number>();
+      for (const c of ranked) {
+        const did = dirOf(c.proposalId);
+        if (did !== selectedDirectionId && !mergedIds.has(c.proposalId)) {
+          filteredTop1.set(did, Math.max(filteredTop1.get(did) ?? 0, c.top1));
+        }
+      }
+      const need = new Set(requiredDissentIds({
+        filteredTop1,
+        winnerTop1,
+        finalRejected: viable.length > 1 ? viable.filter((d) => d.direction_id !== selectedDirectionId).map((d) => d.direction_id) : [],
+        mergedIds,
+      }));
       const got = new Set(dissentItems.map((d) => d.direction_id));
       const missing = [...need].filter((id) => !got.has(id));
       if (missing.length > 0) finalErrors.push(`dissent missing: ${missing.join(',')}`);
     }
-    // 6. 确认统计与审计一致（A/respondents 与 accepts 列表自洽）
     if (finalA !== accepts.length) finalErrors.push('accept count mismatch');
     if (level === null) finalErrors.push('no consensus level');
     if (finalErrors.length > 0) {
       phases.push({ phase: 'phase6', status: 'failed', detail: `final validation: ${finalErrors.join('; ')}` });
+      audit.record('final_validation_failed', { errors: finalErrors });
       return blocked('validation_failed', `Final validation failed: ${finalErrors.join('; ')}.`);
     }
     phases.push({ phase: 'final_validation', status: 'ok', detail: `level=${level}` });
 
-    // ---- 结果组装 ----
-    const actionItems: ConsensusActionItem[] = finalPkg.actions.map((a) => ({
-      id: a.id,
-      text: a.text,
-      owner: a.owner,
-      risk_refs: a.risk_refs,
-    }));
-    return finish('completed', {
+    // pending 非阻断风险并入台账（审计附注保留，不改写已确认快照，R-15）
+    for (const pr of pendingRisks.splice(0)) {
+      risks.push(pr);
+      audit.record('risk_retained_as_note', { risk_id: pr.source_risk_id, severity: pr.severity });
+    }
+
+    // ---- 结果组装（R-25 判别 union，经构造器校验） ----
+    audit.record('terminal', { status: 'completed', level });
+    return completedResult({
+      ...baseFields({ stop_reason: 'confirmed', conclusion: finalPkg.conclusion }),
       consensus_level: level,
       selected_direction_id: selectedDirectionId,
       decision_rationale: decisionRationale,
-      action_items: actionItems,
-      risks,
-      dissent: dissentItems,
-      confidence: finalPkg.confidence,
-      conclusion: finalPkg.conclusion,
-      stop_reason: 'confirmed',
       material_hash,
       material_version: materialVersion,
-      confirmation: { round: confirmRound, A: finalA, W_E, window_ms: c2.confirm_window_ms, late_votes: 0, respondents },
+      confirmation: {
+        round: confirmRound, A: finalA, W_E,
+        window_ms: c2.confirm_window_ms, late_votes: usage.filter((u) => u.late).length,
+        respondents,
+      },
       quorum: { phase: 'phase6', respondents, required: Math.max(c2.quorum_min, Math.ceil(E.length / 2)) },
       authorized,
-      participants: E,
+      action_items: finalPkg.actions,
+      dissent: dissentItems,
+      confidence: finalPkg.confidence,
     });
   } catch (err) {
     if (err instanceof BudgetExceeded) {
-      events.push(`blocked:budget_exhausted:${err.message}`);
-      return finish('blocked', {
+      audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
+      // 注意：此时可能零调用（准入失败）—— frozenE 可能为空，属正常
+      return blockedResult({
+        ...baseFields({ stop_reason: 'budget_exhausted', conclusion: err.detail ?? err.message }),
         block_reason: 'budget_exhausted',
-        stop_reason: 'budget_exhausted',
-        conclusion: `Budget exhausted: ${err.message}`,
       });
     }
-    events.push(`error:${(err as Error).message?.slice(0, 200)}`);
-    return finish('blocked', {
+    audit.record('terminal', { status: 'blocked', block_reason: 'provider_failure', detail: (err as Error).message?.slice(0, 200) });
+    return blockedResult({
+      ...baseFields({ stop_reason: 'quorum_failed', conclusion: `Unexpected error: ${(err as Error).message?.slice(0, 300)}` }),
       block_reason: 'provider_failure',
-      stop_reason: 'quorum_failed',
-      conclusion: `Unexpected error: ${(err as Error).message?.slice(0, 300)}`,
     });
   }
 }
 
-// ============ v2 → v1 结果适配（MCP deliberation_status 固定结构复用） ============
+// ============ v2 → v1 结果适配（显式适配视图；原生 v2 结果另存，R-20） ============
 
 /**
- * 把 v2 结果塞进 v1 DeliberationResult 形状，供 MCP `deliberation_status` 复用
- *（`jobToResult` 直接读取该形状的字段）。
- * - completed → completed；blocked → blocked；deadlock → partial
- * - stages：v2 phase 名经 detail 保留，stage 字段做类型适配
- * - v2 无 verifier → verification.status='skipped'（诚实标记，不伪造）
+ * 把 v2 结果投影为 v1 DeliberationResult 形状（MCP 兼容视图）。
+ * 这只是**适配视图**：protocol_version 明确标注，dissent 压平为字符串；
+ * 消费者如需原生契约（共识等级/哈希/确认/审计），应读 job 的 v2 原生结果。
  */
 export function consensusToDeliberationResult(
   r: ConsensusResultV2,
@@ -1448,8 +2075,8 @@ export function consensusToDeliberationResult(
     degraded: r.degraded,
     rounds: [],
     summaryMarkdown: r.status === 'completed'
-      ? `共识等级 ${r.consensus_level}（material ${r.material_hash}）。\n\n${r.conclusion}`
-      : `未完成：${conclusion}`,
+      ? `[适配视图] 共识等级 ${(r as { consensus_level?: string }).consensus_level}（material ${(r as { material_hash?: string }).material_hash}）。\n\n${r.conclusion}`
+      : `[适配视图] 未完成：${conclusion}`,
     summaryStatus: r.status === 'completed' ? 'ok' : 'skipped',
     verification: {
       status: 'skipped',
@@ -1465,7 +2092,7 @@ export function consensusToDeliberationResult(
       confidence: r.confidence,
       dissent: dissentViews,
       approvedActions: actionItems,
-      rawText: r.decision_rationale ?? '',
+      rawText: r.status === 'completed' ? (r.decision_rationale ?? '') : '',
     },
     actionItems,
     parseErrors: r.parseErrors,
@@ -1474,3 +2101,6 @@ export function consensusToDeliberationResult(
     finishedAt: r.finishedAt,
   };
 }
+
+// Re-export ChatMessage type for tests that import from protocol (kept for compat).
+export type { ChatMessage };

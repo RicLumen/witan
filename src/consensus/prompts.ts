@@ -90,9 +90,10 @@ ${risks}
   "direction": "${direction}",
   "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"]}],
   "risk_handling": [{"risk_id": "风险ID", "handling": "如何处理/缓解", "linked_actions": ["a-01"]}],
-  "residual_risks": ["处理后仍残留的风险"]
+  "new_risks": [{"text": "你在细化中发现的新风险", "severity": "blocker|major|minor"}]
 }
-行动 ID 在本方向内唯一（a-01, a-02…）。只输出 JSON 代码块。`;
+行动 ID 在本方向内唯一（a-01, a-02…）。risk_handling 必须覆盖上方"已知风险"中的每一条
+阻断风险；new_risks 没有发现时给空数组（合法）。只输出 JSON 代码块。`;
 }
 
 /** Phase 4 批评者：独立审查。 */
@@ -141,11 +142,12 @@ ${criticVerdict}
 只输出 JSON 代码块。`;
 }
 
-/** Phase 5 decider 选择（M>1）。 */
+/** Phase 5 decider 选择（M>1）。R-04：dissent 三字段在 schema 中显式要求。 */
 export function DECIDER_SELECT_PROMPT(
   topic: string,
   directions: { id: string; direction: string; actions: string; top1: number; score: number }[],
-  dissentEvidence: string
+  dissentEvidence: string,
+  requiredDissentIds: string[]
 ): string {
   const blocks = directions
     .map((d) => `--- 方向 ${d.id}：${d.direction}（top-1 票数 ${d.top1}，评分 ${d.score}）---\n${d.actions}`)
@@ -159,13 +161,17 @@ export function DECIDER_SELECT_PROMPT(
 候选方向：
 ${blocks}
 
-异议证据（必须回应的受保护异议）：
+异议证据（去标识；引用格式 ev:<方向ID>:<类型>:<编号>，如 ev:d-02:reason:1）：
 ${dissentEvidence}
 
 规则：
 - 不许把多个方向"和稀泥"合成一个四不像；
 - 如需推翻初投的超级多数方向，仅当精修暴露了初投时不可见的新阻断风险，并书面说明新证据；
-- decision_rationale ≥50字，必须回应被否决方向的最强论点。
+- decision_rationale ≥50字，必须回应被否决方向的最强论点；
+- dissent 数组必须逐项覆盖以下方向 ID（少一项即校验失败）：${requiredDissentIds.join(', ') || '（无）'}；
+- 每个 dissent 项的 strongest_argument_ref 必须是上方证据中真实存在的引用，
+  且必须归属被回应的方向（引用其他方向的论点视为无效），引用须来自其他模型的投票理由，
+  不得引用你自己的发言；无投票理由时可回退引用该方向 proposal 的 goal/key_actions 字段（须注明"回退引用"）。
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
@@ -176,9 +182,14 @@ ${dissentEvidence}
     "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": []}],
     "confidence": "high|medium|low"
   },
+  "dissent": [
+    {"direction_id": "d-02", "strongest_argument_ref": "ev:d-02:reason:1", "rejected_because": "回应其最强论点的处置理由"}
+  ],
+  "risk_decisions": [{"risk_id": "风险ID", "decision": "accepted|rejected", "reason": "书面理由"}],
   "undecidable": false,
   "undecidable_reason": "仅当无法裁决时填写"
 }
+risk_decisions 可选：仅当你被授权接受/拒绝阻断风险时填写，每项须有书面理由。
 只输出 JSON 代码块。`;
 }
 
@@ -195,12 +206,42 @@ export function TIEBREAK_PROMPT(topic: string, tiedIds: string[]): string {
 必须恰好包含上述全部 ID，每个一次。只输出 JSON 代码块。`;
 }
 
-/** Phase 3 灰区裁决（批量）：pair_id -> verdict。 */
-export function GRAY_ZONE_PROMPT(
-  pairs: { pairId: string; aText: string; bText: string }[]
-): string {
+/** 灰区裁决材料：去标识的完整结构字段 + 风险集合（R-16：无静默截断）。 */
+export interface GrayPairMaterial {
+  pairId: string;
+  a: {
+    directionId: string;
+    goal: string;
+    constraints: string[];
+    keyActions: string[];
+    numericConditions: string[];
+    blockers: string[];
+    text: string;
+  };
+  b: {
+    directionId: string;
+    goal: string;
+    constraints: string[];
+    keyActions: string[];
+    numericConditions: string[];
+    blockers: string[];
+    text: string;
+  };
+}
+
+/** Phase 3 灰区裁决（批量）：pair_id -> verdict + 差异/等价依据（R-16）。 */
+export function GRAY_ZONE_PROMPT(pairs: GrayPairMaterial[]): string {
+  const fmtSide = (s: GrayPairMaterial['a']) =>
+    [
+      `目标：${s.goal}`,
+      `约束：${s.constraints.join('；') || '（未声明）'}`,
+      `关键动作：${s.keyActions.join('；') || '（未声明）'}`,
+      `数值条件：${s.numericConditions.join('；') || '（未声明）'}`,
+      `阻断风险：${s.blockers.join('；') || '（无）'}`,
+      `正文：\n${s.text}`,
+    ].join('\n');
   const blocks = pairs
-    .map((p) => `--- PAIR ${p.pairId} ---\n方案A：\n${p.aText}\n\n方案B：\n${p.bText}`)
+    .map((p) => `--- PAIR ${p.pairId} ---\n方案A（${p.a.directionId}）：\n${fmtSide(p.a)}\n\n方案B（${p.b.directionId}）：\n${fmtSide(p.b)}`)
     .join('\n\n');
   return `[witan-v2:phase-3-gray]
 你是合议的判定人。请判断以下每对方案是否"实质相同"（目标、约束、执行动作、数值条件、
@@ -210,9 +251,11 @@ ${blocks}
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
-  "verdicts": {"${pairs[0]?.pairId ?? 'pair-1'}": "same|different|uncertain"}
+  "verdicts": {"${pairs[0]?.pairId ?? 'pair-1'}": "same|different|uncertain"},
+  "diff_fields": {"${pairs[0]?.pairId ?? 'pair-1'}": ["goal", "numeric_conditions"]}
 }
-对每一对都给出 same|different|uncertain。不确定时选 uncertain（我们宁可不合并）。
+对每一对都给出 same|different|uncertain；diff_fields 列出你判定不同/不确定的差异字段
+（可空；same 时应为空数组）。不确定时选 uncertain（我们宁可不合并）。
 只输出 JSON 代码块。`;
 }
 

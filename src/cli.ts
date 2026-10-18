@@ -167,12 +167,14 @@ async function runDeliberateV2(
 
   console.log(`\nStatus: ${result.status}`);
   console.log(`Consensus level: ${result.consensus_level ?? '(none)'}`);
-  if (result.selected_direction_id) console.log(`Selected direction: ${result.selected_direction_id}`);
-  if (result.material_hash) console.log(`Material: v${result.material_version} ${result.material_hash}`);
+  if (result.status === 'completed') {
+    console.log(`Selected direction: ${result.selected_direction_id}`);
+    console.log(`Material: v${result.material_version} ${result.material_hash}`);
+  }
   for (const s of result.phases) {
     console.log(`  ${s.phase}: ${s.status}${s.detail ? ` (${s.detail})` : ''}`);
   }
-  if (result.block_reason) console.log(`Block reason: ${result.block_reason}`);
+  if (result.status !== 'completed' && result.block_reason) console.log(`Block reason: ${result.block_reason}`);
   if (result.stop_reason) console.log(`Stop reason: ${result.stop_reason}`);
   if (result.degraded.length > 0) {
     console.log('Degraded participants (excluded):');
@@ -204,7 +206,7 @@ async function runDeliberateV2(
       ``,
       `Status: ${result.status}`,
       `Consensus level: ${result.consensus_level ?? '(none)'}`,
-      `Material: v${result.material_version ?? '?'} ${result.material_hash ?? ''}`,
+      `Material: v${result.status === 'completed' ? result.material_version : '?'} ${result.status === 'completed' ? result.material_hash : ''}`,
       `Participants: ${result.participants.join(', ') || '(none)'}`,
       `Phases: ${result.phases.map((s) => `${s.phase}=${s.status}`).join(', ')}`,
       ``,

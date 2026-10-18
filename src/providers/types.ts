@@ -27,6 +27,13 @@ export interface AIProvider {
   readonly transport: string;
   /** Model identifier as the transport expects it. */
   readonly model: string;
+  /**
+   * 工具能力声明（v2 zero-tool 准入用，§2 P5）：
+   * - 'disabled'：可验证的无工具（实现上从不传递 tools 参数，如纯 chat API）；
+   * - 'sandboxed'：沙箱/隔离缓解，但模型仍可能调用工具；
+   * - 'unknown'：未声明。缺省为 'unknown'，v2 准入只接受 'disabled'。
+   */
+  readonly toolPolicy?: 'disabled' | 'sandboxed' | 'unknown';
 
   chat(messages: ChatMessage[], systemPrompt?: string): Promise<string>;
 
