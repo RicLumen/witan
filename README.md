@@ -54,6 +54,27 @@ decider 缺席则在零花费前结构化阻塞。
 安全边界：研讨阶段 CLI 跑在只读沙箱 + 隔离空目录，不传任何 bypass 权限参数；
 执行能力只属于未来的 executor 角色。
 
+## Slice 2：MCP server（2026-10-18 落地，已过 GPT review + 33 个回归测试）
+
+```
+witan mcp [-c config]                    # stdio MCP server
+codex mcp add witan -- node dist/cli.js mcp -c ~/.witan/config.yaml
+```
+
+两个工具：`deliberate`（异步返回 job_id） / `deliberation_status`（轮询固定结构结果）。
+参数：question / context / constraints / candidates / effort(quick|standard|deep) /
+max_duration_ms（服务端预算，非传输超时；超时后 job 标记 timeout 但后台继续跑，
+之后可轮询到真实结果）。
+
+已验证：Codex 做 host 可发现工具、调用 deliberate、轮询到结构化结果；
+job 生命周期（只清终态任务）、跨 job 配额账本、优雅关闭、参数严格校验、
+JSON-RPC 报文校验，全部有回归测试。
+
+已知限制（Hatch VM 特有，非代码 bug）：Codex 启动 MCP server 时会 scrub 环境变量，
+而本 VM 的 egress 代理凭证按会话轮换——导致 MCP server 内再嵌套调 codex-cli 时
+网络不通。`witan deliberate` 直接跑不受影响；在用户自己机器上（无轮换代理）
+不存在此问题。MCP 模式下推荐用 API 类 provider 做 deliberator。
+
 ## 现状
 
 - 架构方案：`~/workspace/architecture-plan.md`（gpt-6.1-sol max 制定，2026-10-18 已按"模型无关"原则修订角色章节，并将项目名更新为 witan）
