@@ -32,6 +32,28 @@
    不可直达环境（用户本地软件、实体实验等）走 human-in-the-loop 结构化交接。
 7. **诚实**：明确区分已验证能力与假设；诊断阶段遵循"最便宜的判别步骤优先"。
 
+## Slice 1：deliberation 内核（2026-10-18 落地，已过 GPT review + 22 个回归测试）
+
+```
+witan deliberate "话题" [-r 轮数] [-o 结果.json] [--report 报告.md]
+witan doctor                      # 预检所有 provider（诚实标注检查范围）
+witan init                        # 生成 ~/.witan/config.yaml 起始配置
+```
+
+协议：首轮盲答 → N 轮交叉质疑 → 总结 → 核验 → 决策。每轮请求从白名单材料
+（话题 + 上一轮其他人观点）全新构造，不携带历史；交叉质疑标签每轮每人重新随机映射。
+
+可信输出链：总结只提候选行动 → 核验给结构化通过/失败 → 决策输出最终批准清单。
+`result.actionItems` 永远等于决策批准的清单，不等于总结草稿；解析失败是显式状态，
+不静默默认。
+
+降级语义：`completed` / `partial` / `blocked` 三态 + 分阶段状态；verifier 缺席则核验
+标记为 skipped（不伪造通过），summarizer 缺席由 decider 兼任（标记 fallback），
+decider 缺席则在零花费前结构化阻塞。
+
+安全边界：研讨阶段 CLI 跑在只读沙箱 + 隔离空目录，不传任何 bypass 权限参数；
+执行能力只属于未来的 executor 角色。
+
 ## 现状
 
 - 架构方案：`~/workspace/architecture-plan.md`（gpt-6.1-sol max 制定，2026-10-18 已按"模型无关"原则修订角色章节，并将项目名更新为 witan）

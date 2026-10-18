@@ -30,29 +30,50 @@ program
     .description('Run multi-model deliberation on a topic')
     .argument('<topic>', 'the question or task to deliberate')
     .option('-c, --config <path>', 'config file path')
-    .option('-r, --rounds <n>', 'debate rounds', '3')
+    .option('-r, --rounds <n>', 'debate rounds (overrides config)')
     .option('-o, --output <path>', 'write JSON result to path')
     .option('--report <path>', 'write markdown report to path')
     .action(async (topic, opts) => {
     const config = loadConfig(opts.config);
-    if (opts.rounds)
-        config.deliberation = { ...config.deliberation, max_rounds: parseInt(opts.rounds, 10) };
+    // Only override when the user explicitly passed --rounds (R16).
+    // commander leaves it undefined when absent now (no default).
+    if (opts.rounds !== undefined) {
+        const n = parseInt(opts.rounds, 10);
+        if (!Number.isInteger(n))
+            throw new Error(`--rounds must be an integer, got "${opts.rounds}"`);
+        config.deliberation = { ...config.deliberation, max_rounds: n };
+    }
     validateConfig(config);
     console.log(`Deliberating: ${topic}`);
     const result = await deliberate(topic, config, {
         onEvent: (e) => console.log(`  [${e}]`),
     });
+    console.log(`\nStatus: ${result.status}`);
+    for (const s of result.stages) {
+        console.log(`  ${s.stage}: ${s.status}${s.detail ? ` (${s.detail})` : ''}`);
+    }
     if (result.degraded.length > 0) {
         console.log('Degraded participants (excluded):');
         for (const d of result.degraded)
             console.log(`  - ${d.id}: ${d.reason} ${d.detail ?? ''}`);
     }
-    console.log(`\nDecision (${result.decision.decider}, confidence: ${result.decision.confidence}):`);
-    console.log(result.decision.conclusion.slice(0, 800));
-    console.log(`\nAction items (${result.actionItems.length}):`);
+    console.log(`\nDecision (decider: ${result.decision.decider}, confidence: ${result.decision.confidence}):`);
+    console.log(result.decision.conclusion.slice(0, 800) || '(no conclusion produced)');
+    if (result.decision.dissent.length > 0) {
+        console.log('Unresolved dissent:');
+        for (const d of result.decision.dissent)
+            console.log(`  - ${d}`);
+    }
+    console.log(`\nApproved action items (${result.actionItems.length}):`);
     for (const a of result.actionItems) {
         console.log(`  [${a.id}] ${a.title} (owner: ${a.owner})`);
     }
+    if (result.parseErrors.length > 0) {
+        console.log('\nParse problems (explicit, not silent):');
+        for (const e of result.parseErrors)
+            console.log(`  ! ${e}`);
+    }
+    console.log(`\nModel calls made: ${result.callsMade}`);
     if (opts.output) {
         writeFileSync(opts.output, JSON.stringify(result, null, 2));
         console.log(`\nJSON saved to ${opts.output}`);
@@ -64,37 +85,52 @@ program
 });
 program
     .command('doctor')
-    .description('Check provider availability')
+    .description('Check provider availability (honest about what is checked)')
     .option('-c, --config <path>', 'config file path')
     .action(async (opts) => {
     const { resolveParticipants } = await import('./providers/factory.js');
     const config = loadConfig(opts.config);
     const ids = [...new Set(Object.keys(config.participants))];
     const resolved = await resolveParticipants(ids, config.participants);
+    console.log('Availability is preflight only — a passing check does not guarantee');
+    console.log('login, subscription tier, or generation quota at call time.\n');
     for (const r of resolved) {
         const mark = r.status.available ? 'OK  ' : 'FAIL';
-        console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'}) ${r.status.detail ?? r.status.reason ?? ''}`);
+        console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
+        console.log(`      ${r.status.detail ?? r.status.reason ?? ''}`);
     }
 });
 function renderReport(result) {
     const lines = [
         `# Deliberation: ${result.topic}`,
         ``,
-        `Participants: ${result.participants.join(', ')}`,
+        `Status: ${result.status}`,
+        `Participants: ${result.participants.join(', ') || '(none)'}`,
         result.degraded.length ? `Excluded: ${result.degraded.map((d) => `${d.id} (${d.reason})`).join(', ')}` : '',
+        `Stages: ${result.stages.map((s) => `${s.stage}=${s.status}`).join(', ')}`,
         ``,
     ];
     for (const r of result.rounds) {
         lines.push(`## Round ${r.round}${r.blind ? ' (blind)' : ''}`, '');
-        for (const x of r.responses)
-            lines.push(`### ${x.participant}`, '', x.text, '');
+        for (const x of r.responses) {
+            lines.push(`### ${x.participant}${x.ok ? '' : ' (FAILED: ' + x.error + ')'}`, '', x.text ?? '', '');
+        }
     }
-    lines.push('## Summary', '', result.summaryMarkdown, '');
-    lines.push('## Verification', '', result.verification.verifiedConclusion, '');
-    lines.push('## Decision', '', `Decider: ${result.decision.decider} (confidence: ${result.decision.confidence})`, '', result.decision.conclusion, '');
-    lines.push('## Action items', '');
+    lines.push('## Summary', '', result.summaryMarkdown || '(no summary produced)', '');
+    lines.push(`## Verification (${result.verification.status})`, '', result.verification.verifiedConclusion || '(none)', '');
+    if (result.verification.issues.length > 0) {
+        lines.push('Issues found:', ...result.verification.issues.map((i) => `- ${i}`), '');
+    }
+    lines.push('## Decision', '', `Decider: ${result.decision.decider} (confidence: ${result.decision.confidence})`, '', result.decision.conclusion || '(none)', '');
+    if (result.decision.dissent.length > 0) {
+        lines.push('Unresolved dissent:', ...result.decision.dissent.map((d) => `- ${d}`), '');
+    }
+    lines.push('## Approved action items', '');
     for (const a of result.actionItems) {
         lines.push(`- **[${a.id}] ${a.title}** (owner: ${a.owner})`, `  ${a.detail}`, `  Verify: ${a.verification}`, '');
+    }
+    if (result.parseErrors.length > 0) {
+        lines.push('## Parse problems', '', ...result.parseErrors.map((e) => `- ${e}`), '');
     }
     return lines.join('\n');
 }

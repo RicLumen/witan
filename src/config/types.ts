@@ -38,8 +38,6 @@ export interface WitanConfig {
   roles: RolesConfig;
   deliberation?: {
     max_rounds?: number;
-    /** Stop early when convergence is detected. */
-    converge_early?: boolean;
   };
 }
 
@@ -61,5 +59,5 @@ export const DEFAULT_CONFIG: WitanConfig = {
     summarizer: 'gpt-main',
     verifier: 'gemini-free',
   },
-  deliberation: { max_rounds: 3, converge_early: true },
+  deliberation: { max_rounds: 3 },
 };

@@ -1,13 +1,29 @@
 import { resolveParticipants } from '../providers/factory.js';
+import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
-import { extractJsonBlock, normalizeActionItems, } from './output.js';
+import { extractJsonBlock, parseActionItems, parseDecision, parseVerification, } from './output.js';
 function participantPrompt(base) {
     return [DELIBERATOR_PROMPT, base].filter(Boolean).join('\n\n');
 }
+/** Fresh per-round, per-recipient alias mapping (R12). */
+function anonymize(texts, excludeId) {
+    const others = texts.filter((t) => t.participant !== excludeId);
+    // Fresh shuffle per call so position carries no identity signal.
+    for (let i = others.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [others[i], others[j]] = [others[j], others[i]];
+    }
+    return others.map((t, i) => ({ name: `观点${String.fromCharCode(65 + i)}`, text: t.text }));
+}
 export async function deliberate(topic, config, opts = {}) {
     const emit = opts.onEvent ?? (() => { });
+    const scheduler = opts.scheduler ?? new QuotaScheduler();
     const startedAt = new Date().toISOString();
-    // 1. Resolve everyone we need, check availability.
+    const parseErrors = [];
+    const stages = [];
+    const quotaOf = (id) => config.participants[id]?.quota;
+    const call = (participantId, fn) => scheduler.schedule(participantId, quotaOf(participantId), fn);
+    // ---- 1. Preflight: resolve everyone, determine the actual roster ----
     const needed = [...new Set([
             ...config.roles.deliberators,
             config.roles.decider,
@@ -22,87 +38,208 @@ export async function deliberate(topic, config, opts = {}) {
         emit(`participant ${d.id} unavailable (${d.reason ?? 'unknown'}), excluded`);
     const deliberators = config.roles.deliberators
         .map((id) => ({ id, provider: available.get(id) }))
-        .filter((x) => !!x.provider);
+        .filter((x) => x.provider);
+    const blocked = (detail) => ({
+        topic,
+        status: 'blocked',
+        stages: [{ stage: 'rounds', status: 'failed', detail }],
+        participants: [],
+        degraded,
+        rounds: [],
+        summaryMarkdown: '',
+        summaryStatus: 'skipped',
+        verification: { status: 'skipped', verifier: '', issues: [], verifiedConclusion: '', rawText: '' },
+        decision: { decider: '', decidedBy: '', conclusion: '', confidence: 'unknown', dissent: [], approvedActions: [], rawText: '' },
+        actionItems: [],
+        parseErrors,
+        callsMade: scheduler.callsMade,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+    });
     if (deliberators.length === 0) {
-        throw new Error(`No deliberators available. Unavailable: ${degraded.map((d) => `${d.id} (${d.reason})`).join(', ')}`);
+        return blocked(`No deliberators available: ${degraded.map((d) => `${d.id} (${d.reason})`).join(', ')}`);
     }
-    const getRole = (id) => {
-        const p = available.get(id);
-        if (!p)
-            throw new Error(`Role participant "${id}" is unavailable`);
-        return p;
+    // Special-role fallback policy (R04) — explicit, never silent.
+    const deciderProvider = available.get(config.roles.decider);
+    if (!deciderProvider) {
+        return blocked(`Decider "${config.roles.decider}" unavailable and no fallback is configured. Reconfigure roles.`);
+    }
+    let summarizer = available.get(config.roles.summarizer);
+    let summarizerFallback = false;
+    if (!summarizer) {
+        summarizer = deciderProvider; // decider covers summarization; marked below
+        summarizerFallback = true;
+        emit(`summarizer "${config.roles.summarizer}" unavailable, decider covers (marked as fallback)`);
+    }
+    const verifierProvider = available.get(config.roles.verifier);
+    if (!verifierProvider) {
+        emit(`verifier "${config.roles.verifier}" unavailable, verification will be marked skipped`);
+    }
+    const roster = {
+        deliberators,
+        summarizer: { id: summarizerFallback ? config.roles.decider : config.roles.summarizer, provider: summarizer, fallback: summarizerFallback },
+        verifier: verifierProvider ? { id: config.roles.verifier, provider: verifierProvider } : null,
+        decider: { id: config.roles.decider, provider: deciderProvider },
+        degraded,
     };
-    // 2. Rounds.
+    // ---- 2. Rounds (fresh request per round, per-call isolation) ----
     const maxRounds = config.deliberation?.max_rounds ?? 3;
     const rounds = [];
-    // Per-participant conversation state (each only sees what the protocol allows).
-    const histories = new Map();
+    let prevTexts = [];
     for (let round = 1; round <= maxRounds; round++) {
         const blind = round === 1;
         emit(`round ${round}/${maxRounds}${blind ? ' (blind)' : ''}`);
-        const responses = [];
-        // Build the prompt for this round. Cross-exam sees the previous round's
-        // responses, anonymized and excluding the participant's own text.
-        const prevById = new Map((rounds.length > 0 ? rounds[rounds.length - 1].responses : []).map((r) => [r.participant, r.text]));
-        // Run deliberators in parallel.
-        const results = await Promise.all(deliberators.map(async ({ id, provider }) => {
-            const history = histories.get(id) ?? [];
-            let roundPrompt;
-            if (blind) {
-                roundPrompt = BLIND_ROUND_PROMPT(topic);
-            }
-            else {
-                const others = [...prevById.entries()]
-                    .filter(([pid]) => pid !== id)
-                    .map(([, text], i) => ({ name: `模型${i + 1}`, text }));
-                // Randomize order so position carries no identity signal.
-                others.sort(() => Math.random() - 0.5);
-                roundPrompt = CROSS_EXAM_PROMPT(topic, others);
-            }
+        const results = await Promise.all(roster.deliberators.map(async ({ id, provider }) => {
+            // Build the request fresh from the allowlist (R02): topic + previous
+            // round's OTHER participants' responses only. No history.
+            const roundPrompt = blind
+                ? BLIND_ROUND_PROMPT(topic)
+                : CROSS_EXAM_PROMPT(topic, anonymize(prevTexts, id));
+            const messages = [{ role: 'user', content: roundPrompt }];
             const sysPrompt = participantPrompt(config.participants[id]?.system_prompt);
-            const text = await provider.chat([...history, { role: 'user', content: roundPrompt }], sysPrompt);
-            histories.set(id, [...history, { role: 'user', content: roundPrompt }, { role: 'assistant', content: text }]);
-            return { participant: id, text };
+            try {
+                const text = await call(id, () => provider.chat(messages, sysPrompt));
+                return { participant: id, ok: true, text };
+            }
+            catch (err) {
+                const msg = err instanceof QuotaExceededError
+                    ? `quota: ${err.message}`
+                    : err.message?.slice(0, 300) ?? 'unknown error';
+                emit(`round ${round}: ${id} failed (${msg.slice(0, 80)})`);
+                return { participant: id, ok: false, error: msg };
+            }
         }));
-        responses.push(...results);
-        rounds.push({ round, blind, responses });
+        const successes = results.filter((r) => r.ok && r.text);
+        rounds.push({ round, blind, responses: results });
+        if (successes.length === 0) {
+            stages.push({ stage: 'rounds', status: 'failed', detail: `round ${round}: all deliberators failed` });
+            return {
+                ...blocked(`All deliberators failed in round ${round}. Partial rounds preserved.`),
+                status: 'blocked',
+                participants: deliberators.map((d) => d.id),
+                rounds,
+                stages,
+            };
+        }
+        prevTexts = successes.map((r) => ({ participant: r.participant, text: r.text }));
     }
+    stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
     const transcript = rounds.map((r) => `## Round ${r.round}${r.blind ? ' (blind)' : ''}\n` +
-        r.responses.map((x) => `### ${x.participant}\n${x.text}`).join('\n\n')).join('\n\n');
-    // 3. Summarize (neutral).
+        r.responses.filter((x) => x.ok).map((x) => `### ${x.participant}\n${x.text}`).join('\n\n')).join('\n\n');
+    // ---- 3. Summarize ----
     emit('summarizing');
-    const summarizer = getRole(config.roles.summarizer);
-    const summaryText = await summarizer.chat([{ role: 'user', content: `研讨话题：${topic}\n\n以下是完整的辩论记录：\n\n${transcript}` }], SUMMARIZER_PROMPT);
-    const actionItems = normalizeActionItems(extractJsonBlock(summaryText));
-    // 4. Verify.
+    let summaryMarkdown = '';
+    let candidates = [];
+    let summaryStatus = 'ok';
+    try {
+        const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat([{ role: 'user', content: `研讨话题：${topic}\n\n以下是完整的辩论记录：\n\n${transcript}` }], SUMMARIZER_PROMPT));
+        summaryMarkdown = summaryText;
+        const rawJson = extractJsonBlock(summaryText);
+        if (!rawJson) {
+            parseErrors.push('summarizer: no JSON block found');
+            summaryStatus = 'partial';
+        }
+        else {
+            candidates = parseActionItems(rawJson.candidates, parseErrors, 'summarizer.candidates');
+        }
+    }
+    catch (err) {
+        summaryStatus = 'failed';
+        parseErrors.push(`summarizer failed: ${err.message?.slice(0, 200)}`);
+    }
+    stages.push({
+        stage: 'summarize',
+        status: summaryStatus,
+        detail: roster.summarizer.fallback ? `fallback: covered by ${roster.summarizer.id}` : undefined,
+    });
+    // ---- 4. Verify (or explicitly skip) ----
     emit('verifying');
-    const verifier = getRole(config.roles.verifier);
-    const verificationText = await verifier.chat([{ role: 'user', content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryText}` }], VERIFIER_PROMPT);
-    const verification = {
-        passed: /核验通过/.test(verificationText),
-        issues: [],
-        verifiedConclusion: verificationText,
-    };
-    // 5. Decide.
+    let verification;
+    if (!roster.verifier) {
+        verification = {
+            status: 'skipped',
+            verifier: config.roles.verifier,
+            issues: [],
+            verifiedConclusion: 'Verifier unavailable — summary is UNVERIFIED. Do not treat it as checked.',
+            rawText: '',
+        };
+        stages.push({ stage: 'verify', status: 'skipped', detail: `verifier "${config.roles.verifier}" unavailable` });
+    }
+    else {
+        try {
+            const verificationText = await call(roster.verifier.id, () => roster.verifier.provider.chat([{ role: 'user', content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }], VERIFIER_PROMPT));
+            const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
+            verification = {
+                status: parsed.status,
+                verifier: roster.verifier.id,
+                issues: parsed.issues,
+                verifiedConclusion: parsed.correctedSummary || verificationText,
+                rawText: verificationText,
+            };
+            stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
+        }
+        catch (err) {
+            verification = {
+                status: 'unknown',
+                verifier: roster.verifier.id,
+                issues: [],
+                verifiedConclusion: '',
+                rawText: '',
+            };
+            parseErrors.push(`verifier failed: ${err.message?.slice(0, 200)}`);
+            stages.push({ stage: 'verify', status: 'failed', detail: 'verifier call failed' });
+        }
+    }
+    // ---- 5. Decide (strict JSON; actionItems = approved only) ----
     emit('deciding');
-    const decider = getRole(config.roles.decider);
-    const decisionText = await decider.chat([{ role: 'user', content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n总结：\n${summaryText}\n\n核验：\n${verificationText}` }], DECIDER_PROMPT);
-    const confidence = /high/i.test(decisionText) ? 'high' : /low/i.test(decisionText) ? 'low' : 'medium';
-    const decision = {
-        decider: config.roles.decider,
-        conclusion: decisionText.slice(0, 2000),
-        confidence,
-        dissent: [],
-    };
+    let decision;
+    try {
+        const decisionText = await call(roster.decider.id, () => roster.decider.provider.chat([{
+                role: 'user',
+                content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n总结：\n${summaryMarkdown}\n\n核验状态：${verification.status}\n核验意见：\n${verification.verifiedConclusion}`,
+            }], DECIDER_PROMPT));
+        const parsed = parseDecision(extractJsonBlock(decisionText), parseErrors);
+        decision = {
+            decider: config.roles.decider,
+            decidedBy: roster.decider.id,
+            conclusion: parsed.conclusion,
+            confidence: parsed.confidence,
+            dissent: parsed.dissent,
+            approvedActions: parsed.approvedActions,
+            rawText: decisionText,
+        };
+        stages.push({ stage: 'decide', status: parsed.confidence === 'unknown' ? 'partial' : 'ok' });
+    }
+    catch (err) {
+        decision = {
+            decider: config.roles.decider,
+            decidedBy: roster.decider.id,
+            conclusion: '',
+            confidence: 'unknown',
+            dissent: [],
+            approvedActions: [],
+            rawText: '',
+        };
+        parseErrors.push(`decider failed: ${err.message?.slice(0, 200)}`);
+        stages.push({ stage: 'decide', status: 'failed' });
+    }
+    const failedStages = stages.filter((s) => s.status === 'failed' || s.status === 'unknown');
+    const partialStages = stages.filter((s) => s.status === 'partial' || s.status === 'skipped');
     return {
         topic,
+        status: failedStages.length > 0 ? 'partial' : partialStages.length > 0 ? 'partial' : 'completed',
+        stages,
         participants: deliberators.map((d) => d.id),
         degraded,
         rounds,
-        summaryMarkdown: summaryText,
+        summaryMarkdown,
+        summaryStatus,
         verification,
         decision,
-        actionItems,
+        // R07: ONLY decider-approved actions. Never the summarizer draft.
+        actionItems: decision.approvedActions,
+        parseErrors,
+        callsMade: scheduler.callsMade,
         startedAt,
         finishedAt: new Date().toISOString(),
     };

@@ -2,20 +2,27 @@ export class MockProvider {
     name;
     transport = 'mock';
     model = 'mock';
-    replies;
-    cursor = 0;
     calls = [];
-    constructor(name = 'mock', replies = ['mock reply']) {
+    behavior;
+    constructor(name = 'mock', behavior = ['mock reply']) {
         this.name = name;
-        this.replies = replies;
+        this.behavior = Array.isArray(behavior) ? { replies: behavior } : behavior;
     }
     async chat(messages, systemPrompt) {
+        const callIndex = this.calls.length;
         this.calls.push({ messages, systemPrompt });
-        const reply = this.replies[this.cursor % this.replies.length];
-        this.cursor++;
-        return reply;
+        if (this.behavior.failOnCall?.has(callIndex)) {
+            throw new Error(`mock failure on call ${callIndex}`);
+        }
+        const replies = this.behavior.replies ?? ['mock reply'];
+        if (typeof replies === 'function')
+            return replies(callIndex, messages);
+        return replies[callIndex % replies.length];
     }
     async checkAvailability() {
+        if (this.behavior.available === false) {
+            return { available: false, reason: this.behavior.unavailableReason ?? 'no_auth', detail: 'mock unavailable' };
+        }
         return { available: true, detail: 'mock' };
     }
 }

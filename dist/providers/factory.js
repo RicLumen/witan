@@ -10,9 +10,13 @@ export function createProvider(id, cfg) {
         case 'claude-code':
             return new ClaudeCodeProvider({ name: id, binary: 'claude', model: cfg.model });
         case 'gemini-api':
-            return new GeminiApiProvider({ name: id, apiKey: cfg.api_key ?? '', model: cfg.model ?? 'gemini-3.8-flash' });
+            return new GeminiApiProvider({
+                name: id,
+                apiKey: cfg.api_key ?? '',
+                model: cfg.model ?? 'gemini-3.8-flash',
+                baseURL: cfg.base_url,
+            });
         case 'openai-compatible':
-        case 'anthropic-api': // Anthropic exposes an OpenAI-compatible surface; keep the transport name for clarity
             return new OpenAICompatibleProvider({
                 name: id,
                 apiKey: cfg.api_key ?? '',
@@ -21,6 +25,13 @@ export function createProvider(id, cfg) {
             });
         case 'mock':
             return new MockProvider(id);
+        // Explicitly unsupported: fail loudly instead of silently misrouting (R19).
+        case 'anthropic-api':
+            throw new Error(`Participant "${id}": transport "anthropic-api" is not implemented. ` +
+                `Use transport "openai-compatible" with an Anthropic-compatible endpoint, or wait for native support.`);
+        case 'gemini-cli':
+            throw new Error(`Participant "${id}": transport "gemini-cli" is not supported (no programmatic free-tier path). ` +
+                `Use "gemini-api" with an AI Studio key instead.`);
         default:
             throw new Error(`Unknown transport "${cfg.transport}" for participant "${id}"`);
     }

@@ -1,3 +1,13 @@
+/**
+ * Shared base for subscription-based CLI providers (codex, claude-code, ...).
+ *
+ * Deliberation boundary (R01): these providers are used for *thinking*, never
+ * for acting. Two structural guards, not just prompts:
+ *  1. Each deliberation runs in an isolated empty working directory, so even
+ *     if the model reaches for tools there is nothing valuable to touch.
+ *  2. No permission-bypass flags are ever passed. Codex uses read-only sandbox.
+ */
+import { type ChildProcess } from 'node:child_process';
 import type { AIProvider, ChatMessage, ProviderStatus } from '../types.js';
 export interface CliProviderOptions {
     name: string;
@@ -6,7 +16,13 @@ export interface CliProviderOptions {
     /** Env var holding a binary override, e.g. 'CODEX_BIN'. */
     binEnvVar?: string;
     model?: string;
+    /**
+     * Working directory. Defaults to a fresh empty temp dir per provider
+     * instance (deliberation isolation). Pass an explicit dir only for the
+     * executor role, never for deliberators.
+     */
     cwd?: string;
+    /** Request deadline. Defaults to 10 minutes; 0 disables (not recommended). */
     timeoutMs?: number;
 }
 export declare abstract class CliProviderBase implements AIProvider {
@@ -26,3 +42,5 @@ export declare abstract class CliProviderBase implements AIProvider {
     protected runCli(prompt: string): Promise<string>;
     checkAvailability(): Promise<ProviderStatus>;
 }
+/** Type-only re-export for subclasses that need it. */
+export type { ChildProcess };

@@ -1,20 +1,41 @@
-/** Google Gemini API provider (AI Studio key, incl. free tier). */
+/**
+ * Google Gemini API provider (AI Studio key, incl. free tier).
+ *
+ * Honesty rules (R05/R09/R17):
+ * - Empty API key is a `no_auth` availability state, not a constructor throw.
+ * - Availability is checked with a cheap models-list REST call, NOT a
+ *   generation — preflight must not consume meaningful quota.
+ * - Custom base_url is rejected: this transport uses the official SDK
+ *   endpoint. Point an `openai-compatible` participant at a Gemini-
+ *   compatible gateway if you need a custom endpoint.
+ */
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
     model;
-    client;
+    apiKey;
+    client = null;
     constructor(opts) {
-        if (!opts.apiKey)
-            throw new Error(`Gemini API key missing for participant "${opts.name}"`);
+        if (opts.baseURL) {
+            throw new Error(`Participant "${opts.name}": gemini-api transport does not support base_url. ` +
+                `Use transport "openai-compatible" with a Gemini-compatible endpoint instead.`);
+        }
         this.name = opts.name;
         this.model = opts.model;
-        this.client = new GoogleGenerativeAI(opts.apiKey);
+        this.apiKey = opts.apiKey ?? '';
+    }
+    getClient() {
+        if (!this.apiKey)
+            throw new Error(`Gemini API key missing for participant "${this.name}"`);
+        if (!this.client)
+            this.client = new GoogleGenerativeAI(this.apiKey);
+        return this.client;
     }
     async chat(messages, systemPrompt) {
-        const model = this.client.getGenerativeModel({
+        const client = this.getClient();
+        const model = client.getGenerativeModel({
             model: this.model,
             systemInstruction: systemPrompt ? { role: 'user', parts: [{ text: systemPrompt }] } : undefined,
         });
@@ -31,21 +52,35 @@ export class GeminiApiProvider {
         return text;
     }
     async checkAvailability() {
-        // Lightweight: list models. Does not consume meaningful quota.
+        if (!this.apiKey) {
+            return { available: false, reason: 'no_auth', detail: 'API key not configured' };
+        }
+        // Cheap non-generation probe: list models. Proves the key is valid
+        // without spending generation quota.
         try {
-            const model = this.client.getGenerativeModel({ model: this.model });
-            await withRetry(() => model.generateContent('ping'), { maxAttempts: 2 });
-            return { available: true, detail: this.model };
+            const res = await withRetry(() => fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(this.apiKey)}`, { signal: AbortSignal.timeout(15000) }), { maxAttempts: 2 });
+            if (res.status === 400 || res.status === 403) {
+                return { available: false, reason: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+            }
+            if (res.status === 429) {
+                return { available: false, reason: 'quota_exhausted', detail: 'rate limited during availability check' };
+            }
+            if (!res.ok) {
+                return { available: false, reason: 'error', detail: `models list HTTP ${res.status}` };
+            }
+            const body = (await res.json());
+            const names = (body.models ?? []).map((m) => m.name ?? '');
+            const wanted = this.model.startsWith('models/') ? this.model : `models/${this.model}`;
+            const modelListed = names.some((n) => n === wanted || n.endsWith(`/${this.model}`));
+            return {
+                available: true,
+                detail: modelListed
+                    ? `key valid, model listed: ${this.model} (generation quota not verified)`
+                    : `key valid, model "${this.model}" not in list (generation may still work)`,
+            };
         }
         catch (err) {
-            const msg = err.message ?? '';
-            if (/429|quota/i.test(msg)) {
-                return { available: false, reason: 'quota_exhausted', detail: msg.slice(0, 200) };
-            }
-            if (/404|not found|not supported/i.test(msg)) {
-                return { available: false, reason: 'plan_ineligible', detail: msg.slice(0, 200) };
-            }
-            return { available: false, reason: 'error', detail: msg.slice(0, 200) };
+            return { available: false, reason: 'error', detail: err.message?.slice(0, 200) };
         }
     }
 }

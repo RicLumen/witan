@@ -38,8 +38,6 @@ export interface WitanConfig {
     roles: RolesConfig;
     deliberation?: {
         max_rounds?: number;
-        /** Stop early when convergence is detected. */
-        converge_early?: boolean;
     };
 }
 export declare const DEFAULT_CONFIG: WitanConfig;

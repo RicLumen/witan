@@ -3,18 +3,32 @@
  *
  *   Round 1 (blind) → Rounds 2..N (cross-examination) → summarize → verify → decide
  *
- * Roles come from config — any participant can fill any role.
- * Unavailable participants are excluded with a record (graceful degradation),
- * never silently, never fatal unless nobody remains.
+ * Isolation contract (R02): every round's request is built FRESH from an
+ * explicit allowlist — the topic plus (from round 2 on) the other
+ * participants' previous-round responses. No conversation history is carried
+ * over. A participant never sees its own previous text, and never sees
+ * anything older than the immediately previous round.
+ *
+ * Anonymity scope (R12): cross-exam labels are re-mapped per round per
+ * recipient (观点A/B/C, freshly shuffled). This is pseudonymity against
+ * label bias, not strong anonymity — writing style can still leak identity,
+ * and post-processing stages see real participant IDs for audit.
+ *
+ * Failure model (R03/R04): every model call is isolated. A failed call
+ * degrades that participant for that call; a round needs ≥1 success.
+ * Special roles degrade explicitly: verifier absent → verification skipped
+ * (marked, never faked); summarizer absent → decider covers (marked as
+ * fallback); decider absent → structured block before any spend.
  */
-import type { WitanConfig } from '../config/types.js';
+import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
+import { QuotaScheduler } from './scheduler.js';
 import { type DeliberationResult } from './output.js';
-export interface DeliberationEvents {
+export interface DeliberationOptions {
     onEvent?: (event: string) => void;
-}
-export interface DeliberationOptions extends DeliberationEvents {
     /** Override provider creation (testing, custom transports). */
-    createProvider?: (id: string, cfg: import('../config/types.js').ParticipantConfig) => AIProvider;
+    createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
+    /** Override quota scheduler (testing). */
+    scheduler?: QuotaScheduler;
 }
 export declare function deliberate(topic: string, config: WitanConfig, opts?: DeliberationOptions): Promise<DeliberationResult>;

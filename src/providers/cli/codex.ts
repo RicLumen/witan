@@ -1,11 +1,22 @@
-/** Codex CLI provider — reuses the user's ChatGPT subscription login. */
-import { CliProviderBase } from './base.js';
+/**
+ * Codex CLI provider — reuses the user's ChatGPT subscription login.
+ *
+ * Deliberation runs with read-only sandbox in an isolated temp dir.
+ * The bypass-approvals flag is NEVER used here; execution capability
+ * belongs to the executor role, which is a separate construction.
+ */
+import { CliProviderBase, type CliProviderOptions } from './base.js';
 
 export class CodexCliProvider extends CliProviderBase {
   readonly transport = 'codex-cli';
 
+  constructor(opts: CliProviderOptions & { allowWrite?: boolean }) {
+    super(opts);
+  }
+
   protected buildArgs(): string[] {
-    const args = ['exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-'];
+    // Read-only sandbox: the model can think, not act.
+    const args = ['exec', '--json', '-s', 'read-only', '-'];
     if (this.model) args.push('--model', this.model);
     return args;
   }

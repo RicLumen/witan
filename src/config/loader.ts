@@ -8,8 +8,8 @@ export function defaultConfigPath(): string {
   return join(homedir(), '.witan', 'config.yaml');
 }
 
-/** Expand ${VAR} from environment. Empty string when unset. */
-function expandEnv(value: unknown): unknown {
+/** Expand ${VAR} from environment. Empty string when unset. Exported for testing. */
+export function expandEnv(value: unknown): unknown {
   if (typeof value === 'string') {
     return value.replace(/\$\{(\w+)\}/g, (_, name) => process.env[name] || '');
   }
@@ -20,26 +20,66 @@ function expandEnv(value: unknown): unknown {
   return value;
 }
 
-export function loadConfig(path = defaultConfigPath()): WitanConfig {
-  if (!existsSync(path)) return structuredClone(DEFAULT_CONFIG);
-  const raw = parse(readFileSync(path, 'utf-8'));
-  const expanded = expandEnv(raw) as WitanConfig;
-  return { ...structuredClone(DEFAULT_CONFIG), ...expanded };
+export function loadConfig(explicitPath?: string): WitanConfig {
+  const path = explicitPath ?? defaultConfigPath();
+  // An explicitly given path must exist (R14). Only the default path may
+  // fall back to built-in defaults.
+  if (explicitPath && !existsSync(path)) {
+    throw new Error(`Config file not found: ${path}`);
+  }
+  let raw: unknown = {};
+  if (existsSync(path)) {
+    raw = parse(readFileSync(path, 'utf-8'));
+  }
+  // Always expand env, including the built-in default (R13).
+  const expanded = expandEnv({ ...structuredClone(DEFAULT_CONFIG), ...(raw as object) }) as WitanConfig;
+  return expanded;
 }
 
-/** Validate role assignments reference real participants. Throws on error. */
-export function validateConfig(config: WitanConfig): string[] {
-  const warnings: string[] = [];
-  const ids = new Set(Object.keys(config.participants));
+/**
+ * Validate role assignments and protocol preconditions BEFORE any model
+ * call (R15). Throws on error.
+ */
+export function validateConfig(config: WitanConfig): void {
+  if (!config || typeof config !== 'object') throw new Error('Config is empty or invalid');
+  const participants = config.participants ?? {};
+  const ids = Object.keys(participants);
+  if (ids.length === 0) throw new Error('No participants configured');
+
+  const roles = config.roles;
+  if (!roles) throw new Error('Missing roles section');
   const check = (role: string, id: string) => {
-    if (!ids.has(id)) throw new Error(`Role "${role}" references unknown participant "${id}"`);
+    if (!ids.includes(id)) throw new Error(`Role "${role}" references unknown participant "${id}"`);
   };
-  for (const d of config.roles.deliberators) check('deliberators', d);
-  check('decider', config.roles.decider);
-  check('summarizer', config.roles.summarizer);
-  check('verifier', config.roles.verifier);
-  if (config.roles.deliberators.length === 0) {
+  if (!Array.isArray(roles.deliberators) || roles.deliberators.length === 0) {
     throw new Error('At least one deliberator is required');
   }
-  return warnings;
+  // Duplicate deliberator IDs would corrupt per-participant state (R15).
+  const dupes = roles.deliberators.filter((d, i) => roles.deliberators.indexOf(d) !== i);
+  if (dupes.length > 0) throw new Error(`Duplicate deliberator IDs: ${[...new Set(dupes)].join(', ')}`);
+  for (const d of roles.deliberators) check('deliberators', d);
+  check('decider', roles.decider);
+  check('summarizer', roles.summarizer);
+  check('verifier', roles.verifier);
+
+  // Rounds: bounded positive integer.
+  const maxRounds = config.deliberation?.max_rounds ?? 3;
+  if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) {
+    throw new Error(`deliberation.max_rounds must be an integer 1..10, got ${maxRounds}`);
+  }
+
+  // Quota hints must be sane numbers when present.
+  for (const [id, p] of Object.entries(participants)) {
+    if (p.quota) {
+      for (const k of ['rpm', 'rpd'] as const) {
+        const v = p.quota[k];
+        if (v !== undefined && (!Number.isFinite(v) || (v as number) <= 0)) {
+          throw new Error(`Participant "${id}": quota.${k} must be a positive number, got ${v}`);
+        }
+      }
+    }
+    if (!p.transport || typeof p.transport !== 'string') {
+      throw new Error(`Participant "${id}": missing transport`);
+    }
+  }
 }
