@@ -46,6 +46,8 @@ import {
   type VerificationResult,
 } from './output.js';
 
+export type { DeliberationResult };
+
 export interface DeliberationOptions {
   onEvent?: (event: string) => void;
   /** Override provider creation (testing, custom transports). */

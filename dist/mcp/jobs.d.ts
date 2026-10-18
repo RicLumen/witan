@@ -1,0 +1,97 @@
+import type { WitanConfig } from '../config/types.js';
+import { type DeliberationResult } from '../deliberation/protocol.js';
+export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
+export interface Job {
+    id: string;
+    status: JobStatus;
+    startedAt: string;
+    finishedAt?: string;
+    progress: string[];
+    result?: DeliberationResult;
+    error?: string;
+}
+export interface DeliberateArgs {
+    question: string;
+    context?: string;
+    constraints?: string[];
+    candidates?: {
+        label: string;
+        description?: string;
+    }[];
+    effort?: 'quick' | 'standard' | 'deep';
+    max_duration_ms?: number;
+}
+export declare class JobManager {
+    private readonly getConfig;
+    private jobs;
+    constructor(getConfig: () => WitanConfig);
+    start(args: DeliberateArgs): Job;
+    get(id: string): Job | undefined;
+    private run;
+}
+/** Fixed return shape — hosts parse this, not our internals. */
+export declare function jobToResult(job: Job): Record<string, unknown>;
+export declare const DELIBERATE_TOOL: {
+    name: string;
+    description: string;
+    inputSchema: {
+        type: string;
+        properties: {
+            question: {
+                type: string;
+                description: string;
+            };
+            context: {
+                type: string;
+                description: string;
+            };
+            constraints: {
+                type: string;
+                items: {
+                    type: string;
+                };
+                description: string;
+            };
+            candidates: {
+                type: string;
+                items: {
+                    type: string;
+                    properties: {
+                        label: {
+                            type: string;
+                        };
+                        description: {
+                            type: string;
+                        };
+                    };
+                    required: string[];
+                };
+                description: string;
+            };
+            effort: {
+                type: string;
+                enum: string[];
+                description: string;
+            };
+            max_duration_ms: {
+                type: string;
+                description: string;
+            };
+        };
+        required: string[];
+    };
+};
+export declare const DELIBERATION_STATUS_TOOL: {
+    name: string;
+    description: string;
+    inputSchema: {
+        type: string;
+        properties: {
+            job_id: {
+                type: string;
+                description: string;
+            };
+        };
+        required: string[];
+    };
+};

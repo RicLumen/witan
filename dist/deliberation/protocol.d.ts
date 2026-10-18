@@ -24,6 +24,7 @@ import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
 import { QuotaScheduler } from './scheduler.js';
 import { type DeliberationResult } from './output.js';
+export type { DeliberationResult };
 export interface DeliberationOptions {
     onEvent?: (event: string) => void;
     /** Override provider creation (testing, custom transports). */

@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
+import type { DeliberateArgs } from './mcp/jobs.js';
 import { stringify } from 'yaml';
 
 const program = new Command();
@@ -104,6 +105,41 @@ program
       console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
       console.log(`      ${r.status.detail ?? r.status.reason ?? ''}`);
     }
+  });
+
+program
+  .command('mcp')
+  .description('Start the MCP server over stdio (deliberate / deliberation_status tools)')
+  .option('-c, --config <path>', 'config file path')
+  .action(async (opts) => {
+    const { runMcpServer } = await import('./mcp/server.js');
+    const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
+    const configPath = opts.config as string | undefined;
+    const manager = new JobManager(() => loadConfig(configPath));
+    // Validate early so a broken config fails fast instead of per-job.
+    validateConfig(loadConfig(configPath));
+    runMcpServer({
+      name: 'witan',
+      version: '0.1.0',
+      tools: [
+        {
+          definition: DELIBERATE_TOOL,
+          handler: async (args) => {
+            const job = manager.start(args as unknown as DeliberateArgs);
+            return { job_id: job.id, status: job.status, hint: 'poll deliberation_status with this job_id' };
+          },
+        },
+        {
+          definition: DELIBERATION_STATUS_TOOL,
+          handler: async (args) => {
+            const job = manager.get(String(args.job_id ?? ''));
+            if (!job) throw new Error(`Unknown job_id: ${args.job_id}`);
+            return jobToResult(job);
+          },
+        },
+      ],
+      onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
+    });
   });
 
 function renderReport(result: Awaited<ReturnType<typeof deliberate>>): string {
