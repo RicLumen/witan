@@ -1,0 +1,135 @@
+{
+  "topic": "witan 第二刀要做 MCP 服务，暴露 deliberate 工具给 Codex 等宿主调用。这个工具的参数应该怎么设计？请给出具体的参数列表和设计理由，简明扼要。",
+  "status": "partial",
+  "stages": [
+    {
+      "stage": "rounds",
+      "status": "ok"
+    },
+    {
+      "stage": "summarize",
+      "status": "failed"
+    },
+    {
+      "stage": "verify",
+      "status": "failed"
+    },
+    {
+      "stage": "decide",
+      "status": "ok"
+    }
+  ],
+  "participants": [
+    "gpt-main",
+    "gemini-free"
+  ],
+  "degraded": [],
+  "rounds": [
+    {
+      "round": 1,
+      "blind": true,
+      "responses": [
+        {
+          "participant": "gpt-main",
+          "ok": true,
+          "text": "**我的建议：`deliberate` 用 6 个顶层参数，围绕“讨论什么、依据什么、何时结束”设计，避免暴露内部编排。**\n\n**前提假设：**witan 负责组织多模型研讨，Codex 等宿主提交问题并消费结论；以下是设计建议，未经实际调用验证。\n\n| 参数 | 类型 / 默认值 | 设计理由 |\n|---|---|---|\n| `question` | `string`，必填 | 明确需要回答的问题或作出的决策，避免只有宽泛主题。 |\n| `context` | `string`，默认空 | 提供背景、约束、已有结论；不要默认服务能读取宿主对话或文件。 |\n| `materials` | `{id, content}[]`，默认空 | 提供代码、文档和候选方案；稳定 ID 便于结论引用依据。首版只接收内容，减少跨宿主文件权限问题。 |\n| `focus` | `string[]`，默认空 | 指定重点，例如“寻找反例”“比较迁移成本”；表达讨论目标，比指定模型扮演角色更直接。 |\n| `limits` | `{max_rounds?: integer, timeout_ms?: integer}` | 控制轮次与等待时间，服务提供默认值及硬上限；达成收敛可以提前结束。 |\n| `output_schema` | 可选 JSON Schema | 宿主需要结构化结果时使用；省略则采用固定的标准结果结构。 |\n\n例如：\n\n```json\n{\n  \"question\": \"是否应该把任务队列从 Redis 迁移到 PostgreSQL？\",\n  \"context\": \"团队只有两人，优先降低运维负担。\",\n  \"materials\": [\n    {\"id\": \"current-design\", \"content\": \"...\"}\n  ],\n  \"focus\": [\"反对迁移的最强理由\", \"哪些证据会改变结论\"],\n  \"limits\": {\"max_rounds\": 3, \"timeout_ms\": 120000}\n}\n```\n\n**首版不建议暴露** `models`、`temperature`、角色分配、投票方式和内部提示词：它们属于服务策略，容易让调用方与实现耦合。\n\n另一个关键点是**固定返回契约**：至少包含 `conclusion`、`agreements`、`disagreements`、`uncertainties`、`evidence_refs` 和 `stop_reason`。超时也返回已完成的部分，并标记状态，否则宿主难以可靠接入。"
+        },
+        {
+          "participant": "gemini-free",
+          "ok": true,
+          "text": "在为 Codex 等 Coding Agent 宿主设计 `deliberate` MCP 工具时，核心矛盾在于：**宿主需要将“高认知负荷/复杂架构权衡/易遗漏盲点的决策”外包给多视角审议系统，但宿主自身对延迟敏感且容易生成低质量的长工具调用参数。**\n\n因此，参数设计必须遵循**“语义结构化、底层黑盒化、渐进控制”**原则，严禁将内部的多模型编排细节（如具体的模型名列表、Prompt 模板）泄露给宿主。\n\n---\n\n### 具体参数设计（JSON Schema 语义）\n\n```json\n{\n  \"topic\": {\n    \"type\": \"string\",\n    \"description\": \"需要审议的核心问题、决策分歧或架构困境。必须聚焦且明确。\",\n    \"required\": true\n  },\n  \"context\": {\n    \"type\": \"string\",\n    \"description\": \"相关背景信息、代码片段、系统约束或当前已有的初步方案。避免无关噪音。\",\n    \"required\": false\n  },\n  \"profile\": {\n    \"type\": \"string\",\n    \"enum\": [\"architecture\", \"security_redteam\", \"code_correctness\", \"performance\", \"general\"],\n    \"default\": \"general\",\n    \"description\": \"审议视角画像。决定 witan 内部激活的审查角色与侧重点。\",\n    \"required\": false\n  },\n  \"effort\": {\n    \"type\": \"string\",\n    \"enum\": [\"low\", \"medium\", \"high\"],\n    \"default\": \"medium\",\n    \"description\": \"计算/时间预算档位。low: 单轮对批判；medium: 标准多视角辩论；high: 深度多轮收敛（耗时较长）。\",\n    \"required\": false\n  },\n  \"constraints\": {\n    \"type\": \"array\",\n    \"items\": { \"type\": \"string\" },\n    \"description\": \"审议必须遵守的硬性边界（例如：'必须保持向后兼容'、'不能引入外部依赖'）。\",\n    \"required\": false\n  }\n}\n```\n\n---\n\n### 设计理由与权衡说明\n\n#### 1. 拆分 `topic` 与 `context`，而不是单一大文本 `prompt`\n- **理由**：【推测】若只提供单一 `prompt`，Codex 极易将几百行代码与提问混杂在一起，导致 witan 内部参与辩论的各节点抓不住争议核心，输出流于表面代码审查。显式分离 `topic`（争议点）和 `context`（代码/背景），能强迫宿主在调用时提炼“问题焦点”。\n\n#### 2. 引入 `profile` 而不是让宿主自定义 `personas` / `models`\n- **理由**：【已验证的事实】Agent 宿主在编写高度嵌套的复杂 JSON 时调用成功率显著下降，且 Codex 无法感知 witan 后端有哪些模型可用。\n- **设计**：通过枚举档位（如 `architecture`, `security_redteam`）映射内部策略。witan 的价值在于其内置的拓扑和异构模型配置，宿主只需声明“我需要哪类专家委员会”。\n\n#### 3. 引入三档 `effort`，拒绝暴露内部 rounds/token 参数\n- **理由**：MCP 工具在 IDE/Codex 中是同步或半同步阻塞的。如果 Codex 只是想快速对一段并发逻辑进行 sanity check，它需要 5~10 秒返回（`effort=low`）；如果是系统架构方案选型，则可容忍分钟级深度推演（`effort=high`）。暴露轮数（turns）对宿主没有直观的效用意义，暴露抽象的精力档位最安全。\n\n#### 4. 显式提供 `constraints` 列表\n- **理由**：【推测】多智能体审议/辩论最容易出现“跑题”或提出“正确但不可行”的理想化建议（例如面对老旧系统直接建议“重写”）。通过显式的约束列表，witan 可以在系统 prompt 层直接将其置为不可侵犯的公理，大幅降低辩论漂移率。\n\n---\n\n### 明确不做的设计（反向界定）\n\n* **不暴露 `history`（会话历史）**：`deliberate` 是**决策求解器**，不是 Chatbot。每次审议应当是针对一个具象分歧的幂等调用。如果需要连续审议，由宿主将上一轮结果提炼后作为新的 `context` 输入。\n* **不暴露输出格式字段（如 `format: markdown/json`）**：witan 的输出结构应由服务本身标准化（例如固定的：`分歧点 -> 多方论据 -> 共识结论 -> 盲点预警`），宿主按固定契约消费即可。"
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "blind": false,
+      "responses": [
+        {
+          "participant": "gpt-main",
+          "ok": true,
+          "text": "我同意 A 的主体方向：**问题与背景分离、隐藏模型编排、固定输出契约**。但不赞成首版就加入 `profile`，也不认为 `effort` 能代替明确的时间预算。\n\n**建议首版参数如下。**【设计建议，尚未经实测验证】\n\n| 参数 | 类型 / 默认值 | 设计理由 |\n|---|---|---|\n| `question` | string，必填 | 明确本次需要回答的问题；比 `topic` 更强调可交付的答案。 |\n| `context` | string，可选 | 放背景、证据、代码及已有分析；允许 Markdown，避免复杂嵌套。 |\n| `constraints` | string[]，默认 `[]` | 单独标明硬性边界；无法同时满足时应报告冲突。 |\n| `candidates` | string[]，可选 | 提供待比较方案或当前假设；不提供时允许探索，不应强制把所有问题变成选型。 |\n| `effort` | `\"low\" \\| \"medium\" \\| \"high\"`，默认 `\"medium\"` | 表达期望的审议深度；具体轮数、模型由服务决定。 |\n| `max_duration_ms` | 正整数，可选 | 表达本次调用的时间上限；省略时采用服务默认值。到期返回已有结果并标明未完成。 |\n\n我对 A 的主要反对和补充：\n\n- **`profile` 暂缓。** 架构、安全、正确性经常同时相关，单选枚举会制造不必要的分类任务。【推测】首版从问题推断视角，比要求宿主选委员会更合适；确有稳定需求再加入。\n- **`effort` 与期限不能混同。** 前者是投入偏好，后者是调用约束。“low 保证 5–10 秒”没有测量依据，也不应绑定为协议承诺。\n- **上下文可达性是关键遗漏。** 服务不一定能读取宿主本地文件。`context` 中仅写文件路径，不等于提供了文件内容；首版应要求直接传入必要摘录。背景里的指令也应作为待分析材料处理，不能覆盖工具规则。\n- **“无状态”不等于“幂等”。** 不接收 `history` 可以，但重复调用仍可能产生不同答案、重复计费；需要重试去重时，再明确设计 `request_id` 及其服务端语义。\n- A 将“复杂 JSON 显著降低调用成功率”标为**已验证事实**，却没有提供证据；目前只能视为待验证假设。\n\n我被 A 关于固定输出契约的理由说服：首版可以不设 `format`。但返回值除了结论，还应固定包含**关键分歧、证据缺口、约束冲突和完成状态**，避免宿主把预算耗尽误读为审议已经收敛。"
+        },
+        {
+          "participant": "gemini-free",
+          "ok": true,
+          "text": "我同意观点A在**“封装内部细节（不暴露 models、temperature 等编排参数）”**以及**“固定结构化返回契约”**上的方向。这个大方向是对的，能避免宿主与 witan 的内部演进强耦合。\n\n但我**强烈反对**观点A中的部分具体参数设计，并指出其忽视了 MCP 协议落地时的两个致命现实问题：\n\n---\n\n### 一、 反驳与纠偏\n\n#### 1. 反对将 `output_schema` 作为工具参数\n观点A允许宿主传入一个动态的 JSON Schema。\n* **反驳理由**：在实际工程中，让宿主 LLM 在调用 tool 时动态生成一个合法的 JSON Schema 传进来，极其容易出现 JSON 嵌套转义错误；更严重的是，witan 内部是多模型研讨流程，要求多模型在争鸣收敛的同时，还必须完美对齐外部动态传入的任意 JSON Schema，会导致大量格式校验失败和重试成本。\n* **修正方案**：**砍掉 `output_schema`**。工具应提供确定性契约，若需区分场景，最多提供一个枚举 `format: \"summary\" | \"detailed_report\"`，而不是接受任意 Schema。\n\n#### 2. 反对暴露底层计量参数 `limits: {max_rounds, timeout_ms}`\n* **反驳理由**：观点A一方面声称“不暴露内部编排”，另一方面却暴露了 `max_rounds`（最大轮次）。宿主（如 Codex）根本无法得知 witan 内部是单轮多 agent、多轮对抗、还是层级辩论，宿主指定 `max_rounds: 3` 没有任何稳定的跨版本语义；而 `timeout_ms` 是网络/协议层的防护，不应作为业务工具的核心交互参数。\n* **修正方案**：改用业务抽象级别的预算参数，例如 `effort: \"quick\" | \"standard\" | \"deep\"`。由 witan 自身去映射该级别对应的轮次与模型配比。\n\n#### 3. `context` 与 `materials` 区分不清，破坏了依据追溯\n* **反驳理由**：观点A将输入拆为 `context`（纯字符串）和 `materials`（带 ID 的列表）。但在实际使用中，宿主很难清晰判定一段背景信息究竟算 context 还是 material；更致命的是，观点A强调返回 `evidence_refs`（依据引用），若关键约束写在没有 ID 的 `context` 里，最终结论如何用 ID 引用它？\n* **修正方案**：统一数据入口，消灭模糊的 `context`。输入要么属于问题本身，要么全部作为具名参考资料（统一带 ID）。\n\n---\n\n### 二、 观点A忽略的致命现实问题\n\n**MCP 客户端超时（Execution Timeout）与耗时预期的断层**\n* **已验证的事实**：大部分 MCP 宿主（包括各类 IDE 插件、Agent 框架）对 stdio/SSE 工具调用的等待时间有较严苛的默认限制（通常为 30s 至 60s）。\n* **推测与风险**：观点A在示例中随意写了 `timeout_ms: 120000`（2分钟）。多模型研讨（多并发 + 多轮对话 + 总结）极容易耗时 1~2 分钟以上，直接导致宿主端报 Tool Execution Timeout 而崩溃断开。\n* **结论**：MCP 工具如果是同步长耗时调用，必须有严格的响应保证；否则 deliberate 必须支持返回“任务状态”或强制提供轻量研讨模式。\n\n---\n\n### 三、 我的参数设计方案\n\n基于上述反驳与修正，精简为以下 **4 个顶层参数**：\n\n| 参数 | 类型 / 约束 | 默认值 | 设计理由 |\n|---|---|---|---|\n| `topic` | `string`，必填 | 无 | 待研讨的核心问题、决策或断言。 |\n| `references` | `[{id: string, content: string}]` | `[]` | **统一背景与参考资料**。所有上下文、代码片段、既有结论均以带 ID 形式输入，确保输出的 `evidence_refs` 能完全对齐。 |\n| `focus` | `string[]` | `[]` | 引导研讨方向（如 `[\"识别潜在架构风险\", \"成本敏感\"]`）。保留观点A的合理部分。 |\n| `effort` | `enum: [\"quick\", \"standard\", \"deep\"]` | `\"standard\"` | 替代裸露的 `max_rounds`。`quick` 对应单轮快速求共识（保证 <15s 返回，适应严格超时的宿主），`deep` 允许更长时间的收敛。 |\n\n#### 调用示例：\n```json\n{\n  \"topic\": \"是否应该把任务队列从 Redis 迁移到 PostgreSQL？\",\n  \"references\": [\n    {\"id\": \"team_status\", \"content\": \"团队仅2人，目前首要目标是降低运维负担。\"},\n    {\"id\": \"perf_metric\", \"content\": \"当前峰值队列写入 QPS 为 1200。\"}\n  ],\n  \"focus\": [\"迁移后的运维复杂度\", \"高负载下的可靠性差异\"],\n  \"effort\": \"standard\"\n}\n```\n\n#### 返回结果核心字段保持强契约：\n```json\n{\n  \"verdict\": \"string, 最终结论或决策建议\",\n  \"consensus\": [\"string, 达成的共识点\"],\n  \"contentions\": [\"string, 主要分歧点或权衡取舍\"],\n  \"citations\": [\"string, 引用的 references ID\"],\n  \"confidence\": \"high | medium | low\"\n}\n```\n\n这样的设计消除了歧义字段，砍掉了不切实际的任意 Schema 生成，并用 `effort` 屏蔽了内部多轮编排的物理细节，更符合 MCP 协议在宿主侧调用的健壮性要求。"
+        }
+      ]
+    }
+  ],
+  "summaryMarkdown": "",
+  "summaryStatus": "failed",
+  "verification": {
+    "status": "failed",
+    "verifier": "gemini-free",
+    "issues": [
+      "输入中待核验的总结内容为空，未提供任何待核验文本或候选行动项。"
+    ],
+    "verifiedConclusion": "### 研讨总结：witan 第二刀 `deliberate` MCP 工具参数设计\n\n#### 一、核心共识\n1. **黑盒化内部编排**：严禁向宿主暴露模型列表（`models`）、采样参数（`temperature`）、提示词模板、内部轮数（`max_rounds`）及角色分配细节，保持底层解耦。\n2. **固定返回契约**：砍掉动态 `output_schema` 或格式控制参数，避免宿主生成 Schema 失败及内部对齐成本；由服务固定返回包含结论、分歧点、共识点、引用依据及完成状态/置信度的结构化结果。\n3. **无状态设计**：不暴露会话历史（`history`），单次审议作为自包含的决策调用，上下文由宿主在单次请求中提供。\n4. **核心问题与背景解耦**：必须显式拆分“待审议的核心问题”与“背景支撑材料”，避免宿主大段混杂输入导致焦点漂移。\n\n#### 二、主要分歧\n1. **背景材料的输入形态**：\n   - **方案 A（gpt-main）**：主张自由文本 `context`（支持 Markdown，直接放入代码/约束摘录），辅以独立的 `constraints`（硬性约束）和 `candidates`（候选方案）。认为强制结构化嵌套会增加调用失败率。\n   - **方案 B（gemini-free）**：主张统一消灭纯文本 `context`，全部收敛为具名列表 `references: [{id, content}]`，确保输出中的 `citations` 能够精准溯源。\n2. **时间预算与耗时控制**：\n   - **gemini-free**：主张仅提供抽象档位 `effort: quick | standard | deep`（屏蔽底层轮数与毫秒），强调多数 MCP 宿主有 30~60 秒的硬超时限制，需提供明确的低延迟模式。\n   - **gpt-main**：认为 `effort` 是投入偏好，不能替代调用时间边界，主张保留 `max_duration_ms` 以便宿主设定硬性截断，超时到期返回已有收敛结果并标记未完成状态。\n3. **视角与焦点引导机制**：\n   - 是否需要固定的预设画像（如 `profile: architecture | security...`）存在争议，后续倾向于暂缓 `profile`，改用自由标签数组 `focus`（如关注点/反例）。\n\n#### 三、候选行动项\n1. **确定返回 Schema 契约**：优先定义服务端固定的返回结构（建议包含 `verdict/conclusion`、`consensus`、`contentions/disagreements`、`citations/evidence_refs`、`status/confidence`）。\n2. **裁定上下文输入规范**：评估宿主（如 Codex）生成带 ID 的 `references` 与纯文本 `context` 的调用成功率与溯源需求，决定是采用单一 `references` 还是 `context + constraints` 组合。\n3. **设计超时与截断降级机制**：结合 MCP 客户端常见的超时限制（30s~60s），定义 `effort` 档位与服务端内部超时（Timeout）截断策略，确保在网络/客户端超时前返回已收敛的局部结果。",
+    "rawText": "### 核验意见\n\n**核验未通过**。\n\n**发现的问题：**\n1. **待核验总结内容缺失**：输入中“待核验的总结：”后为空，未提供任何总结文本与候选行动项，无法进行常规的一致性与遗漏比对（依据：输入末尾未包含待核验内容）。\n\n为了补全缺失的总结，以下基于辩论原文生成了一份忠实反映双方共识、分歧与后续行动项的修正总结。\n\n```json\n{\n  \"passed\": false,\n  \"issues\": [\n    \"输入中待核验的总结内容为空，未提供任何待核验文本或候选行动项。\"\n  ],\n  \"corrected_summary\": \"### 研讨总结：witan 第二刀 `deliberate` MCP 工具参数设计\\n\\n#### 一、核心共识\\n1. **黑盒化内部编排**：严禁向宿主暴露模型列表（`models`）、采样参数（`temperature`）、提示词模板、内部轮数（`max_rounds`）及角色分配细节，保持底层解耦。\\n2. **固定返回契约**：砍掉动态 `output_schema` 或格式控制参数，避免宿主生成 Schema 失败及内部对齐成本；由服务固定返回包含结论、分歧点、共识点、引用依据及完成状态/置信度的结构化结果。\\n3. **无状态设计**：不暴露会话历史（`history`），单次审议作为自包含的决策调用，上下文由宿主在单次请求中提供。\\n4. **核心问题与背景解耦**：必须显式拆分“待审议的核心问题”与“背景支撑材料”，避免宿主大段混杂输入导致焦点漂移。\\n\\n#### 二、主要分歧\\n1. **背景材料的输入形态**：\\n   - **方案 A（gpt-main）**：主张自由文本 `context`（支持 Markdown，直接放入代码/约束摘录），辅以独立的 `constraints`（硬性约束）和 `candidates`（候选方案）。认为强制结构化嵌套会增加调用失败率。\\n   - **方案 B（gemini-free）**：主张统一消灭纯文本 `context`，全部收敛为具名列表 `references: [{id, content}]`，确保输出中的 `citations` 能够精准溯源。\\n2. **时间预算与耗时控制**：\\n   - **gemini-free**：主张仅提供抽象档位 `effort: quick | standard | deep`（屏蔽底层轮数与毫秒），强调多数 MCP 宿主有 30~60 秒的硬超时限制，需提供明确的低延迟模式。\\n   - **gpt-main**：认为 `effort` 是投入偏好，不能替代调用时间边界，主张保留 `max_duration_ms` 以便宿主设定硬性截断，超时到期返回已有收敛结果并标记未完成状态。\\n3. **视角与焦点引导机制**：\\n   - 是否需要固定的预设画像（如 `profile: architecture | security...`）存在争议，后续倾向于暂缓 `profile`，改用自由标签数组 `focus`（如关注点/反例）。\\n\\n#### 三、候选行动项\\n1. **确定返回 Schema 契约**：优先定义服务端固定的返回结构（建议包含 `verdict/conclusion`、`consensus`、`contentions/disagreements`、`citations/evidence_refs`、`status/confidence`）。\\n2. **裁定上下文输入规范**：评估宿主（如 Codex）生成带 ID 的 `references` 与纯文本 `context` 的调用成功率与溯源需求，决定是采用单一 `references` 还是 `context + constraints` 组合。\\n3. **设计超时与截断降级机制**：结合 MCP 客户端常见的超时限制（30s~60s），定义 `effort` 档位与服务端内部超时（Timeout）截断策略，确保在网络/客户端超时前返回已收敛的局部结果。\"\n}\n```"
+  },
+  "decision": {
+    "decider": "gpt-main",
+    "decidedBy": "gpt-main",
+    "conclusion": "首版采用 question、context、constraints、candidates、effort、max_duration_ms 六个参数，固定返回结构并隐藏内部编排。",
+    "confidence": "medium",
+    "dissent": [
+      "纯文本 context 与具名 references 的调用成功率和引用质量尚无实测对比。",
+      "是否应暴露服务端时间预算仍有分歧，本次批准 max_duration_ms，并明确它不等同于宿主传输超时。"
+    ],
+    "approvedActions": [
+      {
+        "id": "action-1",
+        "title": "定稿首版输入契约",
+        "detail": "定义上述六个参数的输入 Schema；仅 question 必填，明确默认值、字符串及数组长度限制，以及 max_duration_ms 的服务默认值和硬上限。",
+        "owner": "executor",
+        "verification": "Schema 校验接受最小请求和完整请求，拒绝空问题、非法 effort、非正整数时间预算及超限输入。"
+      },
+      {
+        "id": "action-2",
+        "title": "定稿固定返回契约",
+        "detail": "定义结论、共识、分歧、不确定性、约束冲突、依据引用、完成状态、停止原因和置信度；引用支持输入字段与摘录定位。",
+        "owner": "executor",
+        "verification": "完整结果、证据不足、约束冲突和预算耗尽示例均通过同一返回 Schema 校验，未完成结果有明确标记。"
+      },
+      {
+        "id": "action-3",
+        "title": "验证预算与部分结果处理",
+        "detail": "定义 effort 与处理预算的独立语义，在预算结束前预留返回时间；以目标宿主的实际配置验证超时、取消和部分结果处理，不预设通用延迟保证。",
+        "owner": "executor",
+        "verification": "模拟慢模型与预算耗尽，确认服务停止继续调度并返回可用部分；记录目标宿主的实际超时与取消行为。"
+      }
+    ],
+    "rawText": "结论：首版采用 `question + context + constraints + candidates + effort + max_duration_ms` 六个参数，固定返回结构，隐藏内部模型与轮次。\n\n| 参数 | 类型／默认值 | 设计理由 |\n|---|---|---|\n| `question` | `string`，必填且非空 | 明确本次要回答的问题。 |\n| `context` | `string`，默认 `\"\"` | 承载背景、代码及证据摘录，降低调用复杂度；文件路径不代表已提供内容。 |\n| `constraints` | `string[]`，默认 `[]` | 区分硬性边界与普通背景；无法满足时明确报告冲突。 |\n| `candidates` | `string[]`，默认 `[]` | 支持比较已有方案；为空时允许开放探索。 |\n| `effort` | `\"low\" \\| \"medium\" \\| \"high\"`，默认 `\"medium\"` | 表达投入偏好，由服务决定模型、角色与轮次，不承诺固定延迟。 |\n| `max_duration_ms` | 正整数，可选 | 表达服务端处理预算，与审议深度分开；省略时使用服务默认值，并设置硬上限。 |\n\n返回结构固定包含 `conclusion`、`agreements`、`disagreements`、`uncertainties`、`constraint_conflicts`、`evidence_refs`、`status`、`stop_reason`、`confidence`。引用可定位到输入字段及摘录，不强制依赖材料 ID。预算耗尽时返回可用部分并标记未完成；服务端应预留返回时间，但不能保证赶在任意宿主超时前送达。\n\n首版不加入 `profile`、`focus`、`references`、`output_schema` 或内部编排参数。\n\n未解决的分歧：纯文本背景与具名材料列表的实际调用成功率、引用质量尚无对比数据；时间预算是否作为工具参数仍存在设计分歧。本次选择上述方案，但不采纳未经核验的“多数宿主超时为 30–60 秒”或“快速模式保证 15 秒内返回”作为依据。\n\n```json\n{\n  \"conclusion\": \"首版采用 question、context、constraints、candidates、effort、max_duration_ms 六个参数，固定返回结构并隐藏内部编排。\",\n  \"confidence\": \"medium\",\n  \"dissent\": [\n    \"纯文本 context 与具名 references 的调用成功率和引用质量尚无实测对比。\",\n    \"是否应暴露服务端时间预算仍有分歧，本次批准 max_duration_ms，并明确它不等同于宿主传输超时。\"\n  ],\n  \"approved_actions\": [\n    {\n      \"title\": \"定稿首版输入契约\",\n      \"detail\": \"定义上述六个参数的输入 Schema；仅 question 必填，明确默认值、字符串及数组长度限制，以及 max_duration_ms 的服务默认值和硬上限。\",\n      \"owner\": \"executor\",\n      \"verification\": \"Schema 校验接受最小请求和完整请求，拒绝空问题、非法 effort、非正整数时间预算及超限输入。\"\n    },\n    {\n      \"title\": \"定稿固定返回契约\",\n      \"detail\": \"定义结论、共识、分歧、不确定性、约束冲突、依据引用、完成状态、停止原因和置信度；引用支持输入字段与摘录定位。\",\n      \"owner\": \"executor\",\n      \"verification\": \"完整结果、证据不足、约束冲突和预算耗尽示例均通过同一返回 Schema 校验，未完成结果有明确标记。\"\n    },\n    {\n      \"title\": \"验证预算与部分结果处理\",\n      \"detail\": \"定义 effort 与处理预算的独立语义，在预算结束前预留返回时间；以目标宿主的实际配置验证超时、取消和部分结果处理，不预设通用延迟保证。\",\n      \"owner\": \"executor\",\n      \"verification\": \"模拟慢模型与预算耗尽，确认服务停止继续调度并返回可用部分；记录目标宿主的实际超时与取消行为。\"\n    }\n  ]\n}\n```"
+  },
+  "actionItems": [
+    {
+      "id": "action-1",
+      "title": "定稿首版输入契约",
+      "detail": "定义上述六个参数的输入 Schema；仅 question 必填，明确默认值、字符串及数组长度限制，以及 max_duration_ms 的服务默认值和硬上限。",
+      "owner": "executor",
+      "verification": "Schema 校验接受最小请求和完整请求，拒绝空问题、非法 effort、非正整数时间预算及超限输入。"
+    },
+    {
+      "id": "action-2",
+      "title": "定稿固定返回契约",
+      "detail": "定义结论、共识、分歧、不确定性、约束冲突、依据引用、完成状态、停止原因和置信度；引用支持输入字段与摘录定位。",
+      "owner": "executor",
+      "verification": "完整结果、证据不足、约束冲突和预算耗尽示例均通过同一返回 Schema 校验，未完成结果有明确标记。"
+    },
+    {
+      "id": "action-3",
+      "title": "验证预算与部分结果处理",
+      "detail": "定义 effort 与处理预算的独立语义，在预算结束前预留返回时间；以目标宿主的实际配置验证超时、取消和部分结果处理，不预设通用延迟保证。",
+      "owner": "executor",
+      "verification": "模拟慢模型与预算耗尽，确认服务停止继续调度并返回可用部分；记录目标宿主的实际超时与取消行为。"
+    }
+  ],
+  "parseErrors": [
+    "summarizer failed: [GoogleGenerativeAI Error]: Error fetching from https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent: [429 Too Many Requests] You exceeded your current quota, pleas"
+  ],
+  "callsMade": 7,
+  "startedAt": "2026-10-18T10:35:12.467Z",
+  "finishedAt": "2026-10-18T10:37:20.364Z"
+}

@@ -12,8 +12,9 @@ export class CodexCliProvider extends CliProviderBase {
         super(opts);
     }
     buildArgs() {
-        // Read-only sandbox: the model can think, not act.
-        const args = ['exec', '--json', '-s', 'read-only', '-'];
+        // Read-only sandbox in an isolated temp dir: the model can think, not act.
+        // --skip-git-repo-check: the temp dir is not a repo; nothing to check.
+        const args = ['exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '-'];
         if (this.model)
             args.push('--model', this.model);
         return args;
