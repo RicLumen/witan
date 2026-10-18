@@ -50,6 +50,15 @@ describe('JobManager.validateArgs (R06)', () => {
     expect(() => JobManager.validateArgs('str')).toThrow(/must be an object/);
   });
 
+  it('validates the protocol parameter (v1|v2, default v1)', () => {
+    expect(() => JobManager.validateArgs({ question: 'q', protocol: 'v3' }))
+      .toThrow(/protocol/);
+    expect(() => JobManager.validateArgs({ question: 'q', protocol: 42 }))
+      .toThrow(/protocol/);
+    expect(JobManager.validateArgs({ question: 'q' }).protocol).toBe('v1');
+    expect(JobManager.validateArgs({ question: 'q', protocol: 'v2' }).protocol).toBe('v2');
+  });
+
   it('accepts valid args with defaults', () => {
     const a = JobManager.validateArgs({ question: ' q ' });
     expect(a.question).toBe('q');

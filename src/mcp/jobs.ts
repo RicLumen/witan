@@ -39,6 +39,8 @@ export interface DeliberateArgs {
   candidates?: { label: string; description?: string }[];
   effort?: 'quick' | 'standard' | 'deep';
   max_duration_ms?: number;
+  /** Deliberation protocol: 'v1' (default) or 'v2' (consensus protocol). */
+  protocol?: 'v1' | 'v2';
 }
 
 const EFFORT_ROUNDS: Record<string, number> = { quick: 1, standard: 2, deep: 3 };
@@ -106,6 +108,9 @@ export class JobManager {
         err(`max_duration_ms: exceeds product cap of ${MAX_BUDGET_MS}ms`);
       }
     }
+    if (a.protocol !== undefined && a.protocol !== 'v1' && a.protocol !== 'v2') {
+      err('protocol: must be one of v1|v2');
+    }
     if (errors.length > 0) {
       throw new Error(`deliberate: invalid arguments: ${errors.join('; ')}`);
     }
@@ -116,6 +121,7 @@ export class JobManager {
       candidates: a.candidates as DeliberateArgs['candidates'],
       effort: (a.effort as DeliberateArgs['effort']) ?? 'standard',
       max_duration_ms: a.max_duration_ms as number | undefined,
+      protocol: (a.protocol as DeliberateArgs['protocol']) ?? 'v1',
     };
   }
 
@@ -171,12 +177,26 @@ export class JobManager {
       const config = this.getConfig();
       const { validateConfig } = await import('../config/loader.js');
       validateConfig(config);
+
+      const topic = buildTopic(args);
+      if (args.protocol === 'v2') {
+        const { deliberateV2, consensusToDeliberationResult } = await import('../consensus/protocol.js');
+        const v2 = await deliberateV2(topic, config, { onEvent: push });
+        clearTimeout(budgetTimer);
+        const result = consensusToDeliberationResult(v2, topic, config.roles.decider);
+        job.result = result;
+        job.finishedAt = new Date().toISOString();
+        job.status = result.status === 'completed' ? 'completed'
+          : result.status === 'blocked' ? 'blocked' : 'partial';
+        push(`finished: ${job.status} (protocol v2, consensus_level=${v2.consensus_level ?? 'none'})`);
+        return;
+      }
+
       config.deliberation = {
         ...config.deliberation,
         max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
       };
 
-      const topic = buildTopic(args);
       const result = await deliberate(topic, config, {
         onEvent: push,
         // Shared ledger: rpm/rpd enforced across jobs (R02).
@@ -283,6 +303,13 @@ export const DELIBERATE_TOOL = {
         description: 'Server-side time budget for the deliberation (default 15 min, max 1h). ' +
           'This is NOT the MCP transport timeout — if the budget expires, the job is marked ' +
           'timeout but keeps running; poll again for the real result.',
+      },
+      protocol: {
+        type: 'string',
+        enum: ['v1', 'v2'],
+        description: 'Deliberation protocol: v1 (default, debate + decider) or v2 ' +
+          '(consensus protocol: blind proposals, anonymous voting, dedup, refinement, ' +
+          'convergence, final confirmation). Default: v1.',
       },
     },
     required: ['question'],

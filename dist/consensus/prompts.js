@@ -1,0 +1,231 @@
+/**
+ * 共识协议 v2 各阶段 prompt 模板。
+ *
+ * 对应 docs/consensus-v2.md §5。所有需要模型输出 JSON 的阶段都要求
+ * ```json fenced block；host 负责校验（§10 模型产出/host 信封分离）。
+ * 每段 prompt 首行带机器可识别的阶段标记（[witan-v2:...]），便于
+ * 测试与审计定位，不影响模型理解。
+ */
+/** Phase 1 独立发言（盲）。 */
+export function PHASE1_PROMPT(topic) {
+    return `[witan-v2:phase-1-proposal]
+你是多模型合议中的一位独立审议者。请针对以下议题独立给出你的方案。
+你看不到其他审议者的发言；请只表达你自己的判断。
+
+议题：
+${topic}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中），字段如下——
+{
+  "direction": "一句话方向名（≤40字）",
+  "proposal": "方案正文（markdown，≤800字）",
+  "goal": "要达成的目标（一句话）",
+  "constraints": ["约束1", "约束2"],
+  "key_actions": ["关键动作1", "关键动作2"],
+  "numeric_conditions": ["数值条件，如：超时阈值 30s"],
+  "applies_when": "适用条件",
+  "not_applies_when": "不适用条件",
+  "confidence": "high|medium|low（你对自己方案的信心，仅作参考）",
+  "key_risks": [{"text": "风险描述", "severity": "blocker|major|minor"}],
+  "summary": "200字以内摘要（供其他审议者投票用，必须如实反映方案的约束与风险，不得隐藏不利条件）"
+}
+只输出 JSON 代码块，不要其他解释。`;
+}
+/** Phase 2 摘要盲投。materials 已匿名化；ownLabel 是投票者自己的标签（prompt 中会明确禁止投自己）。 */
+export function PHASE2_PROMPT(topic, materials, ownLabel, kTop) {
+    const blocks = materials
+        .map((m) => `--- 方案 ${m.label} ---\n摘要：${m.summary}\n关键风险：${m.keyRisks}\n适用条件：${m.appliesWhen}\n不适用条件：${m.notAppliesWhen}`)
+        .join('\n\n');
+    return `[witan-v2:phase-2-ballot]
+你是多模型合议中的一位审议者。请阅读以下匿名方案摘要并投票。
+规则（必须遵守）：
+- 方案标签是匿名的，你看不到作者是谁，也看不到其他人的投票；
+- **禁止给自己投**：标签 ${ownLabel} 是你自己的方案，不得出现在你的排名或打分中；
+- 最多选 ${kTop} 个（top-k 上限，可少不可多）。
+
+议题：
+${topic}
+
+候选方案：
+${blocks}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "ranked": ["标签", "..."],           // 按偏好排序，最多 ${kTop} 个
+  "scores": {"标签": 8},              // 整数 1..10；ranked 与 scores 必须覆盖相同候选集合，且排名顺序与分数顺序一致
+  "reasons": {"标签": "选择它的一句话理由"},  // 可选，但建议为每个选项写
+  "reason": "整票一句话理由（≤100字）"
+}
+只输出 JSON 代码块，不要其他解释。`;
+}
+/** Phase 4 主张者：产出行动草案。 */
+export function ADVOCATE_PROMPT(topic, direction, proposalText, risks) {
+    return `[witan-v2:phase-4-advocate]
+你是某合议方向的主张者。请把以下方案完善成可执行的行动草案。
+
+议题：${topic}
+方向：${direction}
+方案正文：
+${proposalText}
+
+已知风险（必须逐项给出处理意见）：
+${risks}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "direction": "${direction}",
+  "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"]}],
+  "risk_handling": [{"risk_id": "风险ID", "handling": "如何处理/缓解", "linked_actions": ["a-01"]}],
+  "residual_risks": ["处理后仍残留的风险"]
+}
+行动 ID 在本方向内唯一（a-01, a-02…）。只输出 JSON 代码块。`;
+}
+/** Phase 4 批评者：独立审查。 */
+export function CRITIC_PROMPT(topic, direction, draftActions, riskLedger, independent) {
+    return `[witan-v2:phase-4-critic]
+你是某合议方向的批评者${independent ? '（独立审查者：你并未反对该方向，请做中立审查）' : ''}。请审查以下行动草案。
+
+议题：${topic}
+方向：${direction}
+行动草案：
+${draftActions}
+
+风险台账（含既有风险的处理意见）：
+${riskLedger}
+
+任务：
+1. 逐项检查既有**阻断风险**是否被真正处理（只看字符串去重不算，必须看处理意见是否实质覆盖）；
+2. 可以提出**新的**实质性风险；如果没有新增， new_risks 返回空数组——这是合法结果，不许为了凑数编造。
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "blocking_unresolved": ["仍未解决的阻断风险ID"],
+  "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}],
+  "verdict": "pass|needs_fix"
+}
+只输出 JSON 代码块。`;
+}
+/** Phase 4 修正：主张者修订。 */
+export function FIX_PROMPT(topic, direction, criticVerdict) {
+    return `[witan-v2:phase-4-fix]
+你是某合议方向的主张者。批评者提出了以下未解决问题（这是唯一一次修正机会）：
+
+议题：${topic}
+方向：${direction}
+批评意见：
+${criticVerdict}
+
+要求：输出修订后的完整行动草案 JSON（同 advocate 格式，放在 \`\`\`json 代码块中）。
+只输出 JSON 代码块。`;
+}
+/** Phase 5 decider 选择（M>1）。 */
+export function DECIDER_SELECT_PROMPT(topic, directions, dissentEvidence) {
+    const blocks = directions
+        .map((d) => `--- 方向 ${d.id}：${d.direction}（top-1 票数 ${d.top1}，评分 ${d.score}）---\n${d.actions}`)
+        .join('\n\n');
+    return `[witan-v2:phase-5-select]
+你是合议的判定人（decider）。你的任务是收敛，不是再辩论：从以下精修方向中选择其一，
+或在确实无法裁决时明确声明。
+
+议题：${topic}
+
+候选方向：
+${blocks}
+
+异议证据（必须回应的受保护异议）：
+${dissentEvidence}
+
+规则：
+- 不许把多个方向"和稀泥"合成一个四不像；
+- 如需推翻初投的超级多数方向，仅当精修暴露了初投时不可见的新阻断风险，并书面说明新证据；
+- decision_rationale ≥50字，必须回应被否决方向的最强论点。
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "selected_direction_id": "方向ID",
+  "decision_rationale": "选择理由（≥50字，回应被否决方向最强论点）",
+  "final_action_package": {
+    "conclusion": "结论正文",
+    "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": []}],
+    "confidence": "high|medium|low"
+  },
+  "undecidable": false,
+  "undecidable_reason": "仅当无法裁决时填写"
+}
+只输出 JSON 代码块。`;
+}
+/** Phase 5 平票子步骤：decider 在平票集合内排序。 */
+export function TIEBREAK_PROMPT(topic, tiedIds) {
+    return `[witan-v2:phase-5-tiebreak]
+你是合议的判定人。以下方向在投票中完全并列（top-1 票数与评分都相同），请给出它们的顺序。
+
+议题：${topic}
+并列方向 ID（只能从中选择，不得选集合外）：${tiedIds.join(', ')}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{"ordered_ids": ["id1", "id2", ...]}
+必须恰好包含上述全部 ID，每个一次。只输出 JSON 代码块。`;
+}
+/** Phase 3 灰区裁决（批量）：pair_id -> verdict。 */
+export function GRAY_ZONE_PROMPT(pairs) {
+    const blocks = pairs
+        .map((p) => `--- PAIR ${p.pairId} ---\n方案A：\n${p.aText}\n\n方案B：\n${p.bText}`)
+        .join('\n\n');
+    return `[witan-v2:phase-3-gray]
+你是合议的判定人。请判断以下每对方案是否"实质相同"（目标、约束、执行动作、数值条件、
+阻断风险都一致才算相同；措辞相近但执行语义不同算不同）。
+
+${blocks}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "verdicts": {"${pairs[0]?.pairId ?? 'pair-1'}": "same|different|uncertain"}
+}
+对每一对都给出 same|different|uncertain。不确定时选 uncertain（我们宁可不合并）。
+只输出 JSON 代码块。`;
+}
+/** Phase 6 最终确认。 */
+export function CONFIRM_PROMPT(topic, packageText, materialHash, risks) {
+    return `[witan-v2:phase-6-confirm]
+你是多模型合议的参与者。请对以下**最终行动包**表态（这是同一版本，哈希 ${materialHash}）。
+
+议题：${topic}
+最终行动包：
+${packageText}
+
+未解决风险：
+${risks}
+
+规则：
+- 你只能看到这个包本身，看不到其他人的表态；
+- 如在包中首次发现新问题，可在 new_risks 中登记（severity 只能是 blocker|major|minor）；
+- risk_refs 引用你表态所依据的风险 ID（可空）。
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "vote": "accept|reject|abstain",
+  "risk_refs": ["风险ID"],
+  "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}]
+}
+只输出 JSON 代码块。`;
+}
+/** Phase 6 decider 授权（低于阈值时，整场最多 1 次）。 */
+export function AUTHORIZE_PROMPT(topic, packageHash, stats, dissent) {
+    return `[witan-v2:phase-6-authorize]
+你是合议的判定人。最终确认未达到超级多数门槛，需要你明确表态。
+
+议题：${topic}
+最终行动包哈希：${packageHash}（授权绑定该哈希；授权后不得修改行动，任何修改都会使授权作废）
+确认统计：${stats}
+异议摘要：${dissent}
+
+要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "verdict": "authorize|refuse|undecidable",
+  "reason": "理由（≥30字）"
+}
+- authorize：你明确批准按此包执行；
+- refuse：你拒绝批准；
+- undecidable：你无法裁决。
+禁止用"已选择方向"或"没有反对"推导批准。只输出 JSON 代码块。`;
+}

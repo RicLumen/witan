@@ -1,0 +1,45 @@
+/**
+ * 共识协议 v2 各阶段 prompt 模板。
+ *
+ * 对应 docs/consensus-v2.md §5。所有需要模型输出 JSON 的阶段都要求
+ * ```json fenced block；host 负责校验（§10 模型产出/host 信封分离）。
+ * 每段 prompt 首行带机器可识别的阶段标记（[witan-v2:...]），便于
+ * 测试与审计定位，不影响模型理解。
+ */
+/** Phase 1 独立发言（盲）。 */
+export declare function PHASE1_PROMPT(topic: string): string;
+export interface BallotMaterial {
+    label: string;
+    summary: string;
+    keyRisks: string;
+    appliesWhen: string;
+    notAppliesWhen: string;
+}
+/** Phase 2 摘要盲投。materials 已匿名化；ownLabel 是投票者自己的标签（prompt 中会明确禁止投自己）。 */
+export declare function PHASE2_PROMPT(topic: string, materials: BallotMaterial[], ownLabel: string, kTop: number): string;
+/** Phase 4 主张者：产出行动草案。 */
+export declare function ADVOCATE_PROMPT(topic: string, direction: string, proposalText: string, risks: string): string;
+/** Phase 4 批评者：独立审查。 */
+export declare function CRITIC_PROMPT(topic: string, direction: string, draftActions: string, riskLedger: string, independent: boolean): string;
+/** Phase 4 修正：主张者修订。 */
+export declare function FIX_PROMPT(topic: string, direction: string, criticVerdict: string): string;
+/** Phase 5 decider 选择（M>1）。 */
+export declare function DECIDER_SELECT_PROMPT(topic: string, directions: {
+    id: string;
+    direction: string;
+    actions: string;
+    top1: number;
+    score: number;
+}[], dissentEvidence: string): string;
+/** Phase 5 平票子步骤：decider 在平票集合内排序。 */
+export declare function TIEBREAK_PROMPT(topic: string, tiedIds: string[]): string;
+/** Phase 3 灰区裁决（批量）：pair_id -> verdict。 */
+export declare function GRAY_ZONE_PROMPT(pairs: {
+    pairId: string;
+    aText: string;
+    bText: string;
+}[]): string;
+/** Phase 6 最终确认。 */
+export declare function CONFIRM_PROMPT(topic: string, packageText: string, materialHash: string, risks: string): string;
+/** Phase 6 decider 授权（低于阈值时，整场最多 1 次）。 */
+export declare function AUTHORIZE_PROMPT(topic: string, packageHash: string, stats: string, dissent: string): string;

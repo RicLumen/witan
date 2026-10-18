@@ -20,6 +20,8 @@ export interface DeliberateArgs {
     }[];
     effort?: 'quick' | 'standard' | 'deep';
     max_duration_ms?: number;
+    /** Deliberation protocol: 'v1' (default) or 'v2' (consensus protocol). */
+    protocol?: 'v1' | 'v2';
 }
 export declare class JobManager {
     private readonly getConfig;
@@ -81,6 +83,11 @@ export declare const DELIBERATE_TOOL: {
             };
             max_duration_ms: {
                 type: string;
+                description: string;
+            };
+            protocol: {
+                type: string;
+                enum: string[];
                 description: string;
             };
         };
