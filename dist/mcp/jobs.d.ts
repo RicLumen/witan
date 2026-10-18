@@ -24,9 +24,15 @@ export interface DeliberateArgs {
 export declare class JobManager {
     private readonly getConfig;
     private jobs;
+    /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
+    private readonly ledger;
     constructor(getConfig: () => WitanConfig);
-    start(args: DeliberateArgs): Job;
+    /** Strict argument validation BEFORE any job is created or model called (R06). */
+    static validateArgs(raw: unknown): DeliberateArgs;
+    start(rawArgs: unknown): Job;
     get(id: string): Job | undefined;
+    /** Evict oldest finished jobs down to cap. Never touches active jobs (R01). */
+    private evictFinished;
     private run;
 }
 /** Fixed return shape — hosts parse this, not our internals. */

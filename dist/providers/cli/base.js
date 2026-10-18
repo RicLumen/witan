@@ -13,6 +13,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withRetry } from '../../utils/retry.js';
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+/**
+ * Registry of live CLI child processes, for graceful shutdown (R03).
+ * The MCP server kills these on EOF/SIGINT/SIGTERM instead of orphaning them.
+ */
+const liveChildren = new Set();
+export function killAllCliChildren() {
+    for (const child of liveChildren) {
+        try {
+            child.kill('SIGTERM');
+        }
+        catch { /* ignore */ }
+    }
+    // Escalate shortly after for the stubborn ones.
+    setTimeout(() => {
+        for (const child of liveChildren) {
+            try {
+                child.kill('SIGKILL');
+            }
+            catch { /* ignore */ }
+        }
+    }, 3000).unref?.();
+}
+export function liveCliChildCount() {
+    return liveChildren.size;
+}
 export class CliProviderBase {
     name;
     model;
@@ -54,6 +79,8 @@ export class CliProviderBase {
                 cwd: this.cwd,
                 stdio: ['pipe', 'pipe', 'pipe'],
             });
+            liveChildren.add(child);
+            const untrack = () => { liveChildren.delete(child); };
             let output = '';
             let error = '';
             // Deadline with escalation: SIGTERM, then SIGKILL (R10).
@@ -78,11 +105,13 @@ export class CliProviderBase {
             child.stderr.on('data', (d) => { error += d.toString(); });
             child.on('error', (err) => {
                 cleanup();
+                untrack();
                 settle(() => reject(new Error(`${this.binary} not available: ${err.message}`)));
             });
             // stdin errors (EPIPE when the CLI exits early) must not crash the process (R11).
             child.stdin.on('error', (err) => {
                 cleanup();
+                untrack();
                 try {
                     child.kill('SIGKILL');
                 }
@@ -91,6 +120,7 @@ export class CliProviderBase {
             });
             child.on('close', (code) => {
                 cleanup();
+                untrack();
                 settle(() => {
                     if (code !== 0) {
                         reject(new Error(`${this.binary} exited ${code}: ${error.slice(0, 500)}`));
@@ -110,6 +140,7 @@ export class CliProviderBase {
             }
             catch (err) {
                 cleanup();
+                untrack();
                 try {
                     child.kill('SIGKILL');
                 }

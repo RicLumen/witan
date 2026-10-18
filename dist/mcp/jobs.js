@@ -9,26 +9,99 @@
  * If the budget expires first, the job is marked 'timeout' but the
  * background run continues — a later poll picks up the real result when it
  * lands. We never fake a result to meet the budget.
+ *
+ * Lifecycle (R01/R05): only TERMINAL jobs (completed/partial/blocked/failed)
+ * are ever evicted. 'running' and 'timeout' are active and always queryable.
+ * Two separate caps: max concurrent running jobs (new work is rejected when
+ * full) and max stored finished jobs (oldest finished evicted first).
  */
 import { randomUUID } from 'node:crypto';
 import { deliberate } from '../deliberation/protocol.js';
-import { QuotaScheduler } from '../deliberation/scheduler.js';
+import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 const EFFORT_ROUNDS = { quick: 1, standard: 2, deep: 3 };
 const DEFAULT_BUDGET_MS = 15 * 60 * 1000;
-const MAX_JOBS = 100;
+const MAX_BUDGET_MS = 60 * 60 * 1000; // setTimeout ceiling is ~24.8d; 1h is our product cap
+const MAX_RUNNING_JOBS = 10;
+const MAX_FINISHED_JOBS = 100;
+const TERMINAL = new Set(['completed', 'partial', 'blocked', 'failed']);
 export class JobManager {
     getConfig;
     jobs = new Map();
+    /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
+    ledger = new QuotaLedger();
     constructor(getConfig) {
         this.getConfig = getConfig;
     }
-    start(args) {
-        if (!args.question || typeof args.question !== 'string' || !args.question.trim()) {
-            throw new Error('deliberate: "question" is required');
+    /** Strict argument validation BEFORE any job is created or model called (R06). */
+    static validateArgs(raw) {
+        const errors = [];
+        const err = (m) => errors.push(m);
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new Error('deliberate: arguments must be an object');
         }
-        const effort = args.effort ?? 'standard';
-        if (!EFFORT_ROUNDS[effort])
-            throw new Error(`deliberate: effort must be quick|standard|deep, got "${effort}"`);
+        const a = raw;
+        if (typeof a.question !== 'string' || !a.question.trim()) {
+            err('question: required non-empty string');
+        }
+        if (a.context !== undefined && typeof a.context !== 'string') {
+            err('context: must be a string');
+        }
+        if (a.constraints !== undefined) {
+            if (!Array.isArray(a.constraints) || a.constraints.some((c) => typeof c !== 'string')) {
+                err('constraints: must be an array of strings');
+            }
+        }
+        if (a.candidates !== undefined) {
+            const candidates = a.candidates;
+            if (!Array.isArray(candidates)) {
+                err('candidates: must be an array');
+            }
+            else {
+                candidates.forEach((c, i) => {
+                    const entry = c;
+                    const label = entry?.label;
+                    if (!c || typeof c !== 'object' || typeof label !== 'string' || !label.trim()) {
+                        err(`candidates[${i}]: must be an object with a non-empty string label`);
+                    }
+                    else if (entry.description !== undefined && typeof entry.description !== 'string') {
+                        err(`candidates[${i}].description: must be a string`);
+                    }
+                });
+            }
+        }
+        if (a.effort !== undefined) {
+            // Strict enum check — immune to prototype-chain names like "toString" (R06).
+            if (typeof a.effort !== 'string' || !Object.prototype.hasOwnProperty.call(EFFORT_ROUNDS, a.effort)) {
+                err('effort: must be one of quick|standard|deep');
+            }
+        }
+        if (a.max_duration_ms !== undefined) {
+            if (typeof a.max_duration_ms !== 'number' || !Number.isFinite(a.max_duration_ms) ||
+                a.max_duration_ms <= 0) {
+                err('max_duration_ms: must be a positive finite number');
+            }
+            else if (a.max_duration_ms > MAX_BUDGET_MS) {
+                err(`max_duration_ms: exceeds product cap of ${MAX_BUDGET_MS}ms`);
+            }
+        }
+        if (errors.length > 0) {
+            throw new Error(`deliberate: invalid arguments: ${errors.join('; ')}`);
+        }
+        return {
+            question: a.question.trim(),
+            context: a.context,
+            constraints: a.constraints,
+            candidates: a.candidates,
+            effort: a.effort ?? 'standard',
+            max_duration_ms: a.max_duration_ms,
+        };
+    }
+    start(rawArgs) {
+        const args = JobManager.validateArgs(rawArgs);
+        const running = [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status)).length;
+        if (running >= MAX_RUNNING_JOBS) {
+            throw new Error(`deliberate: server is at capacity (${MAX_RUNNING_JOBS} active jobs). Wait for one to finish and retry.`);
+        }
         const job = {
             id: `witan-${randomUUID().slice(0, 8)}`,
             status: 'running',
@@ -36,28 +109,29 @@ export class JobManager {
             progress: ['job created'],
         };
         this.jobs.set(job.id, job);
-        // Bound memory: drop oldest finished jobs.
-        if (this.jobs.size > MAX_JOBS) {
-            const oldest = [...this.jobs.values()].find((j) => j.status !== 'running');
-            if (oldest)
-                this.jobs.delete(oldest.id);
-        }
-        const budgetMs = args.max_duration_ms && args.max_duration_ms > 0
-            ? args.max_duration_ms
-            : DEFAULT_BUDGET_MS;
+        const budgetMs = args.max_duration_ms ?? DEFAULT_BUDGET_MS;
         const budgetTimer = setTimeout(() => {
             if (job.status === 'running') {
                 job.status = 'timeout';
-                job.progress.push(`server-side budget exceeded (${budgetMs}ms); background run continues`);
+                job.progress.push(`server-side budget exceeded (${budgetMs}ms); background run continues, poll again for the real result`);
             }
         }, budgetMs);
-        // Don't let the timer keep the process alive by itself.
         budgetTimer.unref?.();
         void this.run(job, args, budgetTimer);
         return job;
     }
     get(id) {
         return this.jobs.get(id);
+    }
+    /** Evict oldest finished jobs down to cap. Never touches active jobs (R01). */
+    evictFinished() {
+        const finished = [...this.jobs.values()]
+            .filter((j) => TERMINAL.has(j.status))
+            .sort((a, b) => (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt));
+        while (finished.length > MAX_FINISHED_JOBS) {
+            const oldest = finished.shift();
+            this.jobs.delete(oldest.id);
+        }
     }
     async run(job, args, budgetTimer) {
         const push = (e) => job.progress.push(e);
@@ -72,7 +146,8 @@ export class JobManager {
             const topic = buildTopic(args);
             const result = await deliberate(topic, config, {
                 onEvent: push,
-                scheduler: new QuotaScheduler(),
+                // Shared ledger: rpm/rpd enforced across jobs (R02).
+                scheduler: new QuotaScheduler(200, this.ledger),
             });
             clearTimeout(budgetTimer);
             job.result = result;
@@ -88,6 +163,9 @@ export class JobManager {
             job.finishedAt = new Date().toISOString();
             job.error = err.message?.slice(0, 500) ?? 'unknown error';
             push(`failed: ${job.error}`);
+        }
+        finally {
+            this.evictFinished();
         }
     }
 }
@@ -168,7 +246,7 @@ export const DELIBERATE_TOOL = {
             },
             max_duration_ms: {
                 type: 'number',
-                description: 'Server-side time budget for the deliberation (default 15 min). ' +
+                description: 'Server-side time budget for the deliberation (default 15 min, max 1h). ' +
                     'This is NOT the MCP transport timeout — if the budget expires, the job is marked ' +
                     'timeout but keeps running; poll again for the real result.',
             },

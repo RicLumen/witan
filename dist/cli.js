@@ -107,6 +107,7 @@ program
     .action(async (opts) => {
     const { runMcpServer } = await import('./mcp/server.js');
     const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
+    const { killAllCliChildren } = await import('./providers/cli/base.js');
     const configPath = opts.config;
     const manager = new JobManager(() => loadConfig(configPath));
     // Validate early so a broken config fails fast instead of per-job.
@@ -133,6 +134,7 @@ program
             },
         ],
         onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
+        onShutdown: () => killAllCliChildren(),
     });
 });
 function renderReport(result) {

@@ -25,6 +25,8 @@ export interface CliProviderOptions {
     /** Request deadline. Defaults to 10 minutes; 0 disables (not recommended). */
     timeoutMs?: number;
 }
+export declare function killAllCliChildren(): void;
+export declare function liveCliChildCount(): number;
 export declare abstract class CliProviderBase implements AIProvider {
     readonly name: string;
     abstract readonly transport: string;

@@ -33,6 +33,28 @@ export interface CliProviderOptions {
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
+/**
+ * Registry of live CLI child processes, for graceful shutdown (R03).
+ * The MCP server kills these on EOF/SIGINT/SIGTERM instead of orphaning them.
+ */
+const liveChildren = new Set<ChildProcess>();
+
+export function killAllCliChildren(): void {
+  for (const child of liveChildren) {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  }
+  // Escalate shortly after for the stubborn ones.
+  setTimeout(() => {
+    for (const child of liveChildren) {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }, 3000).unref?.();
+}
+
+export function liveCliChildCount(): number {
+  return liveChildren.size;
+}
+
 export abstract class CliProviderBase implements AIProvider {
   readonly name: string;
   abstract readonly transport: string;
@@ -82,6 +104,8 @@ export abstract class CliProviderBase implements AIProvider {
         cwd: this.cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
+      liveChildren.add(child);
+      const untrack = () => { liveChildren.delete(child); };
 
       let output = '';
       let error = '';
@@ -105,16 +129,19 @@ export abstract class CliProviderBase implements AIProvider {
       child.stderr.on('data', (d) => { error += d.toString(); });
       child.on('error', (err) => {
         cleanup();
+        untrack();
         settle(() => reject(new Error(`${this.binary} not available: ${err.message}`)));
       });
       // stdin errors (EPIPE when the CLI exits early) must not crash the process (R11).
       child.stdin.on('error', (err) => {
         cleanup();
+        untrack();
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
         settle(() => reject(new Error(`${this.binary} stdin error: ${(err as Error).message}`)));
       });
       child.on('close', (code) => {
         cleanup();
+        untrack();
         settle(() => {
           if (code !== 0) {
             reject(new Error(`${this.binary} exited ${code}: ${error.slice(0, 500)}`));
@@ -133,6 +160,7 @@ export abstract class CliProviderBase implements AIProvider {
         child.stdin.end();
       } catch (err) {
         cleanup();
+        untrack();
         try { child.kill('SIGKILL'); } catch { /* ignore */ }
         settle(() => reject(new Error(`${this.binary} failed to write prompt: ${(err as Error).message}`)));
       }

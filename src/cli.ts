@@ -9,7 +9,6 @@ import { homedir } from 'node:os';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
-import type { DeliberateArgs } from './mcp/jobs.js';
 import { stringify } from 'yaml';
 
 const program = new Command();
@@ -114,6 +113,7 @@ program
   .action(async (opts) => {
     const { runMcpServer } = await import('./mcp/server.js');
     const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
+    const { killAllCliChildren } = await import('./providers/cli/base.js');
     const configPath = opts.config as string | undefined;
     const manager = new JobManager(() => loadConfig(configPath));
     // Validate early so a broken config fails fast instead of per-job.
@@ -125,7 +125,7 @@ program
         {
           definition: DELIBERATE_TOOL,
           handler: async (args) => {
-            const job = manager.start(args as unknown as DeliberateArgs);
+            const job = manager.start(args);
             return { job_id: job.id, status: job.status, hint: 'poll deliberation_status with this job_id' };
           },
         },
@@ -139,6 +139,7 @@ program
         },
       ],
       onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
+      onShutdown: () => killAllCliChildren(),
     });
   });
 

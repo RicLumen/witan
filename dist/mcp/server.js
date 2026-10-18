@@ -7,43 +7,74 @@
  * Hand-rolled (zero-dependency) because the environment's npm is broken;
  * the surface used here is small and stable. Swap in
  * @modelcontextprotocol/sdk when dependency installation works.
+ *
+ * Shutdown (R03): stdin EOF, SIGINT, SIGTERM → stop accepting new calls,
+ * terminate tracked CLI child processes, exit after a grace period.
+ * Message validation (R04): malformed/foreign payloads get JSON-RPC errors,
+ * never crash the process. Notifications (R07) never get responses.
  */
 const PROTOCOL_VERSION = '2024-11-05';
+const SHUTDOWN_GRACE_MS = 8000;
+/** Validate a parsed JSON value as a JSON-RPC request/notification (R04). Exported for testing. */
+export function asRequest(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return { ok: false, error: 'request must be a JSON object' };
+    }
+    const o = value;
+    if (o.jsonrpc !== '2.0')
+        return { ok: false, error: 'jsonrpc must be "2.0"' };
+    if (typeof o.method !== 'string' || !o.method)
+        return { ok: false, error: 'method must be a non-empty string' };
+    if (o.id !== undefined && o.id !== null && typeof o.id !== 'string' && typeof o.id !== 'number') {
+        return { ok: false, error: 'id must be a string, number, or omitted (notification)' };
+    }
+    if (o.params !== undefined && (typeof o.params !== 'object' || o.params === null || Array.isArray(o.params))) {
+        return { ok: false, error: 'params must be an object when present' };
+    }
+    return { ok: true, req: value };
+}
 export function runMcpServer(opts) {
     const log = opts.onLog ?? (() => { });
     const tools = new Map(opts.tools.map((t) => [t.definition.name, t]));
+    let shuttingDown = false;
     const send = (msg) => {
-        process.stdout.write(JSON.stringify(msg) + '\n');
-    };
-    const reply = (id, result) => send({ jsonrpc: '2.0', id: id ?? null, result });
-    const replyError = (id, code, message) => send({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
-    let buffer = '';
-    process.stdin.setEncoding('utf-8');
-    process.stdin.on('data', (chunk) => {
-        buffer += chunk;
-        let idx;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, idx).trim();
-            buffer = buffer.slice(idx + 1);
-            if (!line)
-                continue;
-            let req;
-            try {
-                req = JSON.parse(line);
-            }
-            catch {
-                continue; // malformed line; ignore
-            }
-            void handleRequest(req).catch((err) => {
-                log(`handler error: ${err.message}`);
-                if (req.id !== undefined && req.id !== null) {
-                    replyError(req.id, -32603, `Internal error: ${err.message}`);
-                }
-            });
+        try {
+            process.stdout.write(JSON.stringify(msg) + '\n');
         }
-    });
+        catch { /* stdout gone; nothing to do */ }
+    };
+    const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
+    const replyError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
+    function shutdown(reason) {
+        if (shuttingDown)
+            return;
+        shuttingDown = true;
+        log(`shutdown (${reason}): stopping new calls, reaping child processes`);
+        try {
+            opts.onShutdown?.();
+        }
+        catch (err) {
+            log(`onShutdown error: ${err.message}`);
+        }
+        // Give in-flight work a grace period, then force exit.
+        setTimeout(() => {
+            log('shutdown grace expired, exiting');
+            process.exit(0);
+        }, SHUTDOWN_GRACE_MS).unref?.();
+    }
     async function handleRequest(req) {
         const isNotification = req.id === undefined || req.id === null;
+        // R07: notifications never get a response and never start tool work.
+        if (isNotification) {
+            if (req.method !== 'notifications/initialized' && req.method !== 'notifications/cancelled') {
+                log(`ignoring unknown notification: ${req.method}`);
+            }
+            return;
+        }
+        if (shuttingDown) {
+            replyError(req.id, -32603, 'Server is shutting down');
+            return;
+        }
         switch (req.method) {
             case 'initialize': {
                 reply(req.id, {
@@ -53,9 +84,6 @@ export function runMcpServer(opts) {
                 });
                 return;
             }
-            case 'notifications/initialized':
-            case 'notifications/cancelled':
-                return; // notifications get no response
             case 'ping':
                 reply(req.id, {});
                 return;
@@ -67,21 +95,23 @@ export function runMcpServer(opts) {
             case 'tools/call': {
                 const params = req.params ?? {};
                 const name = params.name;
-                const args = params.arguments ?? {};
+                if (typeof name !== 'string') {
+                    replyError(req.id, -32602, 'tools/call: params.name must be a string');
+                    return;
+                }
+                const args = params.arguments;
                 const tool = tools.get(name);
                 if (!tool) {
                     replyError(req.id, -32602, `Unknown tool: ${name}`);
                     return;
                 }
                 try {
-                    const output = await tool.handler(args);
+                    const output = await tool.handler((args ?? {}));
                     reply(req.id, {
                         content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
                     });
                 }
                 catch (err) {
-                    // Tool-level failure: report as MCP error AND as content, so the
-                    // host always sees something usable.
                     reply(req.id, {
                         content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }],
                         isError: true,
@@ -90,11 +120,50 @@ export function runMcpServer(opts) {
                 return;
             }
             default:
-                if (!isNotification)
-                    replyError(req.id, -32601, `Method not found: ${req.method}`);
+                replyError(req.id, -32601, `Method not found: ${req.method}`);
         }
     }
-    // Keep the process alive on stdio; exit cleanly on EOF.
-    process.stdin.on('end', () => process.exit(0));
+    let buffer = '';
+    process.stdin.setEncoding('utf-8');
+    process.stdin.on('data', (chunk) => {
+        if (shuttingDown)
+            return;
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+            const line = buffer.slice(0, idx).trim();
+            buffer = buffer.slice(idx + 1);
+            if (!line)
+                continue;
+            let parsed;
+            try {
+                parsed = JSON.parse(line);
+            }
+            catch {
+                // -32700 Parse error, no id to reply to.
+                send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+                continue;
+            }
+            const checked = asRequest(parsed);
+            if (!checked.ok) {
+                // -32600 Invalid Request. No usable id → null.
+                const rawId = parsed?.id;
+                const id = typeof rawId === 'string' || typeof rawId === 'number' ? rawId : null;
+                replyError(id, -32600, `Invalid request: ${checked.error}`);
+                continue;
+            }
+            const req = checked.req;
+            void handleRequest(req).catch((err) => {
+                log(`handler error: ${err.message}`);
+                // req is validated here, so req.id access is safe (R04).
+                if (req.id !== undefined && req.id !== null) {
+                    replyError(req.id, -32603, `Internal error: ${err.message}`);
+                }
+            });
+        }
+    });
+    process.stdin.on('end', () => shutdown('stdin EOF'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.stdin.resume();
 }
