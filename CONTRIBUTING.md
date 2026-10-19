@@ -73,6 +73,15 @@ Conventional Commits，一个 commit 只做一件事：
 - API key 走环境变量或本地配置文件；免费层输入可能被厂商用于产品改进，别把未发表的研究想法喂进去。
 - `dist/` 是跟踪的：改完代码记得 `npm run build` 并一起提交。
 
+## 9. Spec 工作方式（硬性）
+
+AI coding 不写 spec 就是在赌运气。大改动（新协议、新 provider、新阶段）必须先写 spec 再动手：
+
+1. 在 `docs/` 写 `<topic>.md`，包含：**目标、范围、非目标、设计、验收标准**。
+   范例：`docs/consensus-v2.md`（六阶段协议就是这么走过来的）。
+2. Spec 先对齐（两人或 GPT 评审都行），再写代码。实现必须忠于 spec，偏离了先改 spec。
+3. 小修小补（bugfix、文案、测试补充）不用写 spec，直接走 §3 质量门。
+
 ## 8. 协作礼仪
 
 - 开工前 `git pull`，认领工作先说一声，避免同文件冲突。
