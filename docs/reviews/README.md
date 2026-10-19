@@ -44,4 +44,8 @@
 - 逐问题的修复 commit、复核状态和已知限制见[台账](status.md)。本索引只转述历史报告的范围与结论；后续长期限制入口见 [ROADMAP](../../ROADMAP.md)。
 - 最终任务书可归档，临时草稿不入库，按[贡献规范](../../CONTRIBUTING.md)与[评审流程](../development/review-process.md)执行；历史任务书只保存当时输入，不充当当前操作指令。
 
+## 仓库治理复核
+
+- [P2 首轮复核](repository-governance/p2/round-01.md)：目标提交 `560ea3a`；未发现 P1，发现 1 项 P2（`GOV-P2-R01`，开发 Node.js 版本前置条件），待修。该命名空间与历史协议问题台账分开。
+
 返回[文档导航](../README.md)；当前检查结果见[验证索引](../../validation/README.md)。
