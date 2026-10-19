@@ -64,15 +64,14 @@ Conventional Commits，一个 commit 只做一件事：
 - **非法输入不能静默变成功**：结构化输出缺字段/类型错，必须报解析错误并影响整体状态（见 R08/R20 教训）。
 - 完整血泪史在各 `REVIEW-*.md` 里，动手前先翻。
 
-## 7. 环境注意事项（Hatch VM，会踩坑）
+## 7. 本地开发环境
 
-- **VM 会被平台强制重启**（部署更新，常以小时计）：裸 `nohup` 后台进程会被杀，`/tmp` 会被清空。
-  长任务走 subagent / cron / systemd，或者**增量 commit 到仓库**（重启只丢几分钟）。
-- npm 默认源在这台 VM 上有 bug：全局安装用 `~/.npm-global`（已配好），或用 `/opt/hatch-image/bin/npm`。
-- Codex 沙箱内**不能 push 到 GitHub**（网络被拦），让它在仓库工作树里增量 commit，push 由宿主做。
-- Gemini 免费 API key 在 `~/.magpie/.env`（600 权限），**永远不要打印它的值**，也不要提交到仓库。
-  免费层输入可能被 Google 用于产品改进——别把未发表的研究想法喂进去。
-- `gh` CLI 已登录（走 Riclumen 授权的 device flow），push / 建 PR 直接用。
+- Node.js ≥ 20（推荐 LTS）。`npm install` 装依赖，`npm run build` 编译到 `dist/`，`npm test` 跑测试。
+- 本地跑：`npm run dev -- deliberate "你的问题"`（tsx 直接跑 TS 源码，免编译）。
+- 全局用：`npm run build && npm link`，之后直接 `witan deliberate ...`。
+- 配置在 `~/.witan/config.yaml`（participants / roles / quota），仓库里**不要**放任何真实 key。
+- API key 走环境变量或本地配置文件；免费层输入可能被厂商用于产品改进，别把未发表的研究想法喂进去。
+- `dist/` 是跟踪的：改完代码记得 `npm run build` 并一起提交。
 
 ## 8. 协作礼仪
 
