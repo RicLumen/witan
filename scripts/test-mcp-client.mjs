@@ -1,63 +1,111 @@
-/** Bounded, mock-only CLI metadata and MCP stdio smoke, runnable from any cwd. */
+/** Bounded, mock-only CLI metadata and MCP stdio smoke, runnable from any cwd on Linux. */
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { launchManaged } from './smoke-process.mjs';
 
 const defaultCliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const packagePath = new URL('../package.json', import.meta.url);
-const execute = promisify(execFile);
 const properties = ['question', 'context', 'constraints', 'candidates', 'effort', 'max_duration_ms', 'protocol'];
 
-// Optional entry/deadlines allow regression tests to exercise a stalled or incompatible server.
+// Entry/deadlines are optional overrides for testing faulty peers. No model/network calls.
 export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 3000,
   totalTimeoutMs = 20000, tempRoot = tmpdir(), signal, log = console.log } = {}) {
   const controller = new AbortController();
-  const abort = () => controller.abort(signal?.reason ?? new Error('Smoke interrupted'));
-  signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) abort();
-  const deadline = setTimeout(() => controller.abort(new Error('Smoke total deadline exceeded')), totalTimeoutMs);
-  let directory, server, closed;
-  let closing = false;
-  let passed = false;
-  let failure;
-  let buffer = '';
-  let msgId = 0;
-  const pending = new Map();
-  const fail = (error) => {
-    failure ??= error;
+  let failure, directory, server;
+  let phase = 'running';
+  let buffer = '', msgId = 0;
+  let interrupt;
+  const interrupted = new Promise(resolve => { interrupt = resolve; });
+  const pending = new Map(), resources = new Set(), cleanupErrors = [];
+  const fail = error => {
+    if (failure) return;
+    failure = error instanceof Error ? error : new Error(String(error));
+    controller.abort(failure);
+    interrupt();
     for (const entry of pending.values()) { clearTimeout(entry.timer); entry.reject(failure); }
     pending.clear();
   };
-  const onAbort = () => fail(controller.signal.reason);
-  controller.signal.addEventListener('abort', onAbort, { once: true });
+  const abort = () => fail(signal.reason ?? new Error('Smoke interrupted'));
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  const deadline = setTimeout(() => fail(new Error('Smoke total deadline exceeded')), totalTimeoutMs);
+  const check = () => {
+    if (failure) throw failure;
+    if (cleanupErrors.length) throw cleanupErrors[0];
+  };
+  const healthy = async promise => {
+    await Promise.race([promise, interrupted]);
+    check();
+    return promise;
+  };
+  const release = async resource => {
+    if (!resources.delete(resource)) return;
+    try { await resource.cleanup(); } catch (error) { cleanupErrors.push(error); }
+  };
+  function write(message) {
+    check();
+    try {
+      server.child.stdin.write(JSON.stringify(message) + '\n', error => { if (error) fail(error); });
+    } catch (error) { fail(error); }
+  }
   function send(method, params) {
-    controller.signal.throwIfAborted();
-    if (failure) return Promise.reject(failure);
+    check();
     return new Promise((resolve, reject) => {
       const id = ++msgId;
       const timer = setTimeout(() => fail(new Error('Request timed out: ' + method)), requestTimeoutMs);
       pending.set(id, { resolve, reject, timer });
-      server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      write({ jsonrpc: '2.0', id, method, params });
     });
+  }
+  function consume(chunk) {
+    buffer += chunk;
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line || failure) continue;
+      let response;
+      try { response = JSON.parse(line); }
+      catch (error) { fail(new Error('Invalid MCP JSON: ' + error.message)); continue; }
+      // This tools-only smoke accepts exactly one response per outstanding ID.
+      // Unsolicited messages, notifications and duplicate responses fail strictly.
+      if (!response || response.jsonrpc !== '2.0' || !pending.has(response.id)) {
+        fail(new Error('Unexpected MCP message: ' + line.slice(0, 160)));
+        continue;
+      }
+      const entry = pending.get(response.id);
+      pending.delete(response.id);
+      clearTimeout(entry.timer);
+      entry.resolve(response);
+    }
   }
   const call = async (name, args) => {
     const response = await send('tools/call', { name, arguments: args });
+    check(); // A later line in the same chunk may have failed after resolving this ID.
     assert.ok(!response.error, JSON.stringify(response.error));
     assert.ok(!response.result.isError, JSON.stringify(response.result));
     return JSON.parse(response.result.content[0].text);
   };
   try {
-    controller.signal.throwIfAborted();
+    check();
     const { version } = JSON.parse(await readFile(packagePath, 'utf8'));
-    const cli = await execute(process.execPath, [cliPath, '--version'], {
-      timeout: requestTimeoutMs, signal: controller.signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+    check();
+    const preflight = launchManaged(process.execPath, [cliPath, '--version'], {
+      label: 'Version preflight', onFailure: fail,
+      onExit: (code, signal) => {
+        if (code !== 0) fail(new Error('Version preflight exited: code=' + code + ', signal=' + signal));
+      },
     });
-    assert.equal(cli.stdout.trim(), version, 'CLI version must match package.json');
+    resources.add(preflight);
+    const timer = setTimeout(() => fail(new Error('Version preflight timed out')), requestTimeoutMs);
+    try { await healthy(preflight.exited); } finally { clearTimeout(timer); }
+    await release(preflight); // Includes descendants even after a successful leader exit.
+    check();
+    assert.equal(preflight.stdout.trim(), version, 'CLI version must match package.json');
     directory = await mkdtemp(join(tempRoot, 'witan-mcp-smoke-'));
     const config = join(directory, 'config.yaml');
     await writeFile(config, [
@@ -65,34 +113,16 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
       'roles:', '  deliberators: [m1, m2]', '  decider: m1', '  summarizer: m1', '  verifier: m2',
       'deliberation: { max_rounds: 1 }', '',
     ].join('\n'));
-    controller.signal.throwIfAborted();
-    server = spawn(process.execPath, [cliPath, 'mcp', '-c', config], { stdio: ['pipe', 'pipe', 'inherit'] });
-    closed = new Promise((resolve) => {
-      server.once('error', (error) => { fail(error); resolve(); });
-      server.once('close', (code, signal) => {
-        if (!closing) fail(new Error('MCP exited early: code=' + code + ', signal=' + signal));
-        resolve();
-      });
+    check();
+    server = launchManaged(process.execPath, [cliPath, 'mcp', '-c', config], {
+      label: 'MCP', onFailure: fail, onStdout: consume, onStderr: chunk => process.stderr.write(chunk),
+      onExit: (code, signal) => {
+        if (phase !== 'draining' || code !== 0) fail(new Error('MCP exited: code=' + code + ', signal=' + signal));
+      },
     });
-    server.stdin.on('error', fail);
-    server.stdout.setEncoding('utf8');
-    server.stdout.on('data', (chunk) => {
-      buffer += chunk;
-      let idx;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim();
-        buffer = buffer.slice(idx + 1);
-        if (!line) continue;
-        try {
-          const response = JSON.parse(line);
-          const entry = pending.get(response.id);
-          if (entry) {
-            pending.delete(response.id);
-            clearTimeout(entry.timer);
-            entry.resolve(response);
-          }
-        } catch (error) { fail(new Error('Invalid MCP JSON: ' + error.message)); }
-      }
+    resources.add(server);
+    server.child.stdout.on('end', () => {
+      if (buffer.trim()) fail(new Error('MCP stdout has unterminated nonempty data'));
     });
     const init = await send('initialize', {
       protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'witan-smoke', version: '1' },
@@ -100,7 +130,7 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     assert.deepEqual(init.result.serverInfo, { name: 'witan', version });
     assert.equal(init.result.protocolVersion, '2024-11-05');
     log('Versions match: package / CLI / MCP = ' + version);
-    server.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    write({ jsonrpc: '2.0', method: 'notifications/initialized' });
     const list = await send('tools/list');
     assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['deliberate', 'deliberation_status']);
     const tool = list.result.tools.find((tool) => tool.name === 'deliberate');
@@ -134,35 +164,26 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     assert.equal(final.calls_made, 5);
     assert.ok(final.parse_errors.length > 0);
     assert.deepEqual(final.action_items, []);
-    passed = true;
+    check();
+    phase = 'draining';
+  } catch (error) {
+    fail(error);
   } finally {
-    closing = true;
-    clearTimeout(deadline);
-    controller.abort(new Error('Smoke finished'));
-    controller.signal.removeEventListener('abort', onAbort);
-    signal?.removeEventListener('abort', abort);
-    try {
-      if (server) {
-        // EOF first; escalate only for this mock server, which creates no provider children.
-        server.stdin.end();
-        async function waitForClose(ms) {
-          let timer;
-          try { return await Promise.race([closed.then(() => true), new Promise((r) => { timer = setTimeout(() => r(false), ms); })]); }
-          finally { clearTimeout(timer); }
-        }
-        if (!await waitForClose(1000)) {
-          server.kill('SIGTERM');
-          if (!await waitForClose(500)) {
-            server.kill('SIGKILL');
-            assert.ok(await waitForClose(1000), 'MCP child did not exit after SIGKILL');
-          }
-        }
-        if (passed) assert.equal(server.exitCode, 0, 'MCP must exit cleanly after EOF');
-      }
-    } finally {
-      if (directory) await rm(directory, { recursive: true, force: true });
+    // Keep failure/abort listeners active while the final output and process group drain.
+    for (const resource of resources) await release(resource);
+    if (directory) {
+      try { await rm(directory, { recursive: true, force: true }); } catch (error) { cleanupErrors.push(error); }
     }
+    clearTimeout(deadline);
+    signal?.removeEventListener('abort', abort);
   }
+  const secondary = cleanupErrors.filter(error => error !== failure);
+  if (failure && secondary.length) {
+    throw new AggregateError([failure, ...secondary],
+      failure.message + '; cleanup: ' + secondary.map(error => error.message).join('; '), { cause: failure });
+  }
+  if (failure) throw failure;
+  if (secondary.length) throw new AggregateError(secondary, 'Smoke cleanup failed: ' + secondary.map(error => error.message).join('; '));
   log('MCP smoke passed: default v1, expected partial, 5 mock calls, no real model requests');
 }
 
@@ -171,7 +192,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const interrupt = () => controller.abort(new Error('Smoke interrupted'));
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
-  runSmoke({ signal: controller.signal }).catch((error) => {
+  runSmoke({ signal: controller.signal }).catch(error => {
     console.error('MCP SMOKE FAILED:', error.message);
     process.exitCode = 1;
   }).finally(() => {
