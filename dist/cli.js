@@ -9,8 +9,9 @@ import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.j
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
 import { stringify } from 'yaml';
+import { version } from './version.js';
 const program = new Command();
-program.name('witan').description('Many models deliberate, one executes.').version('0.1.0');
+program.name('witan').description('Many models deliberate, one executes.').version(version);
 program
     .command('init')
     .description('Write a starter config to ~/.witan/config.yaml')
@@ -126,7 +127,7 @@ program
     validateConfig(loadConfig(configPath));
     await runMcpServer({
         name: 'witan',
-        version: '0.1.0',
+        version,
         tools: [
             {
                 definition: DELIBERATE_TOOL,
