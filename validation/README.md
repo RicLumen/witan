@@ -55,3 +55,24 @@
 | Git diff | 无空白错误；16 处迁移均可被 Git 识别为 rename；原始 Tag 对象保持不变 |
 
 仍需独立处理：原生 `npm ci` 的锁文件缺项、README 的过期现状段落及私有机器路径、CONTRIBUTING 的章节与任务书政策、v2 规范状态与评审叙述核对。现有 MCP 测试脚本也仍含硬编码机器路径；本轮没有改变脚本行为。P2～P4 未执行。
+
+## P2 文档与状态治理：2026-10-19
+
+P1 已通过 PR #1 合并。P2 从 main `d6f552bb71c974dca31b50afe6ac28fbd618230f` 创建独立分支 `docs/p2-documentation`，复用现有依赖；本节记录后续阶段结果，不追溯改写上面的 P1 记录。
+
+| 检查 | P2 基线 | 文档完成后 |
+| --- | --- | --- |
+| `npm test -- --maxWorkers=2` | 11 文件、255 项通过 | 11 文件、255 项通过 |
+| `./node_modules/.bin/tsc --noEmit` | 通过 | 通过 |
+| `npm run build` | 通过 | 通过 |
+| dist 内容 | 无差异 | `git diff --exit-code -- dist` 通过 |
+
+`node dist/cli.js --help`、`deliberate --help`、`mcp --help` 均成功。[快速开始](../docs/guides/quickstart.md)的 mock 段落已按原文执行，并断言 partial、5 次调用、非空 parseErrors、空 actionItems；这不是真实模型成功验收。init 的真实用户配置写入未在本轮执行，仅按源码核对模板与保留已有文件行为。
+
+文档检查结果：活动 Markdown 本地链接全部有效、无新增活动绝对路径链接；首页可到达 v1/v2、MCP 与问题台账。原有历史材料的 136 处绝对链接保持原样；从 Git 历史恢复的设计第二轮又保留 44 处原始不可达链接，单独计数，没有新增伪造的当前源码行号定位。
+
+历史完整性：P1 的 15 份报告/任务书、原 E2E 两份记录、隐藏测试均逐字不变；恢复的设计第二轮与 `4e93e4a:REVIEW-CONSENSUS-V2-R2.md` 完全一致。v2 规范仅更新头部状态与导航，§1 起正文不变。历史 Tag 对象不变。
+
+逐问题台账共 71 项：verified 50、fixed-unverified 13、deferred 7、needs-verification 1，open/not-applicable 均为 0。verified 只适用于列明的历史基线或实际回归范围，不等于全部历史问题关闭，见[台账](../docs/reviews/status.md)。设计 R2-01..R2-09 按原问题根因归属，R2-10 的独立 A=0 边界单列，避免重复计数。
+
+P2 相对该 main 基线仅改变 Markdown；src、dist、依赖声明/锁文件、commands、scripts、隐藏测试与 CI 均无变化。原生 npm ci 锁文件缺项、脚本机器路径、版本显示偏差及台账未关闭项仍需后续独立处理；本轮还如实记录直接 CLI v2 未注入配额调度器的入口限制。P3/P4 未执行，未调用真实模型。
