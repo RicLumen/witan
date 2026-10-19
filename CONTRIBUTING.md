@@ -5,7 +5,7 @@
 ## 0. 先读什么
 
 - `README.md`：产品定位与核心原则（模型无关、协议中立、优雅降级……）
-- `docs/consensus-v2.md`：v2 合议协议设计（当前默认协议）
+- [v2 合议协议设计](docs/protocols/consensus-v2.md)：Host `/deliberate` 命令默认 v2；直接 CLI/MCP 默认 v1
 - `~/workspace/docs/project-brief.md` / `~/workspace/docs/architecture-plan.md`：项目全景（在小do 的机器上，不在仓库里）
 
 ## 1. 分支规范（硬性）
@@ -44,7 +44,7 @@ Conventional Commits，一个 commit 只做一件事：
 ## 4. GPT 评审流程
 
 1. 在仓库根写 `review-brief-<topic>.md`（评审任务书：范围、基线、验收标准）
-2. 跑 GPT（`~/workspace/bin/codex exec --model gpt-6.1-sol -c model_reasoning_effort="max"`），报告落 `REVIEW-<TOPIC>.md`
+2. 跑 GPT（`~/workspace/bin/codex exec --model gpt-6.1-sol -c model_reasoning_effort="max"`），报告按 scope 和轮次归档到 `docs/reviews/<scope>/round-<NN>.md`（见[评审导航](docs/reviews/README.md)）
 3. 按报告修：小问题直接修；**如果复核后还有问题，允许让 GPT 直接改代码**（Riclumen 已授权）
 4. 修完重新跑质量门（§3），必要时再来一轮复核
 5. 任务书（`review-brief-*.md`、`fix-brief-*.md`）是过程草稿，**不进仓库**，留在本地即可
@@ -62,7 +62,7 @@ Conventional Commits，一个 commit 只做一件事：
 - **配额按实际请求计量**：SDK 隐藏重试、并发预约都要进账本（见 R06 教训），同账户别名共用配额组。
 - **进程树必须收干净**：spawn 用进程组，kill 杀整组，shutdown 要取消业务 job（见 R10/R03 教训）。
 - **非法输入不能静默变成功**：结构化输出缺字段/类型错，必须报解析错误并影响整体状态（见 R08/R20 教训）。
-- 完整血泪史在各 `REVIEW-*.md` 里，动手前先翻。
+- 完整血泪史见[历史评审索引](docs/reviews/README.md)，动手前先翻。
 
 ## 7. 本地开发环境
 
@@ -78,7 +78,7 @@ Conventional Commits，一个 commit 只做一件事：
 AI coding 不写 spec 就是在赌运气。大改动（新协议、新 provider、新阶段）必须先写 spec 再动手：
 
 1. 在 `docs/` 写 `<topic>.md`，包含：**目标、范围、非目标、设计、验收标准**。
-   范例：`docs/consensus-v2.md`（六阶段协议就是这么走过来的）。
+   范例：[v2 合议协议设计](docs/protocols/consensus-v2.md)（六阶段协议就是这么走过来的）。
 2. Spec 先对齐（两人或 GPT 评审都行），再写代码。实现必须忠于 spec，偏离了先改 spec。
 3. 小修小补（bugfix、文案、测试补充）不用写 spec，直接走 §3 质量门。
 

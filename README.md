@@ -3,6 +3,8 @@
 > Witan（古英语：贤人会议）—— 诸模型共议，一人决断执行。
 > A general-purpose multi-model agent: many models deliberate, one executes.
 
+文档入口：[文档导航](docs/README.md) · [v2 协议规范](docs/protocols/consensus-v2.md) · [历史评审](docs/reviews/README.md) · [验证记录](validation/README.md)。
+
 ## 定位
 
 通用工具，不是为某个模型、某个领域定制的。

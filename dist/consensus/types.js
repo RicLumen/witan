@@ -1,7 +1,7 @@
 /**
  * 共识协议 v2 的类型与默认配置。
  *
- * 逐字对应 docs/consensus-v2.md：§5 各阶段 JSON Schema、§9 配置项、
+ * 逐字对应 docs/protocols/consensus-v2.md：§5 各阶段 JSON Schema、§9 配置项、
  * §3 运行状态模型。模型产出与 host 信封分离（§10）：模型只产出数据字段，
  * proposal_id / direction_id / material_hash 等一律由 host 附加。
  *

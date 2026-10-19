@@ -1,7 +1,7 @@
 /**
  * 共识协议 v2 各阶段 prompt 模板。
  *
- * 对应 docs/consensus-v2.md §5。所有需要模型输出 JSON 的阶段都要求
+ * 对应 docs/protocols/consensus-v2.md §5。所有需要模型输出 JSON 的阶段都要求
  * ```json fenced block；host 负责校验（§10 模型产出/host 信封分离）。
  * 每段 prompt 首行带机器可识别的阶段标记（[witan-v2:...]），便于
  * 测试与审计定位，不影响模型理解。

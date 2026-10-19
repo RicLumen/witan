@@ -2,7 +2,9 @@
 
 > 状态：设计评审第二轮（2026-10-18）。v1 = 盲审轮 → 交叉质询 → 总结 → 核验 → 判定（已实现，`src/deliberation/`）。
 > v2 目标：在模型数量增长时仍可控 token 成本，让多模型**达成共识**而非仅仅"辩论过"。
-> 评审历史：GPT-6.1-sol max 第一轮评审（`REVIEW-CONSENSUS-V2.md`，11 P1 / 5 P2）已全部处理；第二轮复核（`REVIEW-CONSENSUS-V2-R2.md`，4 通过 / 12 部分通过，R2-01～R2-10）已全部处理。本稿为第三版。
+> 评审历史：GPT-6.1-sol max [第一轮评审](../reviews/consensus-v2/design/round-01.md)（11 P1 / 5 P2）已全部处理；[第二轮复核](../reviews/consensus-v2/implementation/round-02.md)（4 通过 / 12 部分通过，R2-01～R2-10）已全部处理。本稿为第三版。
+
+文档入口：[文档导航](../README.md) · [评审范围与历史文件映射](../reviews/README.md)。
 
 ## §1 背景：v1 的三个问题
 
