@@ -22,7 +22,7 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 
 ## 最小使用路径
 
-1. 开发与测试推荐使用 Node.js 24 LTS（已验证 24.19.0），并准备依赖。**当前原生 npm ci 存在锁文件可选平台条目缺失问题**，新机器零配置安装尚未通过验证；锁定工具链的版本范围、已有依赖环境的准备和可重复检查见[快速开始](docs/guides/quickstart.md)。
+1. 使用已验证的 Node.js 24.19.0 / npm 11.9.0，在干净检出运行 `npm ci`。完整回归还需要 Python 3 和 Linux；工具链范围与安装步骤见[快速开始](docs/guides/quickstart.md)。
 2. 在仓库根运行 `npm run build`，再运行 `node dist/cli.js --help`。源码开发可用 `npm run dev -- --help`。
 3. 按快速开始使用两名 mock 做离线检查，或按[配置指南](docs/guides/configuration.md)准备真实 API 配置。`node dist/cli.js init` 只生成起始模板，默认 CLI 角色和模型需要替换或核对，不能直接当作可用服务。
 
@@ -45,11 +45,12 @@ node dist/cli.js mcp -c "$HOME/.witan/config.yaml"
 | MCP deliberate | Protocol v1 |
 | Host `/deliberate` 命令文档 | Protocol v2，显式传给 CLI |
 
-v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。仓库已有产品 Tag `v0.3.1`，但 package.json、CLI 和 MCP server 元数据仍报告 `0.1.0`；这是待 P3 修复的版本显示偏差，本轮没有修改版本或历史 Tag。Spec 修订和 Review 轮次也各自独立编号。
+v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.3.2`，CLI 与 MCP 从它读取；该版本尚未打 Tag 或发布。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
 
 ## 文档入口
 
 - [文档导航](docs/README.md)：架构、协议、使用与研发指南。
 - [Protocol v1](docs/protocols/deliberation-v1.md) / [Protocol v2](docs/protocols/consensus-v2.md)：行为、状态与已知限制。
 - [贡献规范](CONTRIBUTING.md) / [测试说明](docs/development/testing.md)：分支、质量门与证据范围。
+- [发布流程](docs/development/release-process.md) / [CHANGELOG](CHANGELOG.md) / [CI 配置](.github/workflows/ci.yml)：安装、版本、产物与发布门槛；首次远端 CI 待推送后验证。
 - [历史评审](docs/reviews/README.md) / [逐问题台账](docs/reviews/status.md) / [验证记录](validation/README.md)：发现、修复与验收依据。

@@ -3,7 +3,7 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: main d6f552b, existing installed dependencies
+applies_to: P3 based on main f7e9d57, Node 24.19.0 / npm 11.9.0
 ---
 
 # 本地启动与离线验证
@@ -14,9 +14,15 @@ applies_to: main d6f552b, existing installed dependencies
 
 锁定的 Vite 7.3.1 与 Vitest 4.0.18 的 `engines.node` 交集为 `^20.19.0 || ^22.12.0 || >=24.0.0`。该范围来自依赖声明；除上述 Node 24.19.0 外，本轮未逐一运行其他版本，不能把它简写为“Node.js ≥20”。本节说明开发和测试工具链要求，不据此另行声明 CLI 的最低运行版本。
 
-**干净环境安装仍有阻塞**：当前 `package-lock.json` 缺少部分可选平台依赖条目，原生 `npm ci` 曾失败。本次复用已准备的依赖，不能声称新机器已经验证一键安装成功。修复锁文件属于 P3 或独立工程任务；不要为了 P2 更新依赖或删除锁文件。
+P3 使用 npm 补齐 49 个可选平台锁文件条目，没有改变已有依赖版本。在干净检出、无既有 node_modules 的目录中，使用 **Node 24.19.0 / npm 11.9.0** 运行：
 
-标准依赖安装命令是 `npm ci`；若遇到上述缺项错误，保留输出并处理安装前置条件。后面的命令以仓库根已有可用 `node_modules` 为前提。云环境现有安装副本的处理范围见[验证记录](../../validation/README.md)。
+```bash
+node --version
+npm --version
+npm ci
+```
+
+npm ci 会移除该目录的 node_modules；保留锁文件，不用 npm install 或跳过 optional 来代替验收。若安装失败，保留真实错误并核对工具链、registry 和网络。原始失败与修复范围见[验证记录](../../validation/README.md)。
 
 ## 2. 构建与查看入口
 
@@ -25,7 +31,11 @@ npm run build
 node dist/cli.js --help
 node dist/cli.js deliberate --help
 node dist/cli.js mcp --help
+node dist/cli.js --version
+node scripts/test-mcp-client.mjs
 ```
+
+最后一项只使用 mock，检查 package/CLI/MCP 版本一致、默认 v1 和预期 partial。脚本可从其他工作目录通过其实际路径运行，请求限时 3 秒、主体总期限 20 秒，清理另有最多 2.5 秒期限。
 
 源码开发可用 `npm run dev -- --help`。`dist/` 继续被 Git 跟踪，构建后的变化需正常检查并随相应源码提交；当前仅修改文档时不应产生新的 dist 差异。
 

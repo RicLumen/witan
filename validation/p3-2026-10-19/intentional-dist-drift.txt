@@ -1,0 +1,10 @@
+diff --git a/dist/cli.js b/dist/cli.js
+index e522097..647217c 100644
+--- a/dist/cli.js
++++ b/dist/cli.js
+@@ -251,3 +251,5 @@ function renderReport(result) {
+     return lines.join('\n');
+ }
+ program.parse();
++
++// intentional tracked dist canary
