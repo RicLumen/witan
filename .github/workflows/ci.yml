@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.19.0'
+          cache: npm
+      - name: Pin npm
+        run: npm install --global npm@11.9.0
+      - name: Environment
+        run: |
+          node --version
+          npm --version
+          python3 --version
+      - name: Clean install
+        run: npm ci
+      - name: Unit tests
+        run: npm test -- --maxWorkers=2
+      - name: Types
+        run: npx tsc --noEmit
+      - name: Build
+        run: npm run build
+      - name: Verify tracked and new dist
+        run: |
+          git diff --exit-code -- dist/
+          test -z "$(git ls-files --others --exclude-standard -- dist/)"
+      - name: CLI help
+        run: |
+          node dist/cli.js --help
+          node dist/cli.js deliberate --help
+          node dist/cli.js mcp --help
+      - name: Version and MCP mock smoke from another cwd
+        timeout-minutes: 1
+        run: |
+          smoke_script="$GITHUB_WORKSPACE/scripts/test-mcp-client.mjs"
+          cd "$RUNNER_TEMP"
+          node "$smoke_script"
