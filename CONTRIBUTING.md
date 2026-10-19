@@ -1,0 +1,81 @@
+# Witan 开发协作规范（CONTRIBUTING）
+
+两人协作，先立规矩。这份文档是强制的——看不懂就问，问完再动手。
+
+## 0. 先读什么
+
+- `README.md`：产品定位与核心原则（模型无关、协议中立、优雅降级……）
+- `docs/consensus-v2.md`：v2 合议协议设计（当前默认协议）
+- `~/workspace/project-brief.md` / `~/workspace/architecture-plan.md`：项目全景（在小do 的机器上，不在仓库里）
+
+## 1. 分支规范（硬性）
+
+```
+main                        ← 稳定分支，永远可发布，禁止直接提交
+ ├─ release/v0.4            ← 版本分支，从 main 开；一个版本一条
+ │   ├─ feature/xxx         ← 功能分支，从版本分支开
+ │   └─ bugfix/xxx          ← 修复分支，从版本分支开
+ └─ feature/xxx             ← 没有开着的版本分支时，可直接从 main 开
+```
+
+- 版本完成后：`feature/*` → `release/vX.Y` → `main`，在 main 上打 tag。
+- `main` 只接受 merge，不接受直接 push 代码。
+
+## 2. Commit 规范
+
+Conventional Commits，一个 commit 只做一件事：
+
+- `feat(...)`：新功能
+- `fix(...)`：修 bug
+- `docs(...)`：文档 / review 报告
+- `build(...)`：构建产物（dist）
+- `refactor(...)` / `test(...)`：按字面
+
+**GPT review 修复必须单独一个 commit**，review 报告本身也要进仓库（可追溯）。
+例：`fix(consensus): close R2 round-3 bugs` + `docs: R3/R4 review reports`。
+
+## 3. 质量门（合并前必须全部满足）
+
+1. `npx vitest run` 全量通过（新增逻辑必须带回归测试，复现步骤即用例）
+2. `./node_modules/.bin/tsc --noEmit` 零错误
+3. `npm run build` 更新 `dist/`（dist 是跟踪的，构建产物一起提交）
+4. **GPT review 是质量门**：重要改动走一轮 GPT 评审（见 §4），P1 修完才能合
+
+## 4. GPT 评审流程
+
+1. 在仓库根写 `review-brief-<topic>.md`（评审任务书：范围、基线、验收标准）
+2. 跑 GPT（`~/workspace/bin/codex exec --model gpt-6.1-sol -c model_reasoning_effort="max"`），报告落 `REVIEW-<TOPIC>.md`
+3. 按报告修：小问题直接修；**如果复核后还有问题，允许让 GPT 直接改代码**（Riclumen 已授权）
+4. 修完重新跑质量门（§3），必要时再来一轮复核
+5. 任务书（`review-brief-*.md`、`fix-brief-*.md`）是过程草稿，**不进仓库**，留在本地即可
+
+## 5. Tag 规范
+
+- milestone tag 打在 `main` 上：`v0.1.0`（slice1）、`v0.2.0`（slice2 MCP）、`v0.3.0`（v2 协议）、`v0.3.1`（补丁）
+- 格式 `vX.Y.Z`，打完 push tag。
+
+## 6. 代码层面的约定
+
+- **v1 和 v2 协议共存**：`src/deliberation/` 是 v1（已冻结），`src/consensus/` 是 v2。
+  改 v2 别动 v1，反之亦然；共享文件（`src/cli.ts`、`src/config/`、`src/mcp/`）改动要两边回归。
+- **Provider 必须声明可用性**：认证方式、是否可用、配额水位；不能假设永远在线。
+- **配额按实际请求计量**：SDK 隐藏重试、并发预约都要进账本（见 R06 教训），同账户别名共用配额组。
+- **进程树必须收干净**：spawn 用进程组，kill 杀整组，shutdown 要取消业务 job（见 R10/R03 教训）。
+- **非法输入不能静默变成功**：结构化输出缺字段/类型错，必须报解析错误并影响整体状态（见 R08/R20 教训）。
+- 完整血泪史在各 `REVIEW-*.md` 里，动手前先翻。
+
+## 7. 环境注意事项（Hatch VM，会踩坑）
+
+- **VM 会被平台强制重启**（部署更新，常以小时计）：裸 `nohup` 后台进程会被杀，`/tmp` 会被清空。
+  长任务走 subagent / cron / systemd，或者**增量 commit 到仓库**（重启只丢几分钟）。
+- npm 默认源在这台 VM 上有 bug：全局安装用 `~/.npm-global`（已配好），或用 `/opt/hatch-image/bin/npm`。
+- Codex 沙箱内**不能 push 到 GitHub**（网络被拦），让它在仓库工作树里增量 commit，push 由宿主做。
+- Gemini 免费 API key 在 `~/.magpie/.env`（600 权限），**永远不要打印它的值**，也不要提交到仓库。
+  免费层输入可能被 Google 用于产品改进——别把未发表的研究想法喂进去。
+- `gh` CLI 已登录（走 Riclumen 授权的 device flow），push / 建 PR 直接用。
+
+## 8. 协作礼仪
+
+- 开工前 `git pull`，认领工作先说一声，避免同文件冲突。
+- 大改动（新协议、新 provider）先写设计 doc 进 `docs/`，两人对齐再动手。
+- 有疑问直接问，别猜；改了别人的代码，commit message 里写清楚为什么。
