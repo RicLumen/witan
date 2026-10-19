@@ -1,0 +1,92 @@
+{
+  "base": "f7e9d5775cbb7b10c88f8c2a1e0d1644d12495b7",
+  "tested_implementation_commit": "cf28bd40e0c9050d3c288db84aa7d8e0c4b6fb65",
+  "branch": "chore/p3-ci-release-metadata",
+  "product_version": "0.3.2",
+  "node": "24.19.0",
+  "npm": "11.9.0",
+  "python": "3.12.14",
+  "platform": "linux/x64",
+  "registry": "https://registry.npmjs.org/",
+  "original_npm_ci": {
+    "exit": 1,
+    "error": "EUSAGE",
+    "missing_optional_packages": 49
+  },
+  "lock_repair": {
+    "packages_before": 56,
+    "packages_after": 105,
+    "existing_dependency_versions_changed": 0,
+    "direct_dependency_ranges_changed": 0
+  },
+  "debian_clean_checkout": {
+    "os": "Debian 13",
+    "node_modules_before": false,
+    "npm_ci_exit": 0,
+    "test_files": 12,
+    "tests_passed": 260,
+    "types_exit": 0,
+    "build_exit": 0,
+    "dist_tracked_exit": 0,
+    "new_untracked_dist": [],
+    "three_cli_help_exits": [
+      0,
+      0,
+      0
+    ],
+    "source_and_built_cli_version": "0.3.2",
+    "outside_cwd_smoke_exit": 0,
+    "checkout_clean_after": true
+  },
+  "ubuntu_clean_checkout": {
+    "os": "Ubuntu 24.04 LTS",
+    "image": "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac",
+    "network": "none",
+    "runtime": "read-only existing Node/Python distributions and git executable",
+    "node_modules_before": false,
+    "install": "npm ci --offline --cache /npm-cache --no-audit --no-fund",
+    "npm_ci_exit": 0,
+    "test_files": 12,
+    "tests_passed": 260,
+    "types_exit": 0,
+    "build_exit": 0,
+    "dist_tracked_exit": 0,
+    "new_untracked_dist": [],
+    "three_cli_help_exits": [
+      0,
+      0,
+      0
+    ],
+    "outside_cwd_smoke_exit": 0,
+    "checkout_clean_after": true
+  },
+  "negative_checks": {
+    "unit_test_canary_exit": 1,
+    "tracked_dist_canary_exit": 1,
+    "new_dist_canary_exit": 1,
+    "isolated_checkout_clean_after_cleanup": true,
+    "github_actions_run": false
+  },
+  "github_actions": {
+    "status": "not_run",
+    "run_url": null,
+    "reason": "local-only scope; branch not pushed"
+  },
+  "historical_issue_states": {
+    "verified": 50,
+    "fixed-unverified": 13,
+    "deferred": 7,
+    "needs-verification": 1,
+    "open": 0,
+    "not-applicable": 0
+  },
+  "remaining_functional_issue": "CLI-V2-SCHEDULER (local registration only)",
+  "review": "independent review pending; implementation self-checks only",
+  "remote_actions": {
+    "push": false,
+    "pull_request": false,
+    "tag": false,
+    "release": false,
+    "npm_publish": false
+  }
+}

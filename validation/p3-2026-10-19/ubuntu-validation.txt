@@ -1,0 +1,110 @@
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.5 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+x86_64
+v24.19.0
+11.9.0
+Python 3.12.14
+git version 2.47.3
+
+added 55 packages in 4s
+
+> witan@0.3.2 test
+> vitest run --maxWorkers=2
+
+
+ RUN  v4.0.18 /checkout
+
+ ✓ .review-slice12-r2.test.ts (40 tests) 281ms
+ ✓ src/consensus-fixes.test.ts (63 tests) 497ms
+ ✓ src/consensus.test.ts (21 tests) 40ms
+ ✓ src/witan.test.ts (22 tests) 1230ms
+     ✓ R06: paces calls by rpm  1004ms
+ ✓ src/providers/cli/cli-r2.test.ts (14 tests) 7453ms
+     ✓ kills a SIGTERM-resistant child and grandchild before the timeout rejection settles  2041ms
+     ✓ reaps a hung --version process tree on cancellation  634ms
+     ✓ global cleanup awaits both chat and preflight process trees  646ms
+     ✓ reports a reaping failure explicitly and keeps the directory while a process is alive  3021ms
+     ✓ awaits exit before removing its directory, and refuses subsequent spawns  621ms
+ ✓ src/deliberation/scheduler-r2.test.ts (10 tests) 58ms
+ ✓ src/deliberation/output-r2.test.ts (31 tests) 25ms
+ ✓ src/mcp.test.ts (12 tests) 2540ms
+     ✓ rpm pacing is serialized across concurrent acquirers  2003ms
+     ✓ does not evict running/timeout jobs when trimming  502ms
+ ✓ src/config/config-r2.test.ts (27 tests) 69ms
+ ✓ src/mcp/mcp-r2.test.ts (11 tests) 16067ms
+     ✓ rejects null/fractional/nonfinite IDs and continues serving integer IDs and notifications  1161ms
+     ✓ rejects status job_id coercions even when an array contains a real ID  853ms
+     ✓ tree: EOF waits for cleanup and starts no later stage  1442ms
+     ✓ tree: SIGINT waits for cleanup and starts no later stage  1369ms
+     ✓ tree: SIGTERM waits for cleanup and starts no later stage  1421ms
+     ✓ version-hang: EOF waits for cleanup and starts no later stage  1614ms
+     ✓ version-hang: SIGINT waits for cleanup and starts no later stage  1316ms
+     ✓ version-hang: SIGTERM waits for cleanup and starts no later stage  1353ms
+   ✓ R15 CLI rejects numeric prefixes and enforces the round boundary  5468ms
+ ✓ scripts/test-mcp-client.test.ts (5 tests) 6317ms
+   ✓ checks built CLI/MCP versions and default v1 from another cwd and removes its temporary config  1065ms
+   ✓ bounds the request deadline and reaps an unresponsive server  2195ms
+   ✓ bounds the total deadline and reaps an unresponsive server  2816ms
+ ✓ src/providers/api/cancellation-r2.test.ts (4 tests) 85ms
+
+ Test Files  12 passed (12)
+      Tests  260 passed (260)
+   Start at  12:35:57
+   Duration  20.78s (transform 1.15s, setup 0ms, import 2.95s, tests 34.66s, environment 2ms)
+
+
+> witan@0.3.2 build
+> tsc
+
+Usage: witan [options] [command]
+
+Many models deliberate, one executes.
+
+Options:
+  -V, --version                 output the version number
+  -h, --help                    display help for command
+
+Commands:
+  init                          Write a starter config to ~/.witan/config.yaml
+  deliberate [options] <topic>  Run multi-model deliberation on a topic
+  doctor [options]              Check provider availability (honest about what
+                                is checked)
+  mcp [options]                 Start the MCP server over stdio (deliberate /
+                                deliberation_status tools)
+  help [command]                display help for command
+Usage: witan deliberate [options] <topic>
+
+Run multi-model deliberation on a topic
+
+Arguments:
+  topic                the question or task to deliberate
+
+Options:
+  -c, --config <path>  config file path
+  -r, --rounds <n>     debate rounds (overrides config)
+  --protocol <v>       deliberation protocol: v1|v2 (default v1)
+  -o, --output <path>  write JSON result to path
+  --report <path>      write markdown report to path
+  -h, --help           display help for command
+Usage: witan mcp [options]
+
+Start the MCP server over stdio (deliberate / deliberation_status tools)
+
+Options:
+  -c, --config <path>  config file path
+  -h, --help           display help for command
+0.3.2
+Versions match: package / CLI / MCP = 0.3.2
+[witan-mcp] shutdown (stdin EOF): stopping new calls, reaping child processes
+MCP smoke passed: default v1, expected partial, 5 mock calls, no real model requests

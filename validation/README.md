@@ -76,3 +76,13 @@ P1 已通过 PR #1 合并。P2 从 main `d6f552bb71c974dca31b50afe6ac28fbd618230
 逐问题台账共 71 项：verified 50、fixed-unverified 13、deferred 7、needs-verification 1，open/not-applicable 均为 0。verified 只适用于列明的历史基线或实际回归范围，不等于全部历史问题关闭，见[台账](../docs/reviews/status.md)。设计 R2-01..R2-09 按原问题根因归属，R2-10 的独立 A=0 边界单列，避免重复计数。
 
 P2 相对该 main 基线仅改变 Markdown；src、dist、依赖声明/锁文件、commands、scripts、隐藏测试与 CI 均无变化。原生 npm ci 锁文件缺项、脚本机器路径、版本显示偏差及台账未关闭项仍需后续独立处理；本轮还如实记录直接 CLI v2 未注入配额调度器的入口限制。P3/P4 未执行，未调用真实模型。
+
+## P3 可复现安装、CI 与版本治理：2026-10-19
+
+P2 已经 PR #2 合并；P3 从 main `f7e9d5775cbb7b10c88f8c2a1e0d1644d12495b7` 创建独立分支 `chore/p3-ci-release-metadata`。产品负责人确认当前包版本为 0.3.2，尚未发布。
+
+在 Debian 13 的全新检出中，真实在线 npm ci、12 文件/260 项测试、类型、构建、tracked/untracked dist 检查、三个 CLI help、CLI/MCP 版本和跨 cwd mock smoke 均通过。另一份 Ubuntu 24.04 x64 隔离检出在禁用网络、使用现有受信任运行时和 npm 缓存的条件下，也通过离线 npm ci 和上述检查，未复用 node_modules。原锁文件的 npm ci 失败日志保留，补齐 49 个 optional 条目，无已有依赖版本漂移。
+
+测试错误、已跟踪 dist 偏差、新增 dist 文件三种故障注入均被对应质量门拒绝（退出码 1），实验后检出恢复干净。这是本地命令证据；GitHub Actions 尚未运行，没有 Run URL，独立 Review 也尚待执行。
+
+完整范围、提交、环境、日志与剩余问题见 [P3 验收记录](p3-2026-10-19.md)。历史 71 项状态、E2E partial、默认协议与旧 Tag 不变；直接 CLI v2 scheduler 限制仅单独登记，P4 未实施。本阶段只完成本地提交，没有推送、PR、Tag 或发布。
