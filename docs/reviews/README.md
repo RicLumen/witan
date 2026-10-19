@@ -46,6 +46,6 @@
 
 ## 仓库治理复核
 
-- [P2 首轮复核](repository-governance/p2/round-01.md)：目标提交 `560ea3a`；未发现 P1，发现 1 项 P2（`GOV-P2-R01`，开发 Node.js 版本前置条件），待修。该命名空间与历史协议问题台账分开。
+- [P2 首轮复核](repository-governance/p2/round-01.md)：目标提交 `560ea3a`；未发现 P1，发现 1 项 P2（`GOV-P2-R01`，开发 Node.js 版本前置条件）。[修复后核对](repository-governance/p2/round-02.md)已验证该文档问题关闭，修复提交为 `ee4d7c8`。该命名空间与历史协议问题台账分开。
 
 返回[文档导航](../README.md)；当前检查结果见[验证索引](../../validation/README.md)。
