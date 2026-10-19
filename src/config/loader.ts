@@ -31,6 +31,7 @@ export function loadConfig(explicitPath?: string): WitanConfig {
   let raw: unknown = {};
   if (existsSync(path)) {
     raw = parse(readFileSync(path, 'utf-8'));
+    if (!isObject(raw) || Object.keys(raw).length === 0) throw new Error('Config document must be a non-empty mapping');
   }
   // Always expand env, including the built-in default (R13).
   const expanded = expandEnv({ ...structuredClone(DEFAULT_CONFIG), ...(raw as object) }) as WitanConfig;
@@ -42,14 +43,17 @@ export function loadConfig(explicitPath?: string): WitanConfig {
  * call (R15). Throws on error.
  */
 export function validateConfig(config: WitanConfig): void {
-  if (!config || typeof config !== 'object') throw new Error('Config is empty or invalid');
-  const participants = config.participants ?? {};
+  if (!isObject(config)) throw new Error('Config is empty or invalid');
+  if (config.version !== 1) throw new Error('Config version must be 1');
+  if (!isObject(config.participants)) throw new Error('participants must be an object');
+  const participants = config.participants;
   const ids = Object.keys(participants);
   if (ids.length === 0) throw new Error('No participants configured');
 
   const roles = config.roles;
-  if (!roles) throw new Error('Missing roles section');
+  if (!isObject(roles)) throw new Error('Missing or invalid roles section');
   const check = (role: string, id: string) => {
+    if (typeof id !== 'string' || !id.trim()) throw new Error(`Role "${role}" must reference a non-empty participant ID`);
     if (!ids.includes(id)) throw new Error(`Role "${role}" references unknown participant "${id}"`);
   };
   if (!Array.isArray(roles.deliberators) || roles.deliberators.length === 0) {
@@ -64,7 +68,10 @@ export function validateConfig(config: WitanConfig): void {
   check('verifier', roles.verifier);
 
   // Rounds: bounded positive integer.
-  const maxRounds = config.deliberation?.max_rounds ?? 3;
+  if (config.deliberation !== undefined && !isObject(config.deliberation)) {
+    throw new Error('deliberation must be an object');
+  }
+  const maxRounds = config.deliberation?.max_rounds === undefined ? 3 : config.deliberation.max_rounds;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) {
     throw new Error(`deliberation.max_rounds must be an integer 1..10, got ${maxRounds}`);
   }
@@ -76,7 +83,9 @@ export function validateConfig(config: WitanConfig): void {
 
   // Quota hints must be sane numbers when present.
   for (const [id, p] of Object.entries(participants)) {
-    if (p.quota) {
+    if (!id.trim() || !isObject(p)) throw new Error(`Participant "${id}": must be an object with a non-empty ID`);
+    if (p.quota !== undefined) {
+      if (!isObject(p.quota)) throw new Error(`Participant "${id}": quota must be an object`);
       for (const k of ['rpm', 'rpd'] as const) {
         const v = p.quota[k];
         if (v !== undefined && (!Number.isFinite(v) || (v as number) <= 0)) {
@@ -84,8 +93,18 @@ export function validateConfig(config: WitanConfig): void {
         }
       }
     }
-    if (!p.transport || typeof p.transport !== 'string') {
-      throw new Error(`Participant "${id}": missing transport`);
+    if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'].includes(p.transport)) {
+      throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
+    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group'] as const) {
+      if (p[field] !== undefined && typeof p[field] !== 'string') {
+        throw new Error(`Participant "${id}": ${field} must be a string`);
+      }
+    }
+    if (p.quota_group !== undefined && !p.quota_group.trim()) throw new Error(`Participant "${id}": quota_group must be non-empty`);
   }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

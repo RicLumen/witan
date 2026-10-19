@@ -11,6 +11,22 @@ import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
 import { OpenAICompatibleProvider } from './api/openai-compatible.js';
 import { MockProvider } from './mock.js';
+import { currentSignal, throwIfAborted } from '../utils/cancellation.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const providerScopes = new AsyncLocalStorage<Set<AIProvider>>();
+
+/** Own resources even when a caller (including frozen v2) returns early. */
+export async function withProviderScope<T>(fn: () => Promise<T>): Promise<T> {
+  const providers = new Set<AIProvider>();
+  return providerScopes.run(providers, async () => {
+    try { return await fn(); } finally {
+      const cleanup = await Promise.allSettled([...providers].map((provider) => provider.dispose?.()));
+      const failed = cleanup.filter((entry) => entry.status === 'rejected');
+      if (failed.length) throw new AggregateError(failed.map((entry) => entry.reason), 'Provider resource cleanup failed');
+    }
+  });
+}
 
 export function createProvider(id: string, cfg: ParticipantConfig): AIProvider {
   switch (cfg.transport) {
@@ -60,17 +76,31 @@ export interface ResolvedParticipant {
 export async function resolveParticipants(
   ids: string[],
   participants: Record<string, ParticipantConfig>,
-  create: (id: string, cfg: ParticipantConfig) => AIProvider = createProvider
+  create: (id: string, cfg: ParticipantConfig) => AIProvider = createProvider,
+  options: { signal?: AbortSignal; requireZeroTools?: boolean; onProvider?: (provider: AIProvider) => void } = {}
 ): Promise<ResolvedParticipant[]> {
+  const signal = currentSignal(options.signal);
   const results: ResolvedParticipant[] = [];
   for (const id of ids) {
+    throwIfAborted(signal);
     const cfg = participants[id];
     if (!cfg) throw new Error(`Unknown participant "${id}"`);
     const provider = create(id, cfg);
+    providerScopes.getStore()?.add(provider);
+    options.onProvider?.(provider);
     let status: ProviderStatus;
     try {
-      status = await provider.checkAvailability();
+      if (options.requireZeroTools && provider.toolPolicy !== 'disabled') {
+        status = {
+          available: false,
+          reason: 'tool_policy',
+          detail: `${provider.transport}: deliberation requires verified zero tools and session isolation; toolPolicy=${provider.toolPolicy ?? 'unknown'}. Use a tool-free API transport.`,
+        };
+      } else {
+        status = await provider.checkAvailability({ signal });
+      }
     } catch (err) {
+      throwIfAborted(signal);
       status = { available: false, reason: 'error', detail: (err as Error).message?.slice(0, 200) };
     }
     results.push({ id, provider, status });

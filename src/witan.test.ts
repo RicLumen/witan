@@ -26,7 +26,7 @@ function testConfig(): WitanConfig {
 }
 
 const summaryJson = (candidates: unknown[]) =>
-  `总结文本\n\`\`\`json\n${JSON.stringify({ candidates })}\n\`\`\``;
+  `总结文本\n\`\`\`json\n${JSON.stringify({ conclusion: '总结结论', candidates })}\n\`\`\``;
 const verifyJson = (passed: boolean, issues: string[] = []) =>
   `核验意见\n\`\`\`json\n${JSON.stringify({ passed, issues, corrected_summary: '' })}\n\`\`\``;
 const decideJson = (approved: unknown[], confidence = 'high', dissent: string[] = []) =>
@@ -235,7 +235,7 @@ describe('output parsing', () => {
   it('R20: invalid action items are dropped with errors, never promoted', () => {
     const errors: string[] = [];
     const items = parseActionItems(
-      [null, 42, 'text', {}, { owner: 'arbitrary-route', title: 'x' }, { title: 'ok', owner: 'executor' }],
+      [null, 42, 'text', {}, { owner: 'arbitrary-route', title: 'x' }, { title: 'ok', detail: 'do it', verification: 'check it', owner: 'executor' }],
       errors,
       'test'
     );

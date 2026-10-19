@@ -1,4 +1,4 @@
-import type { AIProvider, ChatMessage, ProviderStatus } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
 export declare class GeminiApiProvider implements AIProvider {
     readonly name: string;
     readonly transport = "gemini-api";
@@ -14,6 +14,6 @@ export declare class GeminiApiProvider implements AIProvider {
         baseURL?: string;
     });
     private getClient;
-    chat(messages: ChatMessage[], systemPrompt?: string): Promise<string>;
-    checkAvailability(): Promise<ProviderStatus>;
+    chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
+    checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
 }

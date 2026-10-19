@@ -13,6 +13,7 @@
  * Message validation (R04): malformed/foreign payloads get JSON-RPC errors,
  * never crash the process. Notifications (R07) never get responses.
  */
+import { killAllCliChildren } from '../providers/cli/base.js';
 const PROTOCOL_VERSION = '2024-11-05';
 const SHUTDOWN_GRACE_MS = 8000;
 /** Validate a parsed JSON value as a JSON-RPC request/notification (R04). Exported for testing. */
@@ -25,18 +26,21 @@ export function asRequest(value) {
         return { ok: false, error: 'jsonrpc must be "2.0"' };
     if (typeof o.method !== 'string' || !o.method)
         return { ok: false, error: 'method must be a non-empty string' };
-    if (o.id !== undefined && o.id !== null && typeof o.id !== 'string' && typeof o.id !== 'number') {
-        return { ok: false, error: 'id must be a string, number, or omitted (notification)' };
+    if (Object.prototype.hasOwnProperty.call(o, 'id') &&
+        typeof o.id !== 'string' && !(typeof o.id === 'number' && Number.isSafeInteger(o.id))) {
+        return { ok: false, error: 'id must be a string, finite integer, or omitted (notification)' };
     }
     if (o.params !== undefined && (typeof o.params !== 'object' || o.params === null || Array.isArray(o.params))) {
         return { ok: false, error: 'params must be an object when present' };
     }
     return { ok: true, req: value };
 }
-export function runMcpServer(opts) {
+export async function runMcpServer(opts) {
     const log = opts.onLog ?? (() => { });
     const tools = new Map(opts.tools.map((t) => [t.definition.name, t]));
     let shuttingDown = false;
+    let finish;
+    const stopped = new Promise((resolve) => { finish = resolve; });
     const send = (msg) => {
         try {
             process.stdout.write(JSON.stringify(msg) + '\n');
@@ -45,25 +49,44 @@ export function runMcpServer(opts) {
     };
     const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
     const replyError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
-    function shutdown(reason) {
+    async function shutdown(reason) {
         if (shuttingDown)
             return;
         shuttingDown = true;
         log(`shutdown (${reason}): stopping new calls, reaping child processes`);
+        let deadline;
         try {
-            opts.onShutdown?.();
+            await Promise.race([
+                Promise.resolve(opts.onShutdown?.()),
+                new Promise((_resolve, reject) => {
+                    deadline = setTimeout(() => reject(new Error('shutdown deadline exceeded')), SHUTDOWN_GRACE_MS);
+                }),
+            ]);
         }
         catch (err) {
-            log(`onShutdown error: ${err.message}`);
+            log(`shutdown error: ${err.message}`);
+            process.exitCode = 1;
         }
-        // Give in-flight work a grace period, then force exit.
-        setTimeout(() => {
-            log('shutdown grace expired, exiting');
-            process.exit(0);
-        }, SHUTDOWN_GRACE_MS).unref?.();
+        finally {
+            if (deadline)
+                clearTimeout(deadline);
+            try {
+                await killAllCliChildren();
+            }
+            catch (err) {
+                log(`process cleanup failed: ${err.message}`);
+                process.exitCode = 1;
+            }
+            process.stdin.off('data', onData);
+            process.stdin.off('end', onEnd);
+            process.off('SIGINT', onSigint);
+            process.off('SIGTERM', onSigterm);
+            process.stdin.pause();
+            finish();
+        }
     }
     async function handleRequest(req) {
-        const isNotification = req.id === undefined || req.id === null;
+        const isNotification = !Object.prototype.hasOwnProperty.call(req, 'id');
         // R07: notifications never get a response and never start tool work.
         if (isNotification) {
             if (req.method !== 'notifications/initialized' && req.method !== 'notifications/cancelled') {
@@ -100,6 +123,10 @@ export function runMcpServer(opts) {
                     return;
                 }
                 const args = params.arguments;
+                if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args))) {
+                    replyError(req.id, -32602, 'tools/call: arguments must be an object');
+                    return;
+                }
                 const tool = tools.get(name);
                 if (!tool) {
                     replyError(req.id, -32602, `Unknown tool: ${name}`);
@@ -125,7 +152,7 @@ export function runMcpServer(opts) {
     }
     let buffer = '';
     process.stdin.setEncoding('utf-8');
-    process.stdin.on('data', (chunk) => {
+    const onData = (chunk) => {
         if (shuttingDown)
             return;
         buffer += chunk;
@@ -148,7 +175,7 @@ export function runMcpServer(opts) {
             if (!checked.ok) {
                 // -32600 Invalid Request. No usable id → null.
                 const rawId = parsed?.id;
-                const id = typeof rawId === 'string' || typeof rawId === 'number' ? rawId : null;
+                const id = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId)) ? rawId : null;
                 replyError(id, -32600, `Invalid request: ${checked.error}`);
                 continue;
             }
@@ -161,9 +188,14 @@ export function runMcpServer(opts) {
                 }
             });
         }
-    });
-    process.stdin.on('end', () => shutdown('stdin EOF'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    };
+    const onEnd = () => { void shutdown('stdin EOF'); };
+    const onSigint = () => { void shutdown('SIGINT'); };
+    const onSigterm = () => { void shutdown('SIGTERM'); };
+    process.stdin.on('data', onData);
+    process.stdin.on('end', onEnd);
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
     process.stdin.resume();
+    await stopped;
 }

@@ -1,4 +1,4 @@
-import type { AIProvider, ChatMessage, ProviderStatus } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
 export declare class OpenAICompatibleProvider implements AIProvider {
     readonly name: string;
     readonly transport = "openai-compatible";
@@ -15,6 +15,6 @@ export declare class OpenAICompatibleProvider implements AIProvider {
         baseURL?: string;
     });
     private getClient;
-    chat(messages: ChatMessage[], systemPrompt?: string): Promise<string>;
-    checkAvailability(): Promise<ProviderStatus>;
+    chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
+    checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
 }

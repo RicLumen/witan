@@ -1,10 +1,12 @@
 // Retry with exponential backoff. Only transient errors are retried.
 // Quota (429) uses longer backoff — free tiers are thin.
+import { currentSignal, delay, throwIfAborted } from './cancellation.js';
 
 export interface RetryOptions {
   maxAttempts?: number;
   backoffMs?: number[];
   shouldRetry?: (error: unknown) => boolean;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_BACKOFF = [1000, 2000, 4000];
@@ -19,28 +21,46 @@ export function isQuotaError(error: unknown): boolean {
 
 export function isTransientError(error: unknown): boolean {
   if (error == null) return false;
-  const err = error as { code?: string; message?: string };
+  const err = error as { code?: string; message?: string; name?: string };
+  if (err.name === 'AbortError' || err.name === 'QuotaExceededError') return false;
+  if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.code ?? '') ||
+      /daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? '')) return false;
   if (['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED'].includes(err.code ?? '')) return true;
   if (isQuotaError(error)) return true;
   const msg = err.message?.toLowerCase() ?? '';
   return msg.includes('timeout') || msg.includes('503') || msg.includes('502');
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Respect both standard Retry-After (seconds/date) and provider millisecond hints. */
+export function retryAfterMs(error: unknown): number {
+  const headers = (error as { headers?: Headers | Record<string, string> })?.headers;
+  const read = (key: string) => headers instanceof Headers ? headers.get(key) :
+    Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === key)?.[1];
+  const milliseconds = Number(read('retry-after-ms'));
+  if (Number.isFinite(milliseconds) && milliseconds > 0) return milliseconds;
+  const value = read('retry-after');
+  if (!value) return 0;
+  const seconds = Number(value);
+  const wait = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(wait) ? Math.max(0, wait) : 0;
+}
 
 export async function withRetry<T>(fn: () => Promise<T>, opts?: RetryOptions): Promise<T> {
   const maxAttempts = opts?.maxAttempts ?? 3;
+  const signal = currentSignal(opts?.signal);
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    throwIfAborted(signal);
     try {
       return await fn();
     } catch (err) {
       lastError = err;
+      throwIfAborted(signal);
       const retryable = opts?.shouldRetry ? opts.shouldRetry(err) : isTransientError(err);
       if (!retryable || attempt === maxAttempts) throw err;
       const backoff = opts?.backoffMs ??
         (isQuotaError(err) ? QUOTA_BACKOFF : DEFAULT_BACKOFF);
-      await sleep(backoff[Math.min(attempt - 1, backoff.length - 1)]);
+      await delay(Math.max(retryAfterMs(err), backoff[Math.min(attempt - 1, backoff.length - 1)] ?? 0), signal);
     }
   }
   throw lastError;

@@ -1,202 +1,283 @@
-/**
- * Shared base for subscription-based CLI providers (codex, claude-code, ...).
- *
- * Deliberation boundary (R01): these providers are used for *thinking*, never
- * for acting. Two structural guards, not just prompts:
- *  1. Each deliberation runs in an isolated empty working directory, so even
- *     if the model reaches for tools there is nothing valuable to touch.
- *  2. No permission-bypass flags are ever passed. Codex uses read-only sandbox.
- */
+/** Managed CLI processes. Empty cwd is hygiene, not a zero-tool boundary. */
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { withRetry } from '../../utils/retry.js';
+import { abortError, currentSignal, delay, throwIfAborted, withoutAbortSignal } from '../../utils/cancellation.js';
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
-/**
- * Registry of live CLI child processes, for graceful shutdown (R03).
- * The MCP server kills these on EOF/SIGINT/SIGTERM instead of orphaning them.
- */
-const liveChildren = new Set();
-export function killAllCliChildren() {
-    for (const child of liveChildren) {
-        try {
-            child.kill('SIGTERM');
-        }
-        catch { /* ignore */ }
-    }
-    // Escalate shortly after for the stubborn ones.
-    setTimeout(() => {
-        for (const child of liveChildren) {
-            try {
-                child.kill('SIGKILL');
-            }
-            catch { /* ignore */ }
-        }
-    }, 3000).unref?.();
+const TERM_GRACE_MS = 500;
+const KILL_GRACE_MS = 1500;
+class CliCleanupError extends Error {
+    constructor(message) { super(message); this.name = 'CliCleanupError'; }
 }
-export function liveCliChildCount() {
-    return liveChildren.size;
+const liveChildren = new Set();
+export async function killAllCliChildren() {
+    const children = [...liveChildren];
+    const results = await Promise.allSettled(children.map((child) => child.stop(abortError())));
+    const finished = await Promise.allSettled(children.map((child) => child.finished));
+    const failures = [...results, ...finished.filter((result) => result.status === 'rejected' && result.reason instanceof CliCleanupError)]
+        .filter((result) => result.status === 'rejected');
+    if (failures.length)
+        throw new AggregateError(failures.map((result) => result.reason), 'CLI process tree cleanup failed');
+}
+export function liveCliChildCount() { return liveChildren.size; }
+function treeAlive(child) {
+    if (!child.pid)
+        return false;
+    if (process.platform === 'win32')
+        return child.exitCode === null && child.signalCode === null;
+    try {
+        process.kill(-child.pid, 0);
+    }
+    catch (error) {
+        if (error.code === 'ESRCH')
+            return false;
+        throw error;
+    }
+    if (process.platform === 'linux') {
+        // Orphan zombies cannot execute or hold pipes. Their final wait belongs to
+        // the OS reaper, not to this process (which is not their parent).
+        const namespace = readlinkSync('/proc/self/ns/pid');
+        let found = false;
+        const running = readdirSync('/proc').some((pid) => {
+            if (!/^[0-9]+$/.test(pid))
+                return false;
+            try {
+                if (readlinkSync(`/proc/${pid}/ns/pid`) !== namespace)
+                    return false;
+                const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+                const groups = status.match(/^NSpgid:\s+(.+)$/m)?.[1].trim().split(/\s+/);
+                if (Number(groups?.at(-1)) !== child.pid)
+                    return false;
+                found = true;
+                return !/^State:\s+[ZX]/m.test(status);
+            }
+            catch {
+                return false;
+            }
+        });
+        // procfs can show host PIDs in a container. NSpgid + namespace inode map
+        // groups correctly; lack of visibility must never be taken as proof of exit.
+        if (found)
+            return running;
+        try {
+            process.kill(-child.pid, 0);
+            return true;
+        }
+        catch (error) {
+            if (error.code === 'ESRCH')
+                return false;
+            throw error;
+        }
+    }
+    return true;
+}
+async function signalTree(child, signal) {
+    if (!child.pid)
+        return;
+    if (process.platform === 'win32') {
+        // taskkill /T is the platform's process-tree adapter. /F is escalation.
+        await new Promise((resolve, reject) => {
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', ...(signal === 'SIGKILL' ? ['/F'] : [])], { windowsHide: true, stdio: 'ignore' });
+            const timer = setTimeout(() => { killer.kill(); reject(new Error('taskkill did not exit')); }, KILL_GRACE_MS);
+            killer.on('error', (error) => { clearTimeout(timer); reject(error); });
+            killer.on('close', () => { clearTimeout(timer); resolve(); });
+        });
+        return;
+    }
+    try {
+        process.kill(-child.pid, signal);
+    }
+    catch (error) {
+        if (error.code !== 'ESRCH')
+            throw error;
+    }
+}
+async function terminateTree(child) {
+    for (const [signal, grace] of [['SIGTERM', TERM_GRACE_MS], ['SIGKILL', KILL_GRACE_MS]]) {
+        if (!treeAlive(child))
+            return;
+        await signalTree(child, signal);
+        const until = Date.now() + grace;
+        while (treeAlive(child) && Date.now() < until)
+            await delay(20, undefined);
+        if (!treeAlive(child))
+            return;
+    }
+    throw new Error(`CLI process tree ${child.pid} could not be reaped after SIGKILL`);
 }
 export class CliProviderBase {
     name;
     model;
-    /**
-     * CLI transports run the vendor CLI as a subprocess: the model keeps its
-     * native tool capability inside the CLI's sandbox. Read-only sandbox +
-     * isolated cwd mitigate, but do NOT verifiably disable tools —
-     * v2 zero-tool admission (§2 P5) therefore rejects CLI transports.
-     */
-    toolPolicy = 'sandboxed';
+    // These transports cannot prove complete tool/session isolation. Deliberation
+    // admission rejects them; vendor flags below are only additional hygiene.
+    toolPolicy = 'unknown';
     binary;
     cwd;
     timeoutMs;
+    ownsCwd;
+    disposed = false;
+    disposal;
+    cleanupFailure;
+    processes = new Set();
     constructor(opts) {
         this.name = opts.name;
-        this.binary = opts.binEnvVar && process.env[opts.binEnvVar]
-            ? process.env[opts.binEnvVar]
-            : opts.binary;
+        this.binary = opts.binEnvVar && process.env[opts.binEnvVar] ? process.env[opts.binEnvVar] : opts.binary;
         this.model = opts.model ?? '';
-        // Deliberation isolation: never inherit the user's project directory
-        // unless the caller explicitly opts in (executor role only).
+        this.ownsCwd = opts.cwd === undefined;
         this.cwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'witan-delib-'));
         this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     }
-    async chat(messages, systemPrompt) {
-        const prompt = this.buildPrompt(messages, systemPrompt);
-        return withRetry(() => this.runCli(prompt));
+    async chat(messages, systemPrompt, options) {
+        return this.runCli(this.buildPrompt(messages, systemPrompt), currentSignal(options?.signal));
     }
     buildPrompt(messages, systemPrompt) {
         const parts = [];
         if (systemPrompt)
             parts.push(`System instructions:\n${systemPrompt}`);
-        for (const m of messages) {
-            parts.push(`${m.role === 'assistant' ? 'Assistant' : 'User'}:\n${m.content}`);
-        }
+        for (const message of messages)
+            parts.push(`${message.role === 'assistant' ? 'Assistant' : 'User'}:\n${message.content}`);
         return parts.join('\n\n');
     }
-    runCli(prompt) {
-        return new Promise((resolve, reject) => {
-            let settled = false;
-            const settle = (fn) => { if (!settled) {
-                settled = true;
-                fn();
-            } };
-            const child = spawn(this.binary, this.buildArgs(), {
-                cwd: this.cwd,
-                stdio: ['pipe', 'pipe', 'pipe'],
-            });
-            liveChildren.add(child);
-            const untrack = () => { liveChildren.delete(child); };
-            let output = '';
-            let error = '';
-            // Deadline with escalation: SIGTERM, then SIGKILL (R10).
-            const killTimer = this.timeoutMs > 0
-                ? setTimeout(() => {
-                    child.kill('SIGTERM');
-                    setTimeout(() => {
-                        if (!settled) {
-                            try {
-                                child.kill('SIGKILL');
-                            }
-                            catch { /* already gone */ }
-                            settle(() => reject(new Error(`${this.binary} timed out after ${this.timeoutMs}ms and did not exit`)));
-                        }
-                    }, 5000).unref?.();
-                }, this.timeoutMs)
-                : undefined;
-            killTimer?.unref?.();
-            const cleanup = () => { if (killTimer)
-                clearTimeout(killTimer); };
-            child.stdout.on('data', (d) => { output += d.toString(); });
-            child.stderr.on('data', (d) => { error += d.toString(); });
-            child.on('error', (err) => {
-                cleanup();
-                untrack();
-                settle(() => reject(new Error(`${this.binary} not available: ${err.message}`)));
-            });
-            // stdin errors (EPIPE when the CLI exits early) must not crash the process (R11).
-            child.stdin.on('error', (err) => {
-                cleanup();
-                untrack();
-                try {
-                    child.kill('SIGKILL');
-                }
-                catch { /* ignore */ }
-                settle(() => reject(new Error(`${this.binary} stdin error: ${err.message}`)));
-            });
-            child.on('close', (code) => {
-                cleanup();
-                untrack();
-                settle(() => {
-                    if (code !== 0) {
-                        reject(new Error(`${this.binary} exited ${code}: ${error.slice(0, 500)}`));
-                        return;
-                    }
+    async runCli(prompt, signal = currentSignal()) {
+        const result = await this.runProcess(this.buildArgs(), prompt, this.timeoutMs, signal);
+        if (result.code !== 0)
+            throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
+        return this.parseOutput(result.output);
+    }
+    async runProcess(args, prompt, timeoutMs, signal) {
+        throwIfAborted(signal);
+        if (this.disposed)
+            throw new Error(`${this.name}: provider is disposed`);
+        const child = spawn(this.binary, args, {
+            cwd: this.cwd, detached: process.platform !== 'win32', windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let output = '';
+        let error = '';
+        let failure;
+        let code = null;
+        let closed = false;
+        let close;
+        const closedPromise = new Promise((resolve) => { close = resolve; });
+        let interrupt;
+        const interrupted = new Promise((resolve) => { interrupt = resolve; });
+        let termination;
+        const reap = () => {
+            if (!termination) {
+                // Run cleanup outside the cancelled context so it can finish reaping.
+                termination = withoutAbortSignal(() => terminateTree(child));
+                void termination.then(interrupt, (cleanupError) => {
+                    failure = new CliCleanupError(`${failure?.message ?? this.binary}; cleanup failed: ${cleanupError.message}`);
+                    interrupt();
+                });
+            }
+            return termination;
+        };
+        const stop = (reason) => { failure ??= reason; return reap(); };
+        const onAbort = () => { void stop(abortError(signal)).catch(() => { }); };
+        child.stdout.on('data', (chunk) => { output += chunk.toString(); });
+        child.stderr.on('data', (chunk) => { error += chunk.toString(); });
+        child.on('error', (err) => { failure ??= new Error(`${this.binary} not available: ${err.message}`); });
+        child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
+        child.on('exit', () => {
+            // A parent can exit while descendants still own its stdout/stderr pipes.
+            // Reap the group on exit instead of waiting for close until the deadline.
+            if (treeAlive(child))
+                void reap().catch(() => { });
+        });
+        child.stdin.on('error', (err) => { void stop(new Error(`${this.binary} stdin error: ${err.message}`)).catch(() => { }); });
+        const timer = timeoutMs > 0 ? setTimeout(() => {
+            void stop(new Error(`${this.binary} timed out after ${timeoutMs}ms`)).catch(() => { });
+        }, timeoutMs) : undefined;
+        signal?.addEventListener('abort', onAbort, { once: true });
+        const managed = { stop, finished: Promise.resolve() };
+        this.processes.add(managed);
+        liveChildren.add(managed);
+        const finished = (async () => {
+            try {
+                if (signal?.aborted)
+                    onAbort();
+                else {
                     try {
-                        resolve(this.parseOutput(output));
+                        child.stdin.end(prompt);
                     }
                     catch (err) {
-                        reject(err);
+                        void stop(new Error(`${this.binary} failed to write prompt: ${err.message}`)).catch(() => { });
                     }
-                });
-            });
-            try {
-                child.stdin.write(prompt);
-                child.stdin.end();
+                }
+                await Promise.race([closedPromise, interrupted]);
+                if (termination)
+                    await termination.catch(() => { });
+                else if (treeAlive(child))
+                    await withoutAbortSignal(() => terminateTree(child));
+                if (termination && !treeAlive(child)) {
+                    // Some descendants/hosts delay stream EOF after the OS confirms the
+                    // whole group has exited. Close our pipe handles before awaiting close.
+                    child.stdin.destroy();
+                    child.stdout.destroy();
+                    child.stderr.destroy();
+                }
+                if (!closed) {
+                    await new Promise((resolve, reject) => {
+                        const exitTimer = setTimeout(() => reject(new CliCleanupError(`${failure?.message ?? this.binary}; process pipes did not close after termination`)), KILL_GRACE_MS);
+                        void closedPromise.then(() => { clearTimeout(exitTimer); resolve(); });
+                    });
+                }
+                if (failure)
+                    throw failure;
+                return { code, output, error };
             }
             catch (err) {
-                cleanup();
-                untrack();
-                try {
-                    child.kill('SIGKILL');
-                }
-                catch { /* ignore */ }
-                settle(() => reject(new Error(`${this.binary} failed to write prompt: ${err.message}`)));
+                if (err instanceof CliCleanupError)
+                    this.cleanupFailure = err;
+                throw err;
             }
-        });
+            finally {
+                if (timer)
+                    clearTimeout(timer);
+                signal?.removeEventListener('abort', onAbort);
+                if (this.cleanupFailure) {
+                    child.stdin.destroy();
+                    child.stdout.destroy();
+                    child.stderr.destroy();
+                    child.unref();
+                }
+                this.processes.delete(managed);
+                liveChildren.delete(managed);
+            }
+        })();
+        managed.finished = finished;
+        return finished;
     }
-    async checkAvailability() {
-        return new Promise((resolve) => {
-            let settled = false;
-            const child = spawn(this.binary, ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
-            let out = '';
-            const timer = setTimeout(() => {
-                if (!settled) {
-                    settled = true;
-                    try {
-                        child.kill('SIGKILL');
-                    }
-                    catch { /* ignore */ }
-                    // --version proves the binary runs, NOT that the user is logged in
-                    // or has quota. Report that honestly (R17).
-                    resolve({ available: false, reason: 'error', detail: 'version check timed out' });
-                }
-            }, 10000);
-            timer.unref?.();
-            child.stdout.on('data', (d) => { out += d.toString(); });
-            child.on('error', () => {
-                if (!settled) {
-                    settled = true;
-                    clearTimeout(timer);
-                    resolve({ available: false, reason: 'not_installed', detail: `${this.binary} not found` });
-                }
-            });
-            child.on('close', (code) => {
-                if (!settled) {
-                    settled = true;
-                    clearTimeout(timer);
-                    if (code === 0) {
-                        resolve({
-                            available: true,
-                            detail: `binary ok: ${out.trim().slice(0, 80)} (login/quota not verified by --version)`,
-                        });
-                    }
-                    else {
-                        resolve({ available: false, reason: 'error', detail: `${this.binary} --version failed` });
-                    }
-                }
-            });
-        });
+    async checkAvailability(options) {
+        const signal = currentSignal(options?.signal);
+        try {
+            const result = await this.runProcess(['--version'], undefined, 10000, signal);
+            return result.code === 0 ? {
+                available: true,
+                detail: `binary ok: ${result.output.trim().slice(0, 80)} (login/quota not verified by --version; not admitted for zero-tool deliberation)`,
+            } : { available: false, reason: 'error', detail: `${this.binary} --version failed` };
+        }
+        catch (err) {
+            throwIfAborted(signal);
+            return { available: false, reason: err.message.includes('not available') ? 'not_installed' : 'error', detail: err.message };
+        }
+    }
+    dispose() {
+        this.disposed = true;
+        return this.disposal ??= (async () => {
+            const children = [...this.processes];
+            const stopped = await Promise.allSettled(children.map((child) => child.stop(abortError())));
+            const finished = await Promise.allSettled(children.map((child) => child.finished));
+            const failures = [...stopped, ...finished.filter((result) => result.status === 'rejected' && result.reason instanceof CliCleanupError)]
+                .filter((result) => result.status === 'rejected').map((result) => result.reason);
+            if (this.cleanupFailure)
+                failures.push(this.cleanupFailure);
+            if (failures.length)
+                throw new AggregateError(failures, `Provider process cleanup failed: ${failures.map((error) => error.message).join('; ')}`);
+            if (this.ownsCwd)
+                rmSync(this.cwd, { recursive: true, force: true });
+        })();
     }
 }

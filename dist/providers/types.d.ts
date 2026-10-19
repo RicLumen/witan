@@ -12,7 +12,7 @@ export interface ChatMessage {
 /** Availability state of a provider. Never assume a provider is usable. */
 export interface ProviderStatus {
     available: boolean;
-    /** Machine-readable reason when unavailable: 'no_auth' | 'quota_exhausted' | 'not_installed' | 'plan_ineligible' | 'error' */
+    /** Machine-readable reason, including no_auth, quota_exhausted, not_installed, tool_policy, error. */
     reason?: string;
     /** Human-readable detail. */
     detail?: string;
@@ -31,9 +31,15 @@ export interface AIProvider {
      * - 'unknown'：未声明。缺省为 'unknown'，v2 准入只接受 'disabled'。
      */
     readonly toolPolicy?: 'disabled' | 'sandboxed' | 'unknown';
-    chat(messages: ChatMessage[], systemPrompt?: string): Promise<string>;
+    /** One actual generation attempt; retries belong to the quota scheduler. */
+    chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
     /** Lightweight check. Must not consume meaningful quota. */
-    checkAvailability(): Promise<ProviderStatus>;
+    checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
+    /** Release resources owned by this instance after its processes have exited. */
+    dispose?(): void | Promise<void>;
+}
+export interface ProviderCallOptions {
+    signal?: AbortSignal;
 }
 /** Quota hints for scheduling (free tiers are thin). */
 export interface QuotaHints {

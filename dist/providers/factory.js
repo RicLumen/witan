@@ -3,6 +3,24 @@ import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
 import { OpenAICompatibleProvider } from './api/openai-compatible.js';
 import { MockProvider } from './mock.js';
+import { currentSignal, throwIfAborted } from '../utils/cancellation.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+const providerScopes = new AsyncLocalStorage();
+/** Own resources even when a caller (including frozen v2) returns early. */
+export async function withProviderScope(fn) {
+    const providers = new Set();
+    return providerScopes.run(providers, async () => {
+        try {
+            return await fn();
+        }
+        finally {
+            const cleanup = await Promise.allSettled([...providers].map((provider) => provider.dispose?.()));
+            const failed = cleanup.filter((entry) => entry.status === 'rejected');
+            if (failed.length)
+                throw new AggregateError(failed.map((entry) => entry.reason), 'Provider resource cleanup failed');
+        }
+    });
+}
 export function createProvider(id, cfg) {
     switch (cfg.transport) {
         case 'codex-cli':
@@ -37,18 +55,32 @@ export function createProvider(id, cfg) {
     }
 }
 /** Build providers for the given ids and check each one's availability. */
-export async function resolveParticipants(ids, participants, create = createProvider) {
+export async function resolveParticipants(ids, participants, create = createProvider, options = {}) {
+    const signal = currentSignal(options.signal);
     const results = [];
     for (const id of ids) {
+        throwIfAborted(signal);
         const cfg = participants[id];
         if (!cfg)
             throw new Error(`Unknown participant "${id}"`);
         const provider = create(id, cfg);
+        providerScopes.getStore()?.add(provider);
+        options.onProvider?.(provider);
         let status;
         try {
-            status = await provider.checkAvailability();
+            if (options.requireZeroTools && provider.toolPolicy !== 'disabled') {
+                status = {
+                    available: false,
+                    reason: 'tool_policy',
+                    detail: `${provider.transport}: deliberation requires verified zero tools and session isolation; toolPolicy=${provider.toolPolicy ?? 'unknown'}. Use a tool-free API transport.`,
+                };
+            }
+            else {
+                status = await provider.checkAvailability({ signal });
+            }
         }
         catch (err) {
+            throwIfAborted(signal);
             status = { available: false, reason: 'error', detail: err.message?.slice(0, 200) };
         }
         results.push({ id, provider, status });

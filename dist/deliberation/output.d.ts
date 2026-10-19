@@ -33,6 +33,7 @@ export interface VerificationResult {
     verifier: string;
     issues: string[];
     verifiedConclusion: string;
+    correctedSummary?: string;
     rawText: string;
 }
 export interface RoundResponse {
@@ -82,7 +83,13 @@ export declare function extractJsonBlock(text: string): unknown | null;
  * never auto-promoted to executable placeholders (R20).
  */
 export declare function parseActionItems(raw: unknown, errors: string[], context: string): ActionItem[];
+export declare function parseSummary(raw: unknown, errors: string[]): {
+    valid: boolean;
+    conclusion: string;
+    candidates: ActionItem[];
+};
 export interface ParsedVerification {
+    valid: boolean;
     status: 'passed' | 'failed' | 'unknown';
     issues: string[];
     correctedSummary: string;
@@ -90,6 +97,7 @@ export interface ParsedVerification {
 /** Strict verification parse. No substring guessing (R08). */
 export declare function parseVerification(raw: unknown, errors: string[]): ParsedVerification;
 export interface ParsedDecision {
+    valid: boolean;
     conclusion: string;
     confidence: 'high' | 'medium' | 'low' | 'unknown';
     dissent: string[];

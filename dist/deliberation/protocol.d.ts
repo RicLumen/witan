@@ -31,5 +31,6 @@ export interface DeliberationOptions {
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
     /** Override quota scheduler (testing). */
     scheduler?: QuotaScheduler;
+    signal?: AbortSignal;
 }
 export declare function deliberate(topic: string, config: WitanConfig, opts?: DeliberationOptions): Promise<DeliberationResult>;

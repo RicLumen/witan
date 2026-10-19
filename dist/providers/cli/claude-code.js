@@ -1,16 +1,18 @@
 /**
  * Claude Code CLI provider — requires a paid Claude plan (Pro+).
  *
- * No permission-bypass flags are passed. Runs in an isolated temp dir
- * (see base). Tool use during deliberation is further constrained by
- * keeping the working directory empty; the CLI's own permission model
- * applies for anything beyond that.
+ * Official tool/context controls, with conservative toolPolicy: managed policy
+ * and vendor version differences prevent proving full isolation here, so the
+ * deliberation preflight rejects this transport before launching it.
+ * https://code.claude.com/docs/en/cli-reference
  */
 import { CliProviderBase } from './base.js';
 export class ClaudeCodeProvider extends CliProviderBase {
     transport = 'claude-code';
     buildArgs() {
-        const args = ['--print'];
+        const args = ['--print', '--bare', '--tools', '', '--disallowedTools', 'mcp__*',
+            '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+            '--setting-sources', '', '--no-session-persistence'];
         if (this.model)
             args.push('--model', this.model);
         return args;

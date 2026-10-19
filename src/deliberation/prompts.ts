@@ -36,6 +36,7 @@ export const SUMMARIZER_PROMPT = `你是中立的总结者。你没有参与辩�
 
 然后在最后输出一个 \`\`\`json 代码块，严格遵守以下 schema（只输出 JSON，不要加注释）：
 {
+  "conclusion": "有效的非空总结结论",
   "candidates": [
     {"title": "行动标题", "detail": "具体要做什么", "owner": "executor 或 user，只能二选一", "verification": "如何验证完成"}
   ]
@@ -71,4 +72,5 @@ export const DECIDER_PROMPT = `你是决策者。基于辩论记录、总结和�
     {"title": "行动标题", "detail": "具体要做什么", "owner": "executor 或 user，只能二选一", "verification": "如何验证完成"}
   ]
 }
+必须逐条处理 verification.issues，在结论或 dissent 中说明如何解决或保留分歧；corrected_summary 不会撤销这些问题。
 approved_actions 是最终批准的可执行清单：只放你明确批准的项。被核验否决或你不同意的候选行动，不要放进来；没有可批准的就放空数组。`;
