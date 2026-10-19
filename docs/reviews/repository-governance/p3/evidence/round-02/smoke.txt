@@ -1,0 +1,3 @@
+Versions match: package / CLI / MCP = 0.3.2
+[witan-mcp] shutdown (stdin EOF): stopping new calls, reaping child processes
+MCP smoke passed: default v1, expected partial, 5 mock calls, no real model requests

@@ -1,0 +1,23 @@
+
+> witan@0.3.2 test
+> vitest run scripts/test-mcp-client.test.ts --maxWorkers=2 -t R1-01
+
+
+ RUN  v4.0.18 /workspace/witan
+
+ ✓ scripts/test-mcp-client.test.ts (14 tests | 10 skipped) 1834ms
+   ✓ R1-01 rejects final-same-chunk after a valid final response without a success log  468ms
+   ✓ R1-01 rejects final-next-chunk after a valid final response without a success log  497ms
+   ✓ R1-01 rejects final-tail after a valid final response without a success log  461ms
+   ✓ R1-01 rejects final-unmatched after a valid final response without a success log  406ms
+
+ Test Files  1 passed (1)
+      Tests  4 passed | 10 skipped (14)
+   Start at  13:24:09
+   Duration  2.22s (transform 171ms, setup 0ms, import 198ms, tests 1.83s, environment 0ms)
+
+npm notice
+npm notice New major version of npm available! 11.9.0 -> 12.2.0
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.0
+npm notice To update run: npm install -g npm@12.2.0
+npm notice

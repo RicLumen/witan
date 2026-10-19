@@ -3,7 +3,7 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: P3 based on main f7e9d57, MCP 2024-11-05 tools-only stdio
+applies_to: P3-R2 based on main b85664e, MCP 2024-11-05 tools-only stdio
 ---
 
 # MCP 集成与异步任务
@@ -61,4 +61,4 @@ stdin EOF、SIGINT、SIGTERM 会进入关闭：拒绝新任务、取消业务上
 
 JobManager 为 v1/v2 注入共享配额账本，跨同一服务内 job 计 RPM/RPD；这不提供跨进程持久账本，也不把 v2 启发式 token 计量变成真实 usage。原生 v2 结果保留的测试与限流遗留项见[问题台账](../reviews/status.md)。
 
-实际受控 stdio、非法报文和关闭测试见 [mcp-r2.test.ts](../../src/mcp/mcp-r2.test.ts)。[test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) 已改为可跨 cwd 的 mock smoke，检查版本、schema、默认 v1 和预期 partial；请求限时 3 秒、主体总期限 20 秒，finally 清理最多另用 2.5 秒。这些是客户端检查期限，不是服务端 max_duration_ms。历史 Codex 集成结论只对当时范围有效，真实模型的 [partial 记录](../../validation/README.md)也仍保留。
+实际受控 stdio、非法报文和关闭测试见 [mcp-r2.test.ts](../../src/mcp/mcp-r2.test.ts)。[test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) 已改为可跨 cwd 的 mock smoke，检查版本、schema、默认 v1 和预期 partial；当前仅支持 Linux/procfs，请求限时 3 秒、主体总期限 20 秒，finally 清理最多另用 2.5 秒。版本预检和 MCP 均按独立进程组清理；最终成功须等待 stdout 完整结束、进程退出和清理完成。额外响应/通知、未知或重复 ID、非法 JSON、无换行的非空尾部均按严格 smoke 策略失败，不能用较早的合法响应覆盖。每个 stdout/stderr 上限为 64 KiB；清理错误会随首个主错误一并报告。这些是客户端检查期限，不是服务端 max_duration_ms；主动 setsid 脱离进程组不在回收承诺内。历史 Codex 集成结论只对当时范围有效，真实模型的 [partial 记录](../../validation/README.md)也仍保留。

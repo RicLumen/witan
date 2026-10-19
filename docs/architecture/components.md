@@ -3,7 +3,7 @@ type: architecture
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: P3 based on main f7e9d57
+applies_to: P3-R2 based on main b85664e
 ---
 
 # 组件与实现入口
@@ -22,7 +22,7 @@ applies_to: P3 based on main f7e9d57
 | [src/mcp/jobs.ts](../../src/mcp/jobs.ts) | 参数校验、异步 job、缓存、共享配额、结果封装 | 不持久化；v1/v2 结果分别保留 |
 | [src/utils/](../../src/utils/) | AbortSignal 上下文、可取消等待、重试与 Retry-After | 被调度器、Provider 与 job 使用 |
 | [commands/](../../commands/) | Host 手动召集命令的集成材料 | `/deliberate` 默认 v2；不能当作 CLI 的默认值 |
-| [scripts/test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) | 可跨 cwd 的 CLI/MCP mock smoke | 版本、schema、默认 v1 和预期 partial；有请求/总期限与清理 |
+| [scripts/test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) | 可跨 cwd 的 CLI/MCP mock smoke | 版本、schema、默认 v1 和预期 partial；Linux 同组后代有界清理，晚到错误仍使 smoke 失败 |
 | [dist/](../../dist/) | TypeScript 编译生成且被 Git 跟踪的发布产物 | 包的 bin 入口是 `dist/cli.js`；仍需随源码同步构建 |
 
 `src/**/*.test.ts` 与根目录隐藏的 `.review-slice12-r2.test.ts` 都参与当前 Vitest 收集；隐藏文件没有在本轮搬迁。现有测试与历史探针的证据层级见[测试指南](../development/testing.md)。

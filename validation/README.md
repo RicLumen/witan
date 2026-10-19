@@ -86,3 +86,11 @@ P2 已经 PR #2 合并；P3 从 main `f7e9d5775cbb7b10c88f8c2a1e0d1644d12495b7` 
 测试错误、已跟踪 dist 偏差、新增 dist 文件三种故障注入均被对应质量门拒绝（退出码 1），实验后检出恢复干净。这是本地命令证据；GitHub Actions 尚未运行，没有 Run URL，独立 Review 也尚待执行。
 
 完整范围、提交、环境、日志与剩余问题见 [P3 验收记录](p3-2026-10-19.md)。历史 71 项状态、E2E partial、默认协议与旧 Tag 不变；直接 CLI v2 scheduler 限制仅单独登记，P4 未实施。本阶段只完成本地提交，没有推送、PR、Tag 或发布。
+
+## P3-R2 smoke 异常补修：2026-10-19
+
+P3 已通过 PR #3 合并，main 为 `b85664ecb0796764dac70836bfe495a3e774d90b`。新分支 `fix/p3-smoke-lifecycle` 的修复提交 `ba5cf3d` 处理晚到错误误报成功及版本预检/MCP 同组后代回收，不追溯改写上面的 P3 初次自检结论。
+
+旧主脚本上的两项新反例实际失败，修复后干净 npm ci、12 文件/281 项测试、类型、构建、dist 一致性和跨 cwd mock smoke 均通过。独立变异验证也确认忽略解析错误或退回直接子进程信号会令对应回归变红。Linux 同组回收、模拟 EPERM、宿主退出及 OS reaper 的证据边界见 [P3-R2 自检记录](../docs/reviews/repository-governance/p3/round-02.md)。
+
+本地补修尚待独立 Review 与新 PR 的真实 CI，不将实现者回归替代合并验收；GOV-P3-R1-01/02 单独跟踪，原有 71 项台账和历史 E2E partial 均不变。

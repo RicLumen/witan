@@ -47,5 +47,6 @@
 ## 仓库治理复核
 
 - [P2 首轮复核](repository-governance/p2/round-01.md)：目标提交 `560ea3a`；未发现 P1，发现 1 项 P2（`GOV-P2-R01`，开发 Node.js 版本前置条件）。[修复后核对](repository-governance/p2/round-02.md)已验证该文档问题关闭，修复提交为 `ee4d7c8`。该命名空间与历史协议问题台账分开。
+- [P3-R2 smoke 补修自检](repository-governance/p3/round-02.md)：修复提交 `ba5cf3d`，对应 `GOV-P3-R1-01` / `GOV-P3-R1-02`；新增反例在旧主脚本上失败，补修后本地回归通过。两项单独记为 fixed-unverified，等待独立 Review 与新 PR 的真实 CI；不改变历史 71 项状态。[原始输入任务书](repository-governance/p3/briefs/WITAN_P3_R2_SMOKE_FIX_BRIEF.md)按原文保存，不作为后续操作指令。
 
 返回[文档导航](../README.md)；当前检查结果见[验证索引](../../validation/README.md)。

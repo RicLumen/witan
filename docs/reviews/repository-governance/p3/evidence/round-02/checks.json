@@ -1,0 +1,88 @@
+{
+  "date": "2026-10-19",
+  "base": "b85664ecb0796764dac70836bfe495a3e774d90b",
+  "tested_fix_commit": "ba5cf3da8f6fd2836e799d11daa2bd5f8e3d4a40",
+  "branch": "fix/p3-smoke-lifecycle",
+  "environment": {
+    "os": "Debian 13",
+    "platform": "linux/x64",
+    "node": "24.19.0",
+    "npm": "11.9.0",
+    "python": "3.12.14"
+  },
+  "baseline": {
+    "clean_install_exit": 0,
+    "test_files": 12,
+    "tests_passed": 260,
+    "types_exit": 0,
+    "build_exit": 0,
+    "dist_diff_exit": 0
+  },
+  "before_fix": {
+    "source": "b85664ecb0796764dac70836bfe495a3e774d90b",
+    "selected_counterexamples": 2,
+    "test_failures": 2,
+    "other_tests_not_selected": 24,
+    "late_json_actual_exit": 0,
+    "descendant_case_watchdog_required": true
+  },
+  "after_fix": {
+    "test_files": 12,
+    "tests_passed": 281,
+    "skipped": 0,
+    "smoke_tests": 26,
+    "new_smoke_regressions": 21,
+    "clean_install_exit": 0,
+    "types_exit": 0,
+    "build_exit": 0,
+    "tracked_dist_diff_exit": 0,
+    "new_untracked_dist": [],
+    "normal_smoke_exit": 0,
+    "outside_cwd_smoke_exit": 0,
+    "product_version": "0.3.2",
+    "ordinary_mock": {
+      "protocol": "v1",
+      "status": "partial",
+      "calls": 5,
+      "action_items": []
+    },
+    "clean_checkout_after_validation": true
+  },
+  "mutations": [
+    {
+      "mutation": "late-error",
+      "selected_test": "R1-01 rejects final-same-chunk",
+      "exit": 1,
+      "expected": "regression rejects mutation"
+    },
+    {
+      "mutation": "direct-child-only",
+      "selected_test": "R1-02 bounds mcp-tree-hang",
+      "exit": 1,
+      "expected": "regression rejects mutation"
+    }
+  ],
+  "cleanup_failure_boundary": {
+    "normal_managed_group_cases": "no watchdog rescue; PID disappearance verified after OS waitpid",
+    "synthetic_permanent_EPERM_case": "Node host exits 1 before test cleanup releases denied groups; no claim of successful kill under EPERM",
+    "platform": "Linux/procfs only",
+    "setsid_escape": "outside process-group cleanup guarantee"
+  },
+  "governance_issues": {
+    "GOV-P3-R1-01": "fixed-unverified; author regressions passed, independent review pending",
+    "GOV-P3-R1-02": "fixed-unverified; author regressions passed, independent review pending"
+  },
+  "github_actions": {
+    "status": "not_run_for_fix_branch",
+    "run_url": null
+  },
+  "independent_review": "pending",
+  "remote_actions": {
+    "push": false,
+    "pull_request_created": false,
+    "merge": false,
+    "tag": false,
+    "publish": false
+  },
+  "evidence_normalization": "ANSI and trailing whitespace removed; failures and exit status retained"
+}

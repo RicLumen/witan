@@ -1,0 +1,51 @@
+
+> witan@0.3.2 test
+> vitest run --maxWorkers=2
+
+
+ RUN  v4.0.18 /tmp/witan-p3-r2-baseline-b1iVPP
+
+ ✓ .review-slice12-r2.test.ts (40 tests) 253ms
+ ✓ src/consensus-fixes.test.ts (63 tests) 351ms
+ ✓ src/consensus.test.ts (21 tests) 47ms
+ ✓ src/witan.test.ts (22 tests) 1130ms
+     ✓ R06: paces calls by rpm  1003ms
+ ✓ src/providers/cli/cli-r2.test.ts (14 tests) 8952ms
+     ✓ kills a SIGTERM-resistant child and grandchild before the timeout rejection settles  2546ms
+     ✓ reaps a hung --version process tree on cancellation  679ms
+     ✓ global cleanup awaits both chat and preflight process trees  961ms
+     ✓ reports a reaping failure explicitly and keeps the directory while a process is alive  3028ms
+     ✓ restores the directory baseline after a successful deliberation  763ms
+     ✓ awaits exit before removing its directory, and refuses subsequent spawns  709ms
+ ✓ src/deliberation/scheduler-r2.test.ts (10 tests) 83ms
+ ✓ src/deliberation/output-r2.test.ts (31 tests) 31ms
+ ✓ src/mcp.test.ts (12 tests) 2612ms
+     ✓ rpm pacing is serialized across concurrent acquirers  2008ms
+     ✓ does not evict running/timeout jobs when trimming  503ms
+ ✓ src/config/config-r2.test.ts (27 tests) 111ms
+ ✓ scripts/test-mcp-client.test.ts (5 tests) 6040ms
+   ✓ checks built CLI/MCP versions and default v1 from another cwd and removes its temporary config  1004ms
+   ✓ bounds the request deadline and reaps an unresponsive server  2164ms
+   ✓ bounds the total deadline and reaps an unresponsive server  2534ms
+ ✓ src/providers/api/cancellation-r2.test.ts (4 tests) 60ms
+ ✓ src/mcp/mcp-r2.test.ts (11 tests) 21588ms
+     ✓ rejects null/fractional/nonfinite IDs and continues serving integer IDs and notifications  2261ms
+     ✓ rejects status job_id coercions even when an array contains a real ID  1462ms
+     ✓ tree: EOF waits for cleanup and starts no later stage  2468ms
+     ✓ tree: SIGINT waits for cleanup and starts no later stage  1953ms
+     ✓ tree: SIGTERM waits for cleanup and starts no later stage  2120ms
+     ✓ version-hang: EOF waits for cleanup and starts no later stage  1487ms
+     ✓ version-hang: SIGINT waits for cleanup and starts no later stage  1964ms
+     ✓ version-hang: SIGTERM waits for cleanup and starts no later stage  2141ms
+   ✓ R15 CLI rejects numeric prefixes and enforces the round boundary  5676ms
+
+ Test Files  12 passed (12)
+      Tests  260 passed (260)
+   Start at  13:19:07
+   Duration  25.51s (transform 1.53s, setup 0ms, import 4.01s, tests 41.26s, environment 3ms)
+
+npm notice
+npm notice New major version of npm available! 11.9.0 -> 12.2.0
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.0
+npm notice To update run: npm install -g npm@12.2.0
+npm notice

@@ -3,7 +3,7 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: P3 based on main f7e9d57, Node 24.19.0 / npm 11.9.0
+applies_to: P3-R2 based on main b85664e, Node 24.19.0 / npm 11.9.0
 ---
 
 # 测试、构建与证据范围
@@ -25,7 +25,7 @@ node scripts/test-mcp-client.mjs
 git diff --check
 ```
 
-P2 历史记录为 **11 文件、255 项通过**；P3 增加 5 项 smoke 回归，合计 12 文件、260 项。总数是证据，不是未来必须凑齐的固定数量。根目录隐藏 `.review-slice12-r2.test.ts` 的 40 项也包含在当前收集中，不要因名字隐藏就跳过。
+P2 历史记录为 **11 文件、255 项通过**；P3 原先增加 5 项 smoke 回归，合计 12 文件、260 项；P3-R2 针对晚到错误和进程组生命周期再增加 21 项，合计 281 项。总数是证据，不是未来必须凑齐的固定数量。根目录隐藏 `.review-slice12-r2.test.ts` 的 40 项也包含在当前收集中，不要因名字隐藏就跳过。
 
 仅检查入口和元数据，不连接真实模型：
 
@@ -41,12 +41,18 @@ node dist/cli.js mcp --help
 
 | 入口 | 主要证据 |
 | --- | --- |
-| [smoke 回归](../../scripts/test-mcp-client.test.ts) | 实际 dist CLI/MCP 版本与默认 v1；跨 cwd、版本不一致、请求与总期限、子进程和临时文件清理 |
+| [smoke 回归](../../scripts/test-mcp-client.test.ts) | 实际 dist CLI/MCP 版本与默认 v1；跨 cwd、粘性失败、尾部解析、版本预检/MCP 同组后代、取消/超时/清理错误与宿主退出 |
 | [v1 基础测试](../../src/witan.test.ts)、[隐藏复核回归](../../.review-slice12-r2.test.ts) | 轮次隔离、角色降级、输出信任链及历史复现 |
 | [输出](../../src/deliberation/output-r2.test.ts)、[调度](../../src/deliberation/scheduler-r2.test.ts)、[配置](../../src/config/config-r2.test.ts) | 非法字段、真实 SDK/fetch 替身、重试计数、账户组与参数边界 |
 | [CLI 受控进程](../../src/providers/cli/cli-r2.test.ts)、[API 取消](../../src/providers/api/cancellation-r2.test.ts) | 无工具准入、期限、取消、进程树和所有权清理 |
 | [MCP](../../src/mcp.test.ts)、[实际 stdio](../../src/mcp/mcp-r2.test.ts) | JobManager、报文、跨 job 配额、EOF/信号与关闭 |
 | [v2 协议](../../src/consensus.test.ts)、[v2 回归](../../src/consensus-fixes.test.ts) | 计票、合并、风险、确认、原生结果与局部失败分支 |
+
+## Smoke 异常回归与边界
+
+[受管进程辅助模块](../../scripts/smoke-process.mjs)仅服务测试工具，没有替换生产 Provider。当前只支持 Linux/procfs；其他系统显式失败，主动 setsid 脱离的进程不在同组回收保证内。stdout/stderr 分别限制为 64 KiB，最终成功必须等到流尾检查、进程退出和清理结束。无 pending 时发生的晚到错误也会保留；清理错误不能覆盖首个主错误。
+
+进程树回归在独立 Node 宿主中调用同一 runSmoke API，并用 Python 的 Linux subreaper 仅执行 waitpid，便于断言孤儿 PID 最终消失；它不发送清理信号。7 秒看门狗只救援失败测试，正常回收用例明确断言从未触发。永久 EPERM 故障注入是例外：先由 subreaper 确认 Node 宿主已自行退出 1，再由测试清理被故意拒绝终止的进程组；它验证错误和宿主有界退出，不宣称权限不足时能杀死进程。
 
 ## 证据级别
 
