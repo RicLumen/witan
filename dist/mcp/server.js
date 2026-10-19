@@ -4,9 +4,9 @@
  * Speaks just enough MCP for a tools-only server:
  *   initialize → notifications/initialized → tools/list → tools/call → ping
  *
- * Hand-rolled (zero-dependency) because the environment's npm is broken;
- * the surface used here is small and stable. Swap in
- * @modelcontextprotocol/sdk when dependency installation works.
+ * Originally introduced while dependency installation was blocked.
+ * This small tools-only surface remains hand-rolled; SDK migration is
+ * a separate change from installation and release metadata maintenance.
  *
  * Shutdown (R03): stdin EOF, SIGINT, SIGTERM → stop accepting new calls,
  * terminate tracked CLI child processes, exit after a grace period.

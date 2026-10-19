@@ -3,25 +3,29 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: main d6f552b, existing installed dependencies
+applies_to: P3 based on main f7e9d57, Node 24.19.0 / npm 11.9.0
 ---
 
 # 测试、构建与证据范围
 
-开发与完整回归推荐使用 Node.js 24 LTS（已验证 24.19.0）；锁定工具链的其他版本范围见[快速开始](../guides/quickstart.md)。完整现有回归还需要 Python 3 和 Linux/POSIX 进程测试能力。当前云环境已有依赖；干净环境的原生 npm ci 仍因锁文件缺项失败，属于 P3 前置阻塞。不要通过升级依赖、改锁或禁用验证让纯文档 P2 看似完成安装整治。
+可复现验证使用 Node.js **24.19.0**、npm **11.9.0**；其他版本范围见[快速开始](../guides/quickstart.md)。完整回归还需要 Python 3 和 Linux/POSIX 进程测试能力。P3 已补齐 49 个 optional 锁文件条目，没有改变已有依赖版本；干净安装与原始失败记录见[validation](../../validation/README.md)。
 
 ## 质量门与入口
 
-在仓库根运行，保留命令的真实退出码和本轮日志：
+先在工作分支构建并提交对应 dist，再在另一份干净检出的仓库根运行，保留命令的真实退出码和本轮日志。npm ci 会清空该目录的 node_modules：
 
 ```bash
+npm ci
 npm test -- --maxWorkers=2
-./node_modules/.bin/tsc --noEmit
+npx tsc --noEmit
 npm run build
+git diff --exit-code -- dist/
+test -z "$(git ls-files --others --exclude-standard -- dist/)"
+node scripts/test-mcp-client.mjs
 git diff --check
 ```
 
-纯文档变化还应执行 `git diff --exit-code -- dist`。本轮基线和文档完成后的已安装依赖测试均为 **11 文件、255 项通过**；这是记录，不是未来必须凑齐的固定数量。根目录隐藏 `.review-slice12-r2.test.ts` 的 40 项也包含在当前收集中，不要因名字隐藏就跳过。
+P2 历史记录为 **11 文件、255 项通过**；P3 增加 5 项 smoke 回归，合计 12 文件、260 项。总数是证据，不是未来必须凑齐的固定数量。根目录隐藏 `.review-slice12-r2.test.ts` 的 40 项也包含在当前收集中，不要因名字隐藏就跳过。
 
 仅检查入口和元数据，不连接真实模型：
 
@@ -37,6 +41,7 @@ node dist/cli.js mcp --help
 
 | 入口 | 主要证据 |
 | --- | --- |
+| [smoke 回归](../../scripts/test-mcp-client.test.ts) | 实际 dist CLI/MCP 版本与默认 v1；跨 cwd、版本不一致、请求与总期限、子进程和临时文件清理 |
 | [v1 基础测试](../../src/witan.test.ts)、[隐藏复核回归](../../.review-slice12-r2.test.ts) | 轮次隔离、角色降级、输出信任链及历史复现 |
 | [输出](../../src/deliberation/output-r2.test.ts)、[调度](../../src/deliberation/scheduler-r2.test.ts)、[配置](../../src/config/config-r2.test.ts) | 非法字段、真实 SDK/fetch 替身、重试计数、账户组与参数边界 |
 | [CLI 受控进程](../../src/providers/cli/cli-r2.test.ts)、[API 取消](../../src/providers/api/cancellation-r2.test.ts) | 无工具准入、期限、取消、进程树和所有权清理 |
@@ -53,6 +58,8 @@ node dist/cli.js mcp --help
 
 ## 文档与零行为差异
 
-链接检查区分活动文档相对链接与历史绝对链接。P1 留存 136 处不可达的历史绝对链接，本轮不批量改写；新增活动文档不能引入断链或机器私有绝对路径。导航至少从首页分别到达 v1/v2、MCP 和问题台账。
+链接检查区分活动文档相对链接与历史绝对链接。P1 留存 136 处不可达的历史绝对链接，P2 恢复的设计报告另有 44 处，均不批量改写；新增活动文档不能引入断链或机器私有绝对路径。导航至少从首页分别到达 v1/v2、MCP 和问题台账。
 
-P2 以合并 P1 后的 main 为 BASE，检查 `git diff BASE -- src/ dist/ package.json package-lock.json commands/ scripts/` 应为空，另确认历史 Review/briefs、E2E 记录、隐藏测试和旧 Tag 没有变化。不要顺手移动测试或改变 dist 管理方式。
+P2 的零源码差异检查适用于当时的纯文档阶段。P3 允许锁文件、版本来源、smoke 和对应 dist 变更，应确认 src/deliberation、src/consensus、commands、MCP schema、历史 Review/briefs、E2E、隐藏测试与旧 Tag 没有变化。dist 仍被跟踪。
+
+[CI](../../.github/workflows/ci.yml)在 PR/main push 使用 Ubuntu 与同一 Node/npm，运行上述质量门及三个 CLI help，从其他 cwd 运行 smoke。首次远端 Run 尚待推送后验证；本地故障注入只能证明命令会拒绝测试失败和 dist 偏差。正式发布门槛见[发布流程](release-process.md)。

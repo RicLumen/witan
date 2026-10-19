@@ -3,7 +3,7 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: main d6f552b, MCP 2024-11-05 tools-only stdio
+applies_to: P3 based on main f7e9d57, MCP 2024-11-05 tools-only stdio
 ---
 
 # MCP 集成与异步任务
@@ -61,4 +61,4 @@ stdin EOF、SIGINT、SIGTERM 会进入关闭：拒绝新任务、取消业务上
 
 JobManager 为 v1/v2 注入共享配额账本，跨同一服务内 job 计 RPM/RPD；这不提供跨进程持久账本，也不把 v2 启发式 token 计量变成真实 usage。原生 v2 结果保留的测试与限流遗留项见[问题台账](../reviews/status.md)。
 
-实际受控 stdio、非法报文和关闭测试见 [mcp-r2.test.ts](../../src/mcp/mcp-r2.test.ts)。旧 [test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) 仍含机器路径，本轮没有更改其运行方式。历史 Codex 集成结论只对当时范围有效，真实模型的 [partial 记录](../../validation/README.md)也仍保留。
+实际受控 stdio、非法报文和关闭测试见 [mcp-r2.test.ts](../../src/mcp/mcp-r2.test.ts)。[test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) 已改为可跨 cwd 的 mock smoke，检查版本、schema、默认 v1 和预期 partial；请求限时 3 秒、主体总期限 20 秒，finally 清理最多另用 2.5 秒。这些是客户端检查期限，不是服务端 max_duration_ms。历史 Codex 集成结论只对当时范围有效，真实模型的 [partial 记录](../../validation/README.md)也仍保留。

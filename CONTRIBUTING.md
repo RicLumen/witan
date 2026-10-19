@@ -18,7 +18,7 @@ main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push �
 
 使用 Conventional Commits：feat、fix、docs、build、refactor、test。一个提交只做一件事；GPT Review 发现后的修复与评审报告分开提交，保持可追溯。dist 更新继续按现有规则进入提交。
 
-本轮治理不改变 CLI/MCP 默认协议、v1/v2 行为、Provider 策略或历史 Tag。版本显示、锁文件、CI 和脚本整治另开相应任务，不混进纯文档 PR。
+治理改动不改变 CLI/MCP 默认协议、v1/v2 行为、Provider 策略或历史 Tag。版本、锁文件、CI 和脚本维护应明确列入独立任务的范围，不混进纯文档 PR。
 
 ## 4. Spec 工作方式
 
@@ -28,12 +28,16 @@ main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push �
 
 ## 5. 质量门
 
-在仓库根执行：
+在另一份干净检出的仓库根执行（npm ci 会清空该目录的 node_modules）：
 
 ```bash
+npm ci
 npm test -- --maxWorkers=2
 ./node_modules/.bin/tsc --noEmit
 npm run build
+git diff --exit-code -- dist/
+test -z "$(git ls-files --others --exclude-standard -- dist/)"
+node scripts/test-mcp-client.mjs
 git diff --check
 ```
 
@@ -41,7 +45,7 @@ git diff --check
 
 dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Markdown 变化还应执行 `git diff --exit-code -- dist`。测试必须实际执行且统计有效，不能把零测试、跳过或历史通过数当作本轮结果。
 
-当前原生 npm ci 的锁文件缺项仍是干净环境与 P3 CI 的阻塞；在修复前，只能说明测试是在已有依赖环境中完成。工具条件、检查命令及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
+已补齐可选平台锁文件条目，指定工具链的干净安装已验证；[只读 CI](.github/workflows/ci.yml)在 PR 与 main push 执行同类检查，首次远端运行尚待验证。新增源码或版本元数据时，先在工作分支构建并提交对应 dist，再用干净检出验证零产物差异。工具条件、完整 CLI 帮助检查及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
 
 ## 6. Review 与任务书归档
 
@@ -60,7 +64,7 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 ## 8. 本地开发与配置
 
-开发与完整回归推荐使用 Node.js 24 LTS（已验证 24.19.0）；锁定工具链的其他版本范围见[快速开始](docs/guides/quickstart.md)。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
+开发与完整回归固定验证 Node.js 24.19.0 / npm 11.9.0；锁定工具链的其他版本范围见[快速开始](docs/guides/quickstart.md)。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
 
 配置默认在 `~/.witan/config.yaml`，密钥采用环境变量，本地真实账户文件和密钥不入库。init 只是模板，CLI 订阅适配器不满足当前审议准入。见[快速开始](docs/guides/quickstart.md)、[配置](docs/guides/configuration.md)及[Provider 指南](docs/guides/providers.md)。
 
@@ -68,4 +72,4 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 产品 Tag 在 main 上表示发布里程碑，例如 v0.1.0、v0.2.0、v0.3.0、v0.3.1；不修改或重打历史 Tag。产品版本、协议 v1/v2、设计修订和 Review 轮次分别维护。
 
-package.json、CLI、MCP 当前的 0.1.0 与已有 v0.3.1 Tag 不一致，留待 P3 同步；CHANGELOG、CI、Release Notes 与后续发布治理也属于 P3。本轮不声称已经提供这些自动化能力。
+package.json.version 是当前产品版本的单一来源，CLI/MCP 从它读取，lock 与 dist 同步。当前 0.3.2 已由负责人确认，仍未发布。按[发布流程](docs/development/release-process.md)、[CHANGELOG](CHANGELOG.md)和 [PR 模板](.github/pull_request_template.md)准备证据；CI 通过不构成发布授权，不自动推送、打 Tag 或创建 Release。
