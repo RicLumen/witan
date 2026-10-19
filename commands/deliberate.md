@@ -1,0 +1,39 @@
+---
+description: 发起一场 witan 多模型合议（convene a multi-model deliberation）
+---
+
+# /deliberate — 发起会议
+
+把一个难问题交给 witan，让多个模型合议、给出共识和行动项。你是会议召集人：**只有你觉得值得，才开这个会**（多模型成本随模型数接近平方增长，不要滥用）。
+
+## 参数
+
+```
+/deliberate [--effort quick|standard|deep] [--protocol v1|v2] <问题>
+```
+
+- `$ARGUMENTS` 里解析：可选 `--effort`（默认 `standard`；`quick`=1 轮便宜，`deep`=3 轮最贵）、`--protocol`（默认 `v2`，六阶段共识协议；`v1` 为老版辩论流程）。
+- 剩下全部文字即为合议问题。如果 `$ARGUMENTS` 为空或只有 flag、没有问题，**先问用户**要合议什么，不要自己编一个问题去跑。
+
+## 执行
+
+1. 运行（这一步可能耗时几分钟，**不要提前超时放弃**，必要时在后台跑）：
+
+```bash
+witan deliberate --protocol <v2|v1> "<问题>"
+```
+
+`--effort` 映射：`quick` 加 `--rounds 1`，`standard` 不加（用配置默认 2 轮），`deep` 加 `--rounds 3`。
+如需留档，加 `--report /tmp/witan-<时间戳>.md`。
+
+2. witan CLI 会直接输出合议报告。拿到结果后，用**人话**向用户汇报，不要贴原始 JSON：
+   - 结论状态：`completed`（达成共识）/ `blocked` / `deadlock`（未达成）
+   - 共识等级：`unanimous` / `supermajority` / `plurality_decider` / 无
+   - 行动项：逐条列出（内容 + 负责人）
+   - 关键异议：如果有 dissent，用一两句话说明反对意见是什么、最终如何处置的
+   - 如果是 `blocked`/`deadlock`，说明卡在哪一阶段、为什么
+
+## 注意事项
+
+- 这是**手动触发**：不要在任何自动流程里调用本命令。只有用户打出 `/deliberate` 才开会。
+- 问题越具体、约束给得越清楚，合议质量越高。如果用户的问题含糊，先追问一句再开跑，比跑完返工便宜。
