@@ -1,0 +1,72 @@
+
+> witan@0.3.2 test
+> vitest run --maxWorkers=2
+
+
+ RUN  v4.0.18 /tmp/witan-p3-r2-final-RNrAIO
+
+ ✓ src/consensus-fixes.test.ts (63 tests) 249ms
+ ✓ .review-slice12-r2.test.ts (40 tests) 1852ms
+     ✓ S2 R01/R05: timeout survives >100 finished jobs, later finishes, cap is restored; 11th active job rejected  1636ms
+ ✓ src/consensus.test.ts (21 tests) 77ms
+ ✓ src/witan.test.ts (22 tests) 1695ms
+     ✓ R06: paces calls by rpm  1513ms
+ ✓ src/providers/cli/cli-r2.test.ts (14 tests) 8249ms
+     ✓ kills a SIGTERM-resistant child and grandchild before the timeout rejection settles  2311ms
+     ✓ reaps a hung --version process tree on cancellation  751ms
+     ✓ global cleanup awaits both chat and preflight process trees  759ms
+     ✓ reports a reaping failure explicitly and keeps the directory while a process is alive  3029ms
+     ✓ restores the directory baseline after a successful deliberation  300ms
+     ✓ awaits exit before removing its directory, and refuses subsequent spawns  622ms
+ ✓ src/mcp/mcp-r2.test.ts (11 tests) 22946ms
+     ✓ rejects null/fractional/nonfinite IDs and continues serving integer IDs and notifications  1102ms
+     ✓ rejects status job_id coercions even when an array contains a real ID  1283ms
+     ✓ tree: EOF waits for cleanup and starts no later stage  1663ms
+     ✓ tree: SIGINT waits for cleanup and starts no later stage  1822ms
+     ✓ tree: SIGTERM waits for cleanup and starts no later stage  2273ms
+     ✓ version-hang: EOF waits for cleanup and starts no later stage  3110ms
+     ✓ version-hang: SIGINT waits for cleanup and starts no later stage  2851ms
+     ✓ version-hang: SIGTERM waits for cleanup and starts no later stage  3026ms
+   ✓ R15 CLI rejects numeric prefixes and enforces the round boundary  5745ms
+ ✓ src/deliberation/scheduler-r2.test.ts (10 tests) 122ms
+ ✓ src/deliberation/output-r2.test.ts (31 tests) 94ms
+ ✓ scripts/test-mcp-client.test.ts (26 tests) 38399ms
+   ✓ checks built CLI/MCP versions and default v1 from another cwd and removes its temporary config  2076ms
+   ✓ fails on mismatched mcp-version metadata  460ms
+   ✓ bounds the request deadline and reaps an unresponsive server  2254ms
+   ✓ bounds the total deadline and reaps an unresponsive server  2591ms
+   ✓ R1-01 rejects final-same-chunk after a valid final response without a success log  453ms
+   ✓ R1-01 rejects final-next-chunk after a valid final response without a success log  433ms
+   ✓ R1-01 rejects final-tail after a valid final response without a success log  413ms
+   ✓ R1-01 rejects final-unmatched after a valid final response without a success log  403ms
+   ✓ rejects early-exit and leaves no process or temporary config  354ms
+   ✓ rejects failed-result and leaves no process or temporary config  439ms
+   ✓ rejects version-tree-error and leaves no process or temporary config  1792ms
+   ✓ cleans mcp-tree-hang on external Abort and preserves the abort reason  2414ms
+   ✓ cleans version-tree-hang on external Abort and preserves the abort reason  2433ms
+   ✓ bounds version-output-limit without buffering indefinitely  313ms
+   ✓ bounds version-stderr-limit without buffering indefinitely  325ms
+   ✓ preserves the primary error and reports a kill failure while still reaping the group  2429ms
+   ✓ R1-02 bounds mcp-tree-hang and reaps inherited-pipe descendants without watchdog rescue  2785ms
+   ✓ R1-02 bounds version-tree-hang and reaps inherited-pipe descendants without watchdog rescue  2565ms
+   ✓ R1-02 bounds mcp-exit-tree and reaps inherited-pipe descendants without watchdog rescue  2858ms
+   ✓ R1-02 reaps version-tree-inherited even after a successful version preflight  2395ms
+   ✓ R1-02 reaps version-tree-closed-stdio even after a successful version preflight  2069ms
+   ✓ does not report success when preflight cleanup fails after a valid version  2197ms
+   ✓ Node host exits on permanent kill denial before test cleanup reaps the denied group  3448ms
+ ✓ src/config/config-r2.test.ts (27 tests) 150ms
+ ✓ src/providers/api/cancellation-r2.test.ts (4 tests) 62ms
+ ✓ src/mcp.test.ts (12 tests) 2791ms
+     ✓ rpm pacing is serialized across concurrent acquirers  2007ms
+     ✓ does not evict running/timeout jobs when trimming  527ms
+
+ Test Files  12 passed (12)
+      Tests  281 passed (281)
+   Start at  13:31:55
+   Duration  45.57s (transform 2.73s, setup 0ms, import 7.60s, tests 76.69s, environment 2ms)
+
+npm notice
+npm notice New major version of npm available! 11.9.0 -> 12.2.0
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.0
+npm notice To update run: npm install -g npm@12.2.0
+npm notice

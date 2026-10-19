@@ -3,7 +3,7 @@ type: guide
 status: draft
 owner: RicLumen
 last_verified_at: 2026-10-19
-applies_to: P3 based on main f7e9d57, Node 24.19.0 / npm 11.9.0
+applies_to: P3-R2 based on main b85664e, Node 24.19.0 / npm 11.9.0
 ---
 
 # 本地启动与离线验证
@@ -35,7 +35,7 @@ node dist/cli.js --version
 node scripts/test-mcp-client.mjs
 ```
 
-最后一项只使用 mock，检查 package/CLI/MCP 版本一致、默认 v1 和预期 partial。脚本可从其他工作目录通过其实际路径运行，请求限时 3 秒、主体总期限 20 秒，清理另有最多 2.5 秒期限。
+最后一项目前仅支持 Linux（需要 procfs），只使用 mock，检查 package/CLI/MCP 版本一致、默认 v1 和预期 partial。脚本可跨工作目录运行；请求限时 3 秒、主体总期限 20 秒，清理另有最多 2.5 秒期限。版本预检和 MCP 各使用独立进程组，EOF → SIGTERM → SIGKILL 有界回收同组后代；不承诺回收主动 setsid 脱离的进程。
 
 源码开发可用 `npm run dev -- --help`。`dist/` 继续被 Git 跟踪，构建后的变化需正常检查并随相应源码提交；当前仅修改文档时不应产生新的 dist 差异。
 
