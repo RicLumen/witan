@@ -1,89 +1,71 @@
-# Witan 开发协作规范（CONTRIBUTING）
+# Witan 开发协作规范
 
-两人协作，先立规矩。这份文档是强制的——看不懂就问，问完再动手。
+## 1. 开始之前
 
-## 0. 先读什么
+阅读 [README](README.md)、[架构总览](docs/architecture/overview.md)、相关[协议规范](docs/README.md)与[评审台账](docs/reviews/status.md)。当前代码和明确的证据是事实来源，不依赖开发者私有机器目录。
 
-- `README.md`：产品定位与核心原则（模型无关、协议中立、优雅降级……）
-- [v2 合议协议设计](docs/protocols/consensus-v2.md)：Host `/deliberate` 命令默认 v2；直接 CLI/MCP 默认 v1
-- `~/workspace/docs/project-brief.md` / `~/workspace/docs/architecture-plan.md`：项目全景（在小do 的机器上，不在仓库里）
+开工前 `git fetch origin --tags`，检查工作区与远端 main，保留用户已有改动。每个云任务已有隔离环境，使用现有 checkout；除非用户要求，不另建 worktree。
 
-## 1. 分支规范（硬性）
+## 2. 两人协作与分支
 
+main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push 业务变更。开工时说明范围，避免两人改同一文件；P1、P2、P3 分别使用独立分支和提交/PR。
+
+有版本分支时，功能/修复分支从 release/vX.Y 创建，完成后经 PR 合回版本分支，再经 PR 合回 main。没有版本分支时，从更新后的 main 创建工作分支。docs/chore 分支同样遵守 PR 审阅门槛，不把下一阶段混入已完成阶段。
+
+同步已有本地 main 采用 `git pull --ff-only`；合并冲突先检查来源，不通过重置或覆盖丢弃他人工作。涉及别人维护的模块应说明改动理由。
+
+## 3. Commit 与范围
+
+使用 Conventional Commits：feat、fix、docs、build、refactor、test。一个提交只做一件事；GPT Review 发现后的修复与评审报告分开提交，保持可追溯。dist 更新继续按现有规则进入提交。
+
+本轮治理不改变 CLI/MCP 默认协议、v1/v2 行为、Provider 策略或历史 Tag。版本显示、锁文件、CI 和脚本整治另开相应任务，不混进纯文档 PR。
+
+## 4. Spec 工作方式
+
+大改动（新协议、新 Provider、新阶段）先写 Spec，包含目标、范围、非目标、设计和验收标准；对齐后再实现。协议放在 docs/protocols，架构放在 docs/architecture，使用说明放在 docs/guides，避免多处重复维护互相冲突的事实。
+
+实现必须忠于约定；发现偏离先说明并更新 Spec。小修、文案或回归补充可直接执行相应质量门。历史设计要求不自动等于当前已验证实现，差异必须记录。
+
+## 5. 质量门
+
+在仓库根执行：
+
+```bash
+npm test -- --maxWorkers=2
+./node_modules/.bin/tsc --noEmit
+npm run build
+git diff --check
 ```
-main                        ← 稳定分支，永远可发布，禁止直接提交
- ├─ release/v0.4            ← 版本分支，从 main 开；一个版本一条
- │   ├─ feature/xxx         ← 功能分支，从版本分支开
- │   └─ bugfix/xxx          ← 修复分支，从版本分支开
- └─ feature/xxx             ← 没有开着的版本分支时，可直接从 main 开
-```
 
-- 版本完成后：`feature/*` → `release/vX.Y` → `main`，在 main 上打 tag。
-- `main` 只接受 merge，不接受直接 push 代码。
+重要改动需要 GPT Review，P1 严重度问题修复并复核后才能合并。新增运行逻辑要有能复现问题的回归测试；纯文档变化验证内容、链接和无行为差异，不为凑数量添加测试。
 
-## 2. Commit 规范
+dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Markdown 变化还应执行 `git diff --exit-code -- dist`。测试必须实际执行且统计有效，不能把零测试、跳过或历史通过数当作本轮结果。
 
-Conventional Commits，一个 commit 只做一件事：
+当前原生 npm ci 的锁文件缺项仍是干净环境与 P3 CI 的阻塞；在修复前，只能说明测试是在已有依赖环境中完成。工具条件、检查命令及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
 
-- `feat(...)`：新功能
-- `fix(...)`：修 bug
-- `docs(...)`：文档 / review 报告
-- `build(...)`：构建产物（dist）
-- `refactor(...)` / `test(...)`：按字面
+## 6. Review 与任务书归档
 
-**GPT review 修复必须单独一个 commit**，review 报告本身也要进仓库（可追溯）。
-例：`fix(consensus): close R2 round-3 bugs` + `docs: R3/R4 review reports`。
+流程为 Spec → 实现 → Review → 修复 → 复核，状态和证据各自记录。可通过可用的 Codex CLI 发起 GPT 复核；不要依赖某台机器私有的可执行文件路径。所选模型、基线、检查范围与命令应写入正式报告。
 
-## 3. 质量门（合并前必须全部满足）
+正式报告归档到 docs/reviews 下的 scope/阶段/轮次路径；最终 Review/Fix 任务书可归档至相应 briefs 目录。临时草稿与个人实验留在仓库外或本地忽略区域，不入库。已有归档不因新规则删除或改写。
 
-1. `npx vitest run` 全量通过（新增逻辑必须带回归测试，复现步骤即用例）
-2. `./node_modules/.bin/tsc --noEmit` 零错误
-3. `npm run build` 更新 `dist/`（dist 是跟踪的，构建产物一起提交）
-4. **GPT review 是质量门**：重要改动走一轮 GPT 评审（见 §4），P1 修完才能合
+原始问题编号保留，台账使用 scope 唯一 ID，例如 S1-R01、S2-R01、CV2-D-R01、CV2-I-R01。修复提交不自动等于 verified；引用历史复核时注明基线与局部范围。详细规则见[评审流程](docs/development/review-process.md)。
 
-## 4. GPT 评审流程
+## 7. 协议与资源回归
 
-1. 在仓库根写 `review-brief-<topic>.md`（评审任务书：范围、基线、验收标准）
-2. 跑 GPT（`~/workspace/bin/codex exec --model gpt-6.1-sol -c model_reasoning_effort="max"`），报告按 scope 和轮次归档到 `docs/reviews/<scope>/round-<NN>.md`（见[评审导航](docs/reviews/README.md)）
-3. 按报告修：小问题直接修；**如果复核后还有问题，允许让 GPT 直接改代码**（Riclumen 已授权）
-4. 修完重新跑质量门（§3），必要时再来一轮复核
-5. 任务书（`review-brief-*.md`、`fix-brief-*.md`）是过程草稿，**不进仓库**，留在本地即可
+- v1 是 src/deliberation 的冻结协议，v2 位于 src/consensus；修改一侧不顺便改另一侧。
+- CLI、MCP、配置、Provider 或共享调度器变更，需要覆盖两协议相关回归。直接 CLI/MCP 默认 v1，Host 命令默认 v2；统一默认值需要单独契约与回归计划。
+- Provider 明确工具能力和可用性，不把预检写成登录/生成配额保证。配额按入口实际调度范围说明，同账户别名使用 quota_group。
+- 非法结构不能静默变成功；行动必须来自协议允许的结果。取消、进程树及资源释放要有明确所有权与错误报告。
 
-## 5. Tag 规范
+## 8. 本地开发与配置
 
-- milestone tag 打在 `main` 上：`v0.1.0`（slice1）、`v0.2.0`（slice2 MCP）、`v0.3.0`（v2 协议）、`v0.3.1`（补丁）
-- 格式 `vX.Y.Z`，打完 push tag。
+Node.js ≥20，推荐 LTS。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
 
-## 6. 代码层面的约定
+配置默认在 `~/.witan/config.yaml`，密钥采用环境变量，本地真实账户文件和密钥不入库。init 只是模板，CLI 订阅适配器不满足当前审议准入。见[快速开始](docs/guides/quickstart.md)、[配置](docs/guides/configuration.md)及[Provider 指南](docs/guides/providers.md)。
 
-- **v1 和 v2 协议共存**：`src/deliberation/` 是 v1（已冻结），`src/consensus/` 是 v2。
-  改 v2 别动 v1，反之亦然；共享文件（`src/cli.ts`、`src/config/`、`src/mcp/`）改动要两边回归。
-- **Provider 必须声明可用性**：认证方式、是否可用、配额水位；不能假设永远在线。
-- **配额按实际请求计量**：SDK 隐藏重试、并发预约都要进账本（见 R06 教训），同账户别名共用配额组。
-- **进程树必须收干净**：spawn 用进程组，kill 杀整组，shutdown 要取消业务 job（见 R10/R03 教训）。
-- **非法输入不能静默变成功**：结构化输出缺字段/类型错，必须报解析错误并影响整体状态（见 R08/R20 教训）。
-- 完整血泪史见[历史评审索引](docs/reviews/README.md)，动手前先翻。
+## 9. Tag 与发布边界
 
-## 7. 本地开发环境
+产品 Tag 在 main 上表示发布里程碑，例如 v0.1.0、v0.2.0、v0.3.0、v0.3.1；不修改或重打历史 Tag。产品版本、协议 v1/v2、设计修订和 Review 轮次分别维护。
 
-- Node.js ≥ 20（推荐 LTS）。`npm install` 装依赖，`npm run build` 编译到 `dist/`，`npm test` 跑测试。
-- 本地跑：`npm run dev -- deliberate "你的问题"`（tsx 直接跑 TS 源码，免编译）。
-- 全局用：`npm run build && npm link`，之后直接 `witan deliberate ...`。
-- 配置在 `~/.witan/config.yaml`（participants / roles / quota），仓库里**不要**放任何真实 key。
-- API key 走环境变量或本地配置文件；免费层输入可能被厂商用于产品改进，别把未发表的研究想法喂进去。
-- `dist/` 是跟踪的：改完代码记得 `npm run build` 并一起提交。
-
-## 9. Spec 工作方式（硬性）
-
-AI coding 不写 spec 就是在赌运气。大改动（新协议、新 provider、新阶段）必须先写 spec 再动手：
-
-1. 在 `docs/` 写 `<topic>.md`，包含：**目标、范围、非目标、设计、验收标准**。
-   范例：[v2 合议协议设计](docs/protocols/consensus-v2.md)（六阶段协议就是这么走过来的）。
-2. Spec 先对齐（两人或 GPT 评审都行），再写代码。实现必须忠于 spec，偏离了先改 spec。
-3. 小修小补（bugfix、文案、测试补充）不用写 spec，直接走 §3 质量门。
-
-## 8. 协作礼仪
-
-- 开工前 `git pull`，认领工作先说一声，避免同文件冲突。
-- 大改动（新协议、新 provider）先写设计 doc 进 `docs/`，两人对齐再动手。
-- 有疑问直接问，别猜；改了别人的代码，commit message 里写清楚为什么。
+package.json、CLI、MCP 当前的 0.1.0 与已有 v0.3.1 Tag 不一致，留待 P3 同步；CHANGELOG、CI、Release Notes 与后续发布治理也属于 P3。本轮不声称已经提供这些自动化能力。

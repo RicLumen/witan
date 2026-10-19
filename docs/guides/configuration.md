@@ -1,0 +1,69 @@
+---
+type: guide
+status: draft
+owner: RicLumen
+last_verified_at: 2026-10-19
+applies_to: main d6f552b
+---
+
+# 配置、角色与配额
+
+配置路径由[loader](../../src/config/loader.ts)解析：显式 `-c/--config` 必须存在，默认路径为 `~/.witan/config.yaml`。只有缺少默认文件才使用内置起始配置；空、非法或非映射 YAML 会报错。`init` 不覆盖已有用户文件。
+
+配置文件与内置默认值做**顶层浅合并**，不是深层递归补齐；例如自行提供 `roles` 时，应给出完整角色集合。所有配置值中的 `${VAR}` 在运行时展开，未设置的变量展开为空字符串，数组和嵌套对象也会处理。
+
+## API 配置示例
+
+下列模型名和端点均是占位示例，需替换成账户实际支持的值。密钥仅通过环境变量提供，不在仓库提交账户配置或真实密钥。
+
+```yaml
+version: 1
+participants:
+  fast:
+    transport: openai-compatible
+    base_url: https://api.example.com/v1
+    model: YOUR_FAST_MODEL
+    api_key: ${WITAN_API_KEY}
+    quota_group: shared-account
+    quota: { rpm: 10, rpd: 100 }
+  deep:
+    transport: openai-compatible
+    base_url: https://api.example.com/v1
+    model: YOUR_DEEP_MODEL
+    api_key: ${WITAN_API_KEY}
+    quota_group: shared-account
+    quota: { rpm: 10, rpd: 100 }
+roles:
+  deliberators: [fast, deep]
+  summarizer: fast
+  verifier: deep
+  decider: fast
+deliberation:
+  max_rounds: 3
+```
+
+`participants` 的 key 是稳定 participant ID；模型名不是角色名。`deliberators` 不可重复，所有角色必须引用存在的 participant。v1 使用总结者、核验者和决策者；v2 以 deliberators 与 decider 为主要入口，并按阶段选择主张者和批评者。共用 YAML 的 CLI/MCP 仍要求完整角色配置。v2 至少需要满足多参与者 quorum，不能把同账户别名数量当成独立性的实证。
+
+可选 `system_prompt` 是 participant 配置的一部分；v1 把它与 deliberator 提示组合，不能假定 v2 的阶段提示也会注入该字段。支持字段与校验见[配置类型](../../src/config/types.ts)及[loader](../../src/config/loader.ts)。
+
+## 轮数与入口差异
+
+- CLI v1：配置 `max_rounds` 默认 3，显式 `--rounds` 覆盖，范围 1..10。
+- MCP v1：`effort=quick/standard/deep` 映射 1/2/3 轮，覆盖配置轮数。
+- v2：采用 `consensus_v2` 的专用阶段参数，例如 `refine_rounds`、`confirm_revote_max` 和 `budget_cap_tokens`；不要把 v1 的 `--rounds` 或 MCP `effort` 当作 v2 的阶段预算开关。默认值和范围见[规范 §9](../protocols/consensus-v2.md)及[运行时校验](../../src/consensus/types.ts)。
+
+`budget_cap_tokens` 当前是启发式预算约束，不是实际服务账单硬上限，见[未关闭限制](../reviews/status.md)。
+
+## 配额覆盖范围
+
+`quota.rpm/rpd` 是正数配额提示；相同账户别名应设置相同 `quota_group`，已知多个限额按较严格值合并。
+
+| 入口 | 当前调度路径 |
+| --- | --- |
+| 直接 CLI v1 | 新建 scheduler，配额组传给调度器；本次进程内有效 |
+| MCP v1/v2 | JobManager 注入共享 QuotaLedger 与配额组映射，同一 MCP 进程内跨 job 共享 |
+| 直接 CLI v2 | CLI 未注入 scheduler；meteredCall 无 scheduler 时直接调用 provider，不能依赖这条入口兑现 RPM/RPD 或 quota_group |
+
+最后一项由 [CLI](../../src/cli.ts)、[v2 编排](../../src/consensus/protocol.ts)和[meteredCall](../../src/consensus/metering.ts)静态核对，本次未另作真实端点限流验证。进程之间、重启之后没有持久化共享账本；分布式限额不能由当前实现保证。
+
+对于已走调度器的入口，每次实际生成尝试均计次数，失败及重试也计入；预检模型枚举不计生成次数。v1 的 `callsMade` 和 v2 的逻辑调用统计不能假定具有相同口径，v2 token/usage 台账限制见[评审台账](../reviews/status.md)。

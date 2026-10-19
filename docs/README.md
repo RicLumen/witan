@@ -1,28 +1,29 @@
 # Witan 文档导航
 
-本索引导航仓库现有文档与实现。产品规划见 [ROADMAP](../ROADMAP.md)，历史评审结论与当前验证结果分别查阅对应记录。
+[项目首页](../README.md)说明产品定位和最小入口；[ROADMAP](../ROADMAP.md)说明已知限制与未来安排。文档以 main d6f552b 的源码和保留的评审证据核对，2026-10-19 更新。
 
-## 从哪里开始
+## 架构、协议与使用
 
-| 要了解的内容 | 当前入口 |
+| 分类 | 文档 |
 | --- | --- |
-| 项目定位与能力介绍 | [项目 README](../README.md) |
-| 架构与模块边界 | [v1 实现](../src/deliberation/)、[v2 实现](../src/consensus/)、[MCP](../src/mcp/)、[Provider](../src/providers/)；独立架构总览待 P2 补齐 |
-| 协议契约 | [v2 六阶段共识规范](protocols/consensus-v2.md)；v1 当前通过[协议实现](../src/deliberation/protocol.ts)与[回归测试](../src/witan.test.ts)定位行为，独立规范待 P2 补齐 |
-| 安装、开发与使用指南 | [CONTRIBUTING](../CONTRIBUTING.md)、[Host `/deliberate` 命令](../commands/deliberate.md)；配置与 MCP 独立指南待 P2 补齐 |
-| 评审与历史证据 | [评审索引及旧文件映射](reviews/README.md) |
-| 验证记录与结果效力 | [验证索引](../validation/README.md) |
+| 架构 | [系统边界与数据流](architecture/overview.md)、[组件与实现入口](architecture/components.md) |
+| 协议 | [Protocol v1](protocols/deliberation-v1.md)、[Protocol v2](protocols/consensus-v2.md) |
+| 使用指南 | [快速开始](guides/quickstart.md)、[配置与配额](guides/configuration.md)、[Provider 支持](guides/providers.md)、[MCP 集成](guides/mcp-integration.md) |
+| Host 集成材料 | [手动 /deliberate 命令](../commands/deliberate.md) |
+| 开发 | [贡献规范](../CONTRIBUTING.md)、[评审流程](development/review-process.md)、[测试与证据](development/testing.md) |
+| 历史与验收 | [评审索引/原路径映射](reviews/README.md)、[逐问题状态台账](reviews/status.md)、[验证记录](../validation/README.md) |
 
-## 协议选择
+架构描述当前组件和权限，协议描述契约与实现差异，指南说明操作，Review 保存历史发现及其基线。不能以规划替代已实现能力，或用后续单项复核覆盖全部历史问题。
 
-- 直接 CLI `witan deliberate` 未传 `--protocol` 时默认 **v1**，见 [CLI 入口](../src/cli.ts)。
-- MCP `deliberate` 未传 `protocol` 时默认 **v1**，见 [MCP 参数处理](../src/mcp/jobs.ts)。
-- Host [`/deliberate` 命令](../commands/deliberate.md)默认选择 **v2**，并显式传给 CLI。
+## 四种版本
 
-这三处默认值沿用当前实现；本次目录迁移没有统一或更改默认协议。协议 v1/v2 与产品版本、评审轮次分别命名。
+- **产品版本**：Git Tag 与发布元数据。已有 v0.3.1 Tag，但 package/CLI/MCP 仍报 0.1.0，留待 P3 同步。
+- **协议版本**：v1/v2 是两种合议行为，可在一个产品版本共存。CLI/MCP 默认 v1，Host 命令默认 v2。
+- **Spec 修订**：由设计文档的 Git 历史追踪，不把“第三版设计稿”当作产品版本。
+- **Review 轮次**：某个 scope 的 round-01、round-02 等；设计与实现评审分别编号。
 
-## 规范迁移与后续范围
+## 事实与证据
 
-原 `docs/consensus-v2.md` 已迁入 [protocols/consensus-v2.md](protocols/consensus-v2.md)。其标题状态与设计修订叙述沿用原规范，不能据此认定当前实现已逐项验收。原规范开头的“第二轮复核”叙述与被引用的实现复核统计存在不一致，设计与实现评审应按[评审索引](reviews/README.md)分别阅读，状态核对留待 P2。
+[问题台账](reviews/status.md)为原始问题提供唯一 ID、修复依据和针对性复核范围。历史报告正文与旧路径映射保留，现行文档使用相对路径。
 
-本次为 P0/P1 的基线、归档与导航整理。架构总览、独立 v1 规范、完整指南、逐问题状态表和 README 内容重写属于 P2；CI、发布元数据与源码模块化也不在本次范围内。
+当前依赖环境可运行回归，不表示干净环境 npm ci 已修复；mock 与真实 E2E 分开，partial 历史结果不升级为通过。P2 未改变源码、默认协议、依赖、版本、CI 或 dist 策略；P3/P4 仍为后续阶段。

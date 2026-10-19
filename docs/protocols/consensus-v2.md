@@ -1,10 +1,26 @@
-# witan 合议协议 v2（设计稿）
+---
+type: spec
+status: implemented
+owner: RicLumen
+last_verified_at: 2026-10-19
+applies_to: main d6f552b, Protocol v2 with known limitations
+---
 
-> 状态：设计评审第二轮（2026-10-18）。v1 = 盲审轮 → 交叉质询 → 总结 → 核验 → 判定（已实现，`src/deliberation/`）。
-> v2 目标：在模型数量增长时仍可控 token 成本，让多模型**达成共识**而非仅仅"辩论过"。
-> 评审历史：GPT-6.1-sol max [第一轮评审](../reviews/consensus-v2/design/round-01.md)（11 P1 / 5 P2）已全部处理；[第二轮复核](../reviews/consensus-v2/implementation/round-02.md)（4 通过 / 12 部分通过，R2-01～R2-10）已全部处理。本稿为第三版。
+# Protocol v2：六阶段共识规范
 
-文档入口：[文档导航](../README.md) · [评审范围与历史文件映射](../reviews/README.md)。
+> 本规范已有 [TypeScript 实现](../../src/consensus/protocol.ts)，与 [Protocol v1](deliberation-v1.md)共存。implemented 表示已有实现，不表示所有设计条款或历史问题已验收通过。直接 CLI/MCP 默认 v1，Host `/deliberate` 命令默认 v2；产品版本与协议版本分别命名。
+
+## 文档修订与证据边界
+
+设计正文经 79d045c、4e93e4a 修订；以 Git 历史追踪 Spec 修订，不沿用“设计评审第二轮”作为当前实现状态。P2 只更新本头部与现行导航，§1 起的设计正文保留。
+
+- [设计首轮](../reviews/consensus-v2/design/round-01.md)：11 P1、5 P2；[设计第二轮](../reviews/consensus-v2/design/round-02.md)：4 项通过、12 项部分通过，并提出 R2-01..R2-10。后者从 Git 历史恢复，与[实现第二轮](../reviews/consensus-v2/implementation/round-02.md)是不同报告。
+- [实现 R1～R4](../reviews/README.md)各有独立基线。R4 只验证 R-04/R-08/R-10/R-11，不代表实现 R-01..R-25 全部关闭；逐项状态见[台账](../reviews/status.md)。
+- 真实 token/usage 与硬上限、完整可重放审计、异议/风险及包确认的部分校验仍有限制。正文中的“必须”是目标契约，不能据此把未实现的要求写成运行保障。
+- 默认 embedding 为保守 null adapter，未接真实模型；直接 CLI v2 未注入共享配额调度器。具体入口限制见[配置指南](../guides/configuration.md)。
+- §8 保留了历史建议制、触发清单等设计描述；当前产品方向与 Host 命令采取显式召集，相关产品差异见 [ROADMAP](../../ROADMAP.md)，本轮不改调用行为或重写历史正文。
+
+返回[文档导航](../README.md)。
 
 ## §1 背景：v1 的三个问题
 
