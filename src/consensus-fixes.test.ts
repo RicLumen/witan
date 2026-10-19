@@ -1,5 +1,5 @@
 /**
- * 共识协议 v2 的 review 回归测试（REVIEW-CONSENSUS-V2-IMPL.md R-01～R-25）。
+ * 共识协议 v2 的 review 回归测试（docs/reviews/consensus-v2/implementation/round-01.md R-01～R-25）。
  *
  * 每个测试对应评审报告中的复现场景，验证修复：
  * - R-01 小预算零调用；R-02 zero-tool 准入；R-03 弃权 quorum；

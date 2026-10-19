@@ -1,7 +1,7 @@
 /**
  * 共识协议 v2 测试：host 纯函数 + mock provider 端到端。
  *
- * 覆盖 docs/consensus-v2.md 的 R2 验收场景：
+ * 覆盖 docs/protocols/consensus-v2.md 的 R2 验收场景：
  * - 80% top-1 不被总分淘汰（多数保护）
  * - reject 超时不能把支持率从 1/2 洗成 2/3（分母=冻结 E）
  * - A=0 时 decider 授权也不给共识

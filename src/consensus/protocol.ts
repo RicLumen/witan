@@ -1,5 +1,5 @@
 /**
- * 共识协议 v2 编排器（docs/consensus-v2.md §5 六阶段）。
+ * 共识协议 v2 编排器（docs/protocols/consensus-v2.md §5 六阶段）。
  *
  * - 逐字按设计文档实现；v1（src/deliberation/）不动，两者共存。
  * - 所有聚合/校验走 host.ts 纯函数；provider 只做"发 prompt 收 JSON"。

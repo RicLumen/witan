@@ -1,7 +1,7 @@
 /**
  * 共识协议 v2 的 host 侧纯函数（无 IO、可单元测试）。
  *
- * 逐字对应 docs/consensus-v2.md：
+ * 逐字对应 docs/protocols/consensus-v2.md：
  * - §4.2 quorum 与分母口径（冻结 E）
  * - §5 Phase 2 票面校验、聚合（top1 主分/score 次分/多数保护>50%/K_eff）、平票检测
  * - §5 Phase 3 合并映射（每人每方向只计一次权重）、代表选择规则

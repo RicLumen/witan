@@ -15,6 +15,8 @@ description: 发起一场 witan 多模型合议（convene a multi-model delibera
 - `$ARGUMENTS` 里解析：可选 `--effort`（默认 `standard`；`quick`=1 轮便宜，`deep`=3 轮最贵）、`--protocol`（默认 `v2`，六阶段共识协议；`v1` 为老版辩论流程）。
 - 剩下全部文字即为合议问题。如果 `$ARGUMENTS` 为空或只有 flag、没有问题，**先问用户**要合议什么，不要自己编一个问题去跑。
 
+这里的默认 v2 是 Host 命令的选择；直接使用 CLI 或 MCP 时，未指定 `protocol` 仍默认 v1。协议规范和实现入口见[文档导航](../docs/README.md)。
+
 ## 执行
 
 1. 运行（这一步可能耗时几分钟，**不要提前超时放弃**，必要时在后台跑）：
