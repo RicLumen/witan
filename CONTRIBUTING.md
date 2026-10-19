@@ -60,7 +60,7 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 ## 8. 本地开发与配置
 
-Node.js ≥20，推荐 LTS。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
+开发与完整回归推荐使用 Node.js 24 LTS（已验证 24.19.0）；锁定工具链的其他版本范围见[快速开始](docs/guides/quickstart.md)。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
 
 配置默认在 `~/.witan/config.yaml`，密钥采用环境变量，本地真实账户文件和密钥不入库。init 只是模板，CLI 订阅适配器不满足当前审议准入。见[快速开始](docs/guides/quickstart.md)、[配置](docs/guides/configuration.md)及[Provider 指南](docs/guides/providers.md)。
 

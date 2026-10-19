@@ -8,7 +8,7 @@ applies_to: main d6f552b, existing installed dependencies
 
 # 测试、构建与证据范围
 
-Node.js ≥20；完整现有回归还需要 Python 3 和 Linux/POSIX 进程测试能力。当前云环境已有依赖；干净环境的原生 npm ci 仍因锁文件缺项失败，属于 P3 前置阻塞。不要通过升级依赖、改锁或禁用验证让纯文档 P2 看似完成安装整治。
+开发与完整回归推荐使用 Node.js 24 LTS（已验证 24.19.0）；锁定工具链的其他版本范围见[快速开始](../guides/quickstart.md)。完整现有回归还需要 Python 3 和 Linux/POSIX 进程测试能力。当前云环境已有依赖；干净环境的原生 npm ci 仍因锁文件缺项失败，属于 P3 前置阻塞。不要通过升级依赖、改锁或禁用验证让纯文档 P2 看似完成安装整治。
 
 ## 质量门与入口
 

@@ -22,7 +22,7 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 
 ## 最小使用路径
 
-1. 准备 Node.js ≥20 与依赖。**当前原生 npm ci 存在锁文件可选平台条目缺失问题**，新机器零配置安装尚未通过验证；已有依赖环境的准备和可重复检查见[快速开始](docs/guides/quickstart.md)。
+1. 开发与测试推荐使用 Node.js 24 LTS（已验证 24.19.0），并准备依赖。**当前原生 npm ci 存在锁文件可选平台条目缺失问题**，新机器零配置安装尚未通过验证；锁定工具链的版本范围、已有依赖环境的准备和可重复检查见[快速开始](docs/guides/quickstart.md)。
 2. 在仓库根运行 `npm run build`，再运行 `node dist/cli.js --help`。源码开发可用 `npm run dev -- --help`。
 3. 按快速开始使用两名 mock 做离线检查，或按[配置指南](docs/guides/configuration.md)准备真实 API 配置。`node dist/cli.js init` 只生成起始模板，默认 CLI 角色和模型需要替换或核对，不能直接当作可用服务。
 

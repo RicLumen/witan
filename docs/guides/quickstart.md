@@ -10,7 +10,9 @@ applies_to: main d6f552b, existing installed dependencies
 
 ## 1. 检查前置条件
 
-使用 Node.js ≥20，推荐当前 LTS；依赖采用 npm。完整回归中受控进程树测试还需要 Python 3 和 Linux/POSIX 能力。本次云环境验证使用 Node.js 24.19.0、npm 11.9.0、Python 3.12.14。
+开发与完整回归推荐使用 Node.js 24 LTS；依赖采用 npm。本次云环境验证使用 Node.js 24.19.0、npm 11.9.0、Python 3.12.14。完整回归中受控进程树测试还需要 Python 3 和 Linux/POSIX 能力。
+
+锁定的 Vite 7.3.1 与 Vitest 4.0.18 的 `engines.node` 交集为 `^20.19.0 || ^22.12.0 || >=24.0.0`。该范围来自依赖声明；除上述 Node 24.19.0 外，本轮未逐一运行其他版本，不能把它简写为“Node.js ≥20”。本节说明开发和测试工具链要求，不据此另行声明 CLI 的最低运行版本。
 
 **干净环境安装仍有阻塞**：当前 `package-lock.json` 缺少部分可选平台依赖条目，原生 `npm ci` 曾失败。本次复用已准备的依赖，不能声称新机器已经验证一键安装成功。修复锁文件属于 P3 或独立工程任务；不要为了 P2 更新依赖或删除锁文件。
 
