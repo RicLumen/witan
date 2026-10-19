@@ -20,6 +20,9 @@ import type { WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { deliberate, type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
+import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { withProviderScope } from '../providers/factory.js';
+import { killAllCliChildren } from '../providers/cli/base.js';
 
 export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
 
@@ -63,8 +66,31 @@ export class JobManager {
   private jobs = new Map<string, Job>();
   /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
   private readonly ledger = new QuotaLedger();
+  private closing = false;
+  private shutdownTask?: Promise<void>;
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly tasks = new Map<string, Promise<void>>();
 
   constructor(private readonly getConfig: () => WitanConfig) {}
+
+  static validateStatusArgs(raw: unknown): string {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+        typeof (raw as Record<string, unknown>).job_id !== 'string' ||
+        !(raw as { job_id: string }).job_id.trim()) {
+      throw new Error('deliberation_status: job_id must be a non-empty string');
+    }
+    return (raw as { job_id: string }).job_id;
+  }
+
+  shutdown(timeoutMs = 5000): Promise<void> {
+    this.closing = true;
+    for (const controller of this.controllers.values()) controller.abort(new Error('Server is shutting down'));
+    return this.shutdownTask ??= new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Shutdown deadline exceeded waiting for jobs/process cleanup')), timeoutMs);
+      Promise.all([Promise.allSettled([...this.tasks.values()]), killAllCliChildren()])
+        .then(() => { clearTimeout(timer); resolve(); }, (error) => { clearTimeout(timer); reject(error); });
+    });
+  }
 
   /** Strict argument validation BEFORE any job is created or model called (R06). */
   static validateArgs(raw: unknown): DeliberateArgs {
@@ -134,6 +160,7 @@ export class JobManager {
   }
 
   start(rawArgs: unknown): Job {
+    if (this.closing) throw new Error('deliberate: server is shutting down; new jobs are rejected');
     const args = JobManager.validateArgs(rawArgs);
 
     const running = [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status)).length;
@@ -160,7 +187,15 @@ export class JobManager {
     }, budgetMs);
     (budgetTimer as unknown as { unref?: () => void }).unref?.();
 
-    void this.run(job, args, budgetTimer);
+    const controller = new AbortController();
+    this.controllers.set(job.id, controller);
+    const task = withAbortSignal(controller.signal, () => withProviderScope(() => this.run(job, args, budgetTimer, controller.signal)));
+    this.tasks.set(job.id, task);
+    void task.catch((err) => {
+      job.status = 'failed';
+      job.error = (err as Error).message;
+      job.finishedAt = new Date().toISOString();
+    }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
     return job;
   }
 
@@ -179,12 +214,17 @@ export class JobManager {
     }
   }
 
-  private async run(job: Job, args: DeliberateArgs, budgetTimer: NodeJS.Timeout): Promise<void> {
+  private async run(job: Job, args: DeliberateArgs, budgetTimer: NodeJS.Timeout, signal: AbortSignal): Promise<void> {
     const push = (e: string) => job.progress.push(e);
     try {
       const config = this.getConfig();
       const { validateConfig } = await import('../config/loader.js');
+      throwIfAborted(signal);
       validateConfig(config);
+      const quotaGroups = Object.fromEntries(Object.entries(config.participants)
+        .filter(([, participant]) => participant.quota_group !== undefined)
+        .map(([id, participant]) => [id, participant.quota_group!]));
+      const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups });
 
       const topic = buildTopic(args);
       if (args.protocol === 'v2') {
@@ -192,8 +232,9 @@ export class JobManager {
         // R-24：v2 走与 v1 同一共享配额账本（rpm/rpd 跨 job 统一记账）
         const v2 = await deliberateV2(topic, config, {
           onEvent: push,
-          scheduler: new QuotaScheduler(200, this.ledger),
+          scheduler,
         });
+        throwIfAborted(signal);
         clearTimeout(budgetTimer);
         // R-20：保存原生 v2 结果（带 protocol_version 判别），不丢共识等级/哈希/确认/审计
         job.resultV2 = v2;
@@ -213,8 +254,10 @@ export class JobManager {
       const result = await deliberate(topic, config, {
         onEvent: push,
         // Shared ledger: rpm/rpd enforced across jobs (R02).
-        scheduler: new QuotaScheduler(200, this.ledger),
+        scheduler,
+        signal,
       });
+      throwIfAborted(signal);
       clearTimeout(budgetTimer);
       job.result = result;
       job.finishedAt = new Date().toISOString();

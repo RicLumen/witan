@@ -19,6 +19,8 @@ export interface ParticipantConfig {
   api_key?: string;
   /** Quota hints for scheduling, e.g. free tiers. */
   quota?: { rpm?: number; rpd?: number };
+  /** Shared account quota ledger key. Give aliases of one account the same group. */
+  quota_group?: string;
   /** System prompt for this participant (anti-sycophancy etc.). */
   system_prompt?: string;
 }

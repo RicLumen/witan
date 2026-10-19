@@ -1,14 +1,15 @@
 /**
  * Codex CLI provider — reuses the user's ChatGPT subscription login.
  *
- * Deliberation runs with read-only sandbox in an isolated temp dir.
- * The bypass-approvals flag is NEVER used here; execution capability
- * belongs to the executor role, which is a separate construction.
+ * Tools are still possible: zero-tool deliberation explicitly rejects this
+ * transport. These official flags only reduce ambient configuration/session use.
+ * https://developers.openai.com/codex/cli/reference/
  */
 import { CliProviderBase, type CliProviderOptions } from './base.js';
 
 export class CodexCliProvider extends CliProviderBase {
   readonly transport = 'codex-cli';
+  readonly toolPolicy = 'sandboxed' as const;
 
   constructor(opts: CliProviderOptions & { allowWrite?: boolean }) {
     super(opts);
@@ -17,7 +18,7 @@ export class CodexCliProvider extends CliProviderBase {
   protected buildArgs(): string[] {
     // Read-only sandbox in an isolated temp dir: the model can think, not act.
     // --skip-git-repo-check: the temp dir is not a repo; nothing to check.
-    const args = ['exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '-'];
+    const args = ['exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '--ignore-rules', '-'];
     if (this.model) args.push('--model', this.model);
     return args;
   }

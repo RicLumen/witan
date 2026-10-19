@@ -37,6 +37,7 @@ export interface VerificationResult {
   verifier: string;
   issues: string[];
   verifiedConclusion: string;
+  correctedSummary?: string;
   rawText: string;
 }
 
@@ -98,41 +99,76 @@ const VALID_OWNERS = new Set(['executor', 'user']);
  * never auto-promoted to executable placeholders (R20).
  */
 export function parseActionItems(raw: unknown, errors: string[], context: string): ActionItem[] {
-  if (raw == null) return [];
   if (!Array.isArray(raw)) {
     errors.push(`${context}: expected an array of action items, got ${typeof raw}`);
     return [];
   }
+  if (raw.length > 50) {
+    errors.push(`${context}: exceeds maximum of 50 action items (${raw.length})`);
+    return [];
+  }
   const items: ActionItem[] = [];
-  raw.slice(0, 50).forEach((entry, i) => {
+  raw.forEach((entry, i) => {
     const prefix = `${context}[${i}]`;
-    if (!entry || typeof entry !== 'object') {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       errors.push(`${prefix}: not an object, dropped`);
       return;
     }
     const o = entry as Record<string, unknown>;
-    const title = typeof o.title === 'string' ? o.title.trim() : '';
-    if (!title) {
-      errors.push(`${prefix}: missing title, dropped`);
-      return;
-    }
+    const before = errors.length;
+    const title = requiredText(o.title, errors, `${prefix}.title`);
+    const detail = requiredText(o.detail, errors, `${prefix}.detail`);
+    const verification = requiredText(o.verification, errors, `${prefix}.verification`);
     const owner = typeof o.owner === 'string' ? o.owner.trim() : '';
     if (!VALID_OWNERS.has(owner)) {
-      errors.push(`${prefix}: invalid owner "${owner}" (must be executor|user), dropped`);
-      return;
+      errors.push(`${prefix}.owner: invalid owner "${owner}" (must be executor|user), dropped`);
     }
+    if (errors.length !== before) return;
     items.push({
       id: `action-${i + 1}`,
       title,
-      detail: typeof o.detail === 'string' ? o.detail : '',
+      detail,
       owner: owner as 'executor' | 'user',
-      verification: typeof o.verification === 'string' ? o.verification : '',
+      verification,
     });
   });
   return items;
 }
 
+function requiredText(raw: unknown, errors: string[], field: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    errors.push(`${field}: expected a non-empty string`);
+    return '';
+  }
+  return raw;
+}
+
+function stringList(raw: unknown, errors: string[], field: string): string[] {
+  if (!Array.isArray(raw)) {
+    const problem = `${field}: expected an array of non-empty strings (unparsed; see rawText)`;
+    errors.push(problem);
+    return [problem];
+  }
+  return raw.map((entry, i) => {
+    const value = requiredText(entry, errors, `${field}[${i}]`);
+    return value || `${field}[${i}]: unparsed; see rawText`;
+  });
+}
+
+export function parseSummary(raw: unknown, errors: string[]): { valid: boolean; conclusion: string; candidates: ActionItem[] } {
+  const before = errors.length;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    errors.push('summarizer: missing or invalid JSON object');
+    return { valid: false, conclusion: '', candidates: [] };
+  }
+  const o = raw as Record<string, unknown>;
+  const conclusion = requiredText(o.conclusion, errors, 'summarizer.conclusion');
+  const candidates = parseActionItems(o.candidates, errors, 'summarizer.candidates');
+  return { valid: errors.length === before, conclusion, candidates };
+}
+
 export interface ParsedVerification {
+  valid: boolean;
   status: 'passed' | 'failed' | 'unknown';
   issues: string[];
   correctedSummary: string;
@@ -140,27 +176,30 @@ export interface ParsedVerification {
 
 /** Strict verification parse. No substring guessing (R08). */
 export function parseVerification(raw: unknown, errors: string[]): ParsedVerification {
+  const before = errors.length;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     errors.push('verification: missing or invalid JSON object');
-    return { status: 'unknown', issues: [], correctedSummary: '' };
+    return { valid: false, status: 'unknown', issues: ['Verification could not be parsed; see rawText'], correctedSummary: '' };
   }
   const o = raw as Record<string, unknown>;
   const passed = o.passed;
   if (typeof passed !== 'boolean') {
     errors.push('verification.passed: expected boolean');
-    return { status: 'unknown', issues: [], correctedSummary: '' };
   }
-  const issues = Array.isArray(o.issues)
-    ? o.issues.filter((x): x is string => typeof x === 'string')
-    : [];
+  const issues = stringList(o.issues, errors, 'verification.issues');
+  if (typeof o.corrected_summary !== 'string') errors.push('verification.corrected_summary: expected string');
+  if (passed === true && issues.length > 0) errors.push('verification: passed=true contradicts non-empty issues');
+  const valid = errors.length === before;
   return {
-    status: passed ? 'passed' : 'failed',
+    valid,
+    status: valid ? (passed ? 'passed' : 'failed') : 'unknown',
     issues,
     correctedSummary: typeof o.corrected_summary === 'string' ? o.corrected_summary : '',
   };
 }
 
 export interface ParsedDecision {
+  valid: boolean;
   conclusion: string;
   confidence: 'high' | 'medium' | 'low' | 'unknown';
   dissent: string[];
@@ -169,9 +208,10 @@ export interface ParsedDecision {
 
 /** Strict decision parse. No substring guessing (R08). */
 export function parseDecision(raw: unknown, errors: string[]): ParsedDecision {
+  const before = errors.length;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     errors.push('decision: missing or invalid JSON object');
-    return { conclusion: '', confidence: 'unknown', dissent: [], approvedActions: [] };
+    return { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [] };
   }
   const o = raw as Record<string, unknown>;
   const confidence = o.confidence;
@@ -179,14 +219,15 @@ export function parseDecision(raw: unknown, errors: string[]): ParsedDecision {
     ? (confidence as 'high' | 'medium' | 'low')
     : 'unknown';
   if (validConfidence === 'unknown') errors.push('decision.confidence: expected high|medium|low');
-  const dissent = Array.isArray(o.dissent)
-    ? o.dissent.filter((x): x is string => typeof x === 'string')
-    : [];
+  const conclusion = requiredText(o.conclusion, errors, 'decision.conclusion');
+  const dissent = stringList(o.dissent, errors, 'decision.dissent');
   const approvedActions = parseActionItems(o.approved_actions, errors, 'decision.approved_actions');
+  const valid = errors.length === before;
   return {
-    conclusion: typeof o.conclusion === 'string' ? o.conclusion : '',
-    confidence: validConfidence,
+    valid,
+    conclusion,
+    confidence: valid ? validConfidence : 'unknown',
     dissent,
-    approvedActions,
+    approvedActions: valid ? approvedActions : [],
   };
 }

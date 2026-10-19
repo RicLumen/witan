@@ -36,7 +36,13 @@ export declare class JobManager {
     private jobs;
     /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
     private readonly ledger;
+    private closing;
+    private shutdownTask?;
+    private readonly controllers;
+    private readonly tasks;
     constructor(getConfig: () => WitanConfig);
+    static validateStatusArgs(raw: unknown): string;
+    shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
     static validateArgs(raw: unknown): DeliberateArgs;
     start(rawArgs: unknown): Job;

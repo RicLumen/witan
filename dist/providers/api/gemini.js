@@ -11,6 +11,7 @@
  */
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
+import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
@@ -35,7 +36,9 @@ export class GeminiApiProvider {
             this.client = new GoogleGenerativeAI(this.apiKey);
         return this.client;
     }
-    async chat(messages, systemPrompt) {
+    async chat(messages, systemPrompt, options) {
+        const signal = currentSignal(options?.signal);
+        throwIfAborted(signal);
         const client = this.getClient();
         const model = client.getGenerativeModel({
             model: this.model,
@@ -47,20 +50,22 @@ export class GeminiApiProvider {
         }));
         const chat = model.startChat({ history });
         const last = messages[messages.length - 1];
-        const result = await withRetry(() => chat.sendMessage(last.content));
+        const result = await chat.sendMessage(last.content, { signal });
         const text = result.response.text();
         if (!text.trim())
             throw new Error('Gemini returned empty response');
         return text;
     }
-    async checkAvailability() {
+    async checkAvailability(options) {
+        const signal = currentSignal(options?.signal);
+        throwIfAborted(signal);
         if (!this.apiKey) {
             return { available: false, reason: 'no_auth', detail: 'API key not configured' };
         }
         // Cheap non-generation probe: list models. Proves the key is valid
         // without spending generation quota.
         try {
-            const res = await withRetry(() => fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(this.apiKey)}`, { signal: AbortSignal.timeout(15000) }), { maxAttempts: 2 });
+            const res = await withRetry(() => fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(this.apiKey)}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }), { maxAttempts: 2, signal });
             if (res.status === 400 || res.status === 403) {
                 return { available: false, reason: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
             }
@@ -82,6 +87,7 @@ export class GeminiApiProvider {
             };
         }
         catch (err) {
+            throwIfAborted(signal);
             return { available: false, reason: 'error', detail: err.message?.slice(0, 200) };
         }
     }

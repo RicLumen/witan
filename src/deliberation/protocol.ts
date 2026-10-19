@@ -21,6 +21,8 @@
  * fallback); decider absent → structured block before any spend.
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import { validateConfig } from '../config/loader.js';
+import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { resolveParticipants } from '../providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
@@ -34,10 +36,9 @@ import {
 } from './prompts.js';
 import {
   extractJsonBlock,
-  parseActionItems,
+  parseSummary,
   parseDecision,
   parseVerification,
-  type ActionItem,
   type DecisionRecord,
   type DeliberationResult,
   type RoundResponse,
@@ -54,6 +55,7 @@ export interface DeliberationOptions {
   createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
   /** Override quota scheduler (testing). */
   scheduler?: QuotaScheduler;
+  signal?: AbortSignal;
 }
 
 interface Roster {
@@ -84,15 +86,32 @@ export async function deliberate(
   config: WitanConfig,
   opts: DeliberationOptions = {}
 ): Promise<DeliberationResult> {
+  validateConfig(config);
+  if (typeof topic !== 'string' || !topic.trim()) throw new Error('topic must be a non-empty string');
+  const signal = currentSignal(opts.signal);
+  throwIfAborted(signal);
+  const owned = new Set<AIProvider>();
+  return withAbortSignal(signal, async () => {
+    try {
+      return await runDeliberation(topic, config, opts, signal, owned);
+    } finally {
+      const cleanup = await Promise.allSettled([...owned].map((provider) => provider.dispose?.()));
+      const failures = cleanup.filter((entry) => entry.status === 'rejected');
+      if (failures.length) throw new AggregateError(failures.map((entry) => entry.reason), 'Provider resource cleanup failed');
+    }
+  });
+}
+
+async function runDeliberation(topic: string, config: WitanConfig, opts: DeliberationOptions, signal: AbortSignal | undefined, owned: Set<AIProvider>): Promise<DeliberationResult> {
   const emit = opts.onEvent ?? (() => {});
   const scheduler = opts.scheduler ?? new QuotaScheduler();
   const startedAt = new Date().toISOString();
   const parseErrors: string[] = [];
   const stages: StageStatus[] = [];
 
-  const quotaOf = (id: string) => config.participants[id]?.quota;
+  const quotaOf = (id: string) => ({ ...config.participants[id]?.quota, group: config.participants[id]?.quota_group });
   const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> =>
-    scheduler.schedule(participantId, quotaOf(participantId), fn);
+    scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
 
   // ---- 1. Preflight: resolve everyone, determine the actual roster ----
   const needed = [...new Set([
@@ -101,7 +120,8 @@ export async function deliberate(
     config.roles.summarizer,
     config.roles.verifier,
   ])];
-  const resolved = await resolveParticipants(needed, config.participants, opts.createProvider);
+  const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireZeroTools: true, onProvider: (provider) => owned.add(provider) });
+  throwIfAborted(signal);
   const degraded = resolved.filter((r) => !r.status.available)
     .map((r) => ({ id: r.id, reason: r.status.reason, detail: r.status.detail }));
   const available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));
@@ -164,6 +184,7 @@ export async function deliberate(
   let prevTexts: { participant: string; text: string }[] = [];
 
   for (let round = 1; round <= maxRounds; round++) {
+    throwIfAborted(signal);
     const blind = round === 1;
     emit(`round ${round}/${maxRounds}${blind ? ' (blind)' : ''}`);
 
@@ -188,6 +209,7 @@ export async function deliberate(
     }));
 
     const successes = results.filter((r) => r.ok && r.text);
+    throwIfAborted(signal);
     rounds.push({ round, blind, responses: results });
 
     if (successes.length === 0) {
@@ -210,9 +232,9 @@ export async function deliberate(
   ).join('\n\n');
 
   // ---- 3. Summarize ----
+  throwIfAborted(signal);
   emit('summarizing');
   let summaryMarkdown = '';
-  let candidates: ActionItem[] = [];
   let summaryStatus: StageStatus['status'] = 'ok';
   try {
     const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat(
@@ -221,12 +243,8 @@ export async function deliberate(
     ));
     summaryMarkdown = summaryText;
     const rawJson = extractJsonBlock(summaryText);
-    if (!rawJson) {
-      parseErrors.push('summarizer: no JSON block found');
-      summaryStatus = 'partial';
-    } else {
-      candidates = parseActionItems((rawJson as Record<string, unknown>).candidates, parseErrors, 'summarizer.candidates');
-    }
+    const parsed = parseSummary(rawJson, parseErrors);
+    if (!parsed.valid) summaryStatus = 'partial';
   } catch (err) {
     summaryStatus = 'failed';
     parseErrors.push(`summarizer failed: ${(err as Error).message?.slice(0, 200)}`);
@@ -238,6 +256,7 @@ export async function deliberate(
   });
 
   // ---- 4. Verify (or explicitly skip) ----
+  throwIfAborted(signal);
   emit('verifying');
   let verification: VerificationResult;
   if (!roster.verifier) {
@@ -261,6 +280,7 @@ export async function deliberate(
         verifier: roster.verifier.id,
         issues: parsed.issues,
         verifiedConclusion: parsed.correctedSummary || verificationText,
+        correctedSummary: parsed.correctedSummary,
         rawText: verificationText,
       };
       stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
@@ -278,13 +298,19 @@ export async function deliberate(
   }
 
   // ---- 5. Decide (strict JSON; actionItems = approved only) ----
+  throwIfAborted(signal);
   emit('deciding');
   let decision: DecisionRecord;
   try {
     const decisionText = await call(roster.decider.id, () => roster.decider.provider.chat(
       [{
         role: 'user',
-        content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n总结：\n${summaryMarkdown}\n\n核验状态：${verification.status}\n核验意见：\n${verification.verifiedConclusion}`,
+        content: `研讨话题：${topic}\n\n辩论记录：\n${transcript}\n\n总结（解析状态：${summaryStatus}）：\n${summaryMarkdown}\n\n核验状态：${verification.status}\n核验结果（必须逐条处理 issues，修正总结不能替代问题清单）：\n${JSON.stringify({ verification: {
+          status: verification.status,
+          issues: verification.issues,
+          corrected_summary: verification.correctedSummary ?? '',
+          raw_text: verification.rawText,
+        } }, null, 2)}`,
       }],
       DECIDER_PROMPT
     ));
@@ -298,7 +324,7 @@ export async function deliberate(
       approvedActions: parsed.approvedActions,
       rawText: decisionText,
     };
-    stages.push({ stage: 'decide', status: parsed.confidence === 'unknown' ? 'partial' : 'ok' });
+    stages.push({ stage: 'decide', status: parsed.valid ? 'ok' : 'partial' });
   } catch (err) {
     decision = {
       decider: config.roles.decider,
@@ -314,11 +340,12 @@ export async function deliberate(
   }
 
   const failedStages = stages.filter((s) => s.status === 'failed' || s.status === 'unknown');
+  throwIfAborted(signal);
   const partialStages = stages.filter((s) => s.status === 'partial' || s.status === 'skipped');
 
   return {
     topic,
-    status: failedStages.length > 0 ? 'partial' : partialStages.length > 0 ? 'partial' : 'completed',
+    status: failedStages.length > 0 || partialStages.length > 0 || parseErrors.length > 0 ? 'partial' : 'completed',
     stages,
     participants: deliberators.map((d) => d.id),
     degraded,
@@ -328,7 +355,7 @@ export async function deliberate(
     verification,
     decision,
     // R07: ONLY decider-approved actions. Never the summarizer draft.
-    actionItems: decision.approvedActions,
+    actionItems: parseErrors.length === 0 && verification.status !== 'unknown' ? decision.approvedActions : [],
     parseErrors,
     callsMade: scheduler.callsMade,
     startedAt,

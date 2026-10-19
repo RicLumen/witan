@@ -10,8 +10,9 @@
  * because it lacks model discovery.
  */
 import OpenAI from 'openai';
-import type { AIProvider, ChatMessage, ProviderStatus } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
+import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 
 export class OpenAICompatibleProvider implements AIProvider {
   readonly name: string;
@@ -32,45 +33,48 @@ export class OpenAICompatibleProvider implements AIProvider {
 
   private getClient(): OpenAI {
     if (!this.apiKey) throw new Error(`API key missing for participant "${this.name}"`);
-    if (!this.client) this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL });
+    if (!this.client) this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL, maxRetries: 0 });
     return this.client;
   }
 
-  async chat(messages: ChatMessage[], systemPrompt?: string): Promise<string> {
+  async chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string> {
+    const signal = currentSignal(options?.signal);
+    throwIfAborted(signal);
     const client = this.getClient();
     const input: OpenAI.Chat.ChatCompletionMessageParam[] = [];
     if (systemPrompt) input.push({ role: 'system', content: systemPrompt });
     for (const m of messages) {
       input.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
     }
-    const result = await withRetry(() =>
-      client.chat.completions.create({ model: this.model, messages: input })
-    );
+    const result = await client.chat.completions.create({ model: this.model, messages: input }, { signal });
     const text = result.choices[0]?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from OpenAI-compatible endpoint');
     return text;
   }
 
-  async checkAvailability(): Promise<ProviderStatus> {
+  async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {
+    const signal = currentSignal(options?.signal);
+    throwIfAborted(signal);
     if (!this.apiKey) {
       return { available: false, reason: 'no_auth', detail: 'API key not configured' };
     }
     // Soft probe: /models is optional. A 404/unsupported there does not mean
     // chat is unavailable (R18). We only hard-fail on auth errors.
     try {
-      await withRetry(() => this.getClient().models.list(), { maxAttempts: 2 });
+      await withRetry(() => this.getClient().models.list({ signal }), { maxAttempts: 2, signal });
       return { available: true, detail: `endpoint reachable, model discovery ok (${this.model} not verified)` };
     } catch (err) {
+      throwIfAborted(signal);
       const msg = (err as Error).message ?? '';
-      if (/401/.test(msg)) return { available: false, reason: 'no_auth', detail: msg.slice(0, 200) };
-      if (/403/.test(msg)) return { available: false, reason: 'error', detail: `forbidden: ${msg.slice(0, 160)}` };
-      if (/404|not found|not supported/i.test(msg)) {
+      const status = (err as { status?: number }).status;
+      if (status === 401) return { available: false, reason: 'no_auth', detail: msg.slice(0, 200) };
+      if (status === 403 || status === 404 || status === 405) {
         return {
           available: true,
-          detail: 'endpoint reachable; model discovery unsupported — chat capability unverified, will attempt',
+          detail: `model enumeration unavailable (HTTP ${status}); chat capability unverified, will attempt`,
         };
       }
-      if (/429|quota|rate limit/i.test(msg)) {
+      if (status === 429) {
         return { available: false, reason: 'quota_exhausted', detail: msg.slice(0, 200) };
       }
       return { available: false, reason: 'error', detail: msg.slice(0, 200) };

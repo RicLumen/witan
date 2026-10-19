@@ -43,8 +43,9 @@ program
     // Only override when the user explicitly passed --rounds (R16).
     // commander leaves it undefined when absent now (no default).
     if (opts.rounds !== undefined) {
-      const n = parseInt(opts.rounds, 10);
-      if (!Number.isInteger(n)) throw new Error(`--rounds must be an integer, got "${opts.rounds}"`);
+      if (!/^[0-9]+$/.test(opts.rounds)) throw new Error(`--rounds must be an integer 1..10, got "${opts.rounds}"`);
+      const n = Number(opts.rounds);
+      if (!Number.isSafeInteger(n) || n < 1 || n > 10) throw new Error('--rounds must be an integer 1..10');
       config.deliberation = { ...config.deliberation, max_rounds: n };
     }
     const protocol = opts.protocol ?? 'v1';
@@ -103,17 +104,19 @@ program
   .description('Check provider availability (honest about what is checked)')
   .option('-c, --config <path>', 'config file path')
   .action(async (opts) => {
-    const { resolveParticipants } = await import('./providers/factory.js');
+    const { resolveParticipants, withProviderScope } = await import('./providers/factory.js');
     const config = loadConfig(opts.config);
     const ids = [...new Set(Object.keys(config.participants))];
-    const resolved = await resolveParticipants(ids, config.participants);
-    console.log('Availability is preflight only — a passing check does not guarantee');
-    console.log('login, subscription tier, or generation quota at call time.\n');
-    for (const r of resolved) {
-      const mark = r.status.available ? 'OK  ' : 'FAIL';
-      console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
-      console.log(`      ${r.status.detail ?? r.status.reason ?? ''}`);
-    }
+    await withProviderScope(async () => {
+      const resolved = await resolveParticipants(ids, config.participants);
+      console.log('Availability is preflight only — a passing check does not guarantee');
+      console.log('login, subscription tier, or generation quota at call time.\n');
+      for (const r of resolved) {
+        const mark = r.status.available ? 'OK  ' : 'FAIL';
+        console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
+        console.log(`      ${r.status.detail ?? r.status.reason ?? ''}`);
+      }
+    });
   });
 
 program
@@ -123,12 +126,11 @@ program
   .action(async (opts) => {
     const { runMcpServer } = await import('./mcp/server.js');
     const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
-    const { killAllCliChildren } = await import('./providers/cli/base.js');
     const configPath = opts.config as string | undefined;
     const manager = new JobManager(() => loadConfig(configPath));
     // Validate early so a broken config fails fast instead of per-job.
     validateConfig(loadConfig(configPath));
-    runMcpServer({
+    await runMcpServer({
       name: 'witan',
       version: '0.1.0',
       tools: [
@@ -142,14 +144,14 @@ program
         {
           definition: DELIBERATION_STATUS_TOOL,
           handler: async (args) => {
-            const job = manager.get(String(args.job_id ?? ''));
+            const job = manager.get(JobManager.validateStatusArgs(args));
             if (!job) throw new Error(`Unknown job_id: ${args.job_id}`);
             return jobToResult(job);
           },
         },
       ],
       onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
-      onShutdown: () => killAllCliChildren(),
+      onShutdown: () => manager.shutdown(),
     });
   });
 
@@ -160,10 +162,11 @@ async function runDeliberateV2(
   opts: { output?: string; report?: string }
 ): Promise<void> {
   const { deliberateV2 } = await import('./consensus/protocol.js');
+  const { withProviderScope } = await import('./providers/factory.js');
   console.log(`Deliberating (protocol v2): ${topic}`);
-  const result = await deliberateV2(topic, config, {
+  const result = await withProviderScope(() => deliberateV2(topic, config, {
     onEvent: (e) => console.log(`  [${e}]`),
-  });
+  }));
 
   console.log(`\nStatus: ${result.status}`);
   console.log(`Consensus level: ${result.consensus_level ?? '(none)'}`);

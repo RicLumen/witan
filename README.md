@@ -44,15 +44,38 @@ witan init                        # 生成 ~/.witan/config.yaml 起始配置
 （话题 + 上一轮其他人观点）全新构造，不携带历史；交叉质疑标签每轮每人重新随机映射。
 
 可信输出链：总结只提候选行动 → 核验给结构化通过/失败 → 决策输出最终批准清单。
-`result.actionItems` 永远等于决策批准的清单，不等于总结草稿；解析失败是显式状态，
-不静默默认。
+`result.actionItems` 仅在输出链解析合法时交接决策批准的清单；任一阶段结构不合法时保留原文、
+返回 partial 并清空交接清单。总结和决策必须有非空 conclusion，所有行动字段必须完整。
 
 降级语义：`completed` / `partial` / `blocked` 三态 + 分阶段状态；verifier 缺席则核验
 标记为 skipped（不伪造通过），summarizer 缺席由 decider 兼任（标记 fallback），
 decider 缺席则在零花费前结构化阻塞。
 
-安全边界：研讨阶段 CLI 跑在只读沙箱 + 隔离空目录，不传任何 bypass 权限参数；
-执行能力只属于未来的 executor 角色。
+安全边界：研讨预检仅接纳 `toolPolicy: disabled` 的无工具 transport。Codex / Claude CLI
+仍无法证明完整的工具和会话隔离，因此在研讨中明确拒绝，且不会启动预检或生成进程；请改用
+`openai-compatible` / `gemini-api`。空目录和只读沙箱不能代替零工具边界。
+CLI 的附加参数依据 [Codex CLI reference](https://developers.openai.com/codex/cli/reference/)
+及 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)，不将这些参数视为隔离保证。
+
+配额按实际生成请求尝试计数（包括失败尝试和 Witan 重试），SDK 自带重试已关闭；
+`callsMade` 与单场预算采用同一口径，模型枚举预检不计为生成。相同账户的多个 participant
+必须设置相同的 `quota_group`，以跨别名、跨 MCP job 共用 RPM、RPD 和服务端冷却账本，例如：
+
+```yaml
+participants:
+  account-fast:
+    transport: openai-compatible
+    model: YOUR_FAST_MODEL
+    api_key: ${SHARED_API_KEY}
+    quota_group: shared-account
+    quota: { rpm: 10, rpd: 100 }
+  account-deep:
+    transport: openai-compatible
+    model: YOUR_DEEP_MODEL
+    api_key: ${SHARED_API_KEY}
+    quota_group: shared-account
+    quota: { rpm: 10, rpd: 100 }
+```
 
 ## Slice 2：MCP server（2026-10-18 落地，已过 GPT review + 33 个回归测试）
 
@@ -70,10 +93,8 @@ max_duration_ms（服务端预算，非传输超时；超时后 job 标记 timeo
 job 生命周期（只清终态任务）、跨 job 配额账本、优雅关闭、参数严格校验、
 JSON-RPC 报文校验，全部有回归测试。
 
-已知限制（Hatch VM 特有，非代码 bug）：Codex 启动 MCP server 时会 scrub 环境变量，
-而本 VM 的 egress 代理凭证按会话轮换——导致 MCP server 内再嵌套调 codex-cli 时
-网络不通。`witan deliberate` 直接跑不受影响；在用户自己机器上（无轮换代理）
-不存在此问题。MCP 模式下推荐用 API 类 provider 做 deliberator。
+MCP stdin EOF、SIGINT、SIGTERM 会取消业务 job、拒绝新任务，等待全部受管进程树
+（包括 `--version` 预检）退出并释放 provider 自建目录；不会在关闭后继续启动后处理阶段。
 
 ## 现状
 

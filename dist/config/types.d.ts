@@ -20,6 +20,8 @@ export interface ParticipantConfig {
         rpm?: number;
         rpd?: number;
     };
+    /** Shared account quota ledger key. Give aliases of one account the same group. */
+    quota_group?: string;
     /** System prompt for this participant (anti-sycophancy etc.). */
     system_prompt?: string;
 }
