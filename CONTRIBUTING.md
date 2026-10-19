@@ -6,7 +6,7 @@
 
 - `README.md`：产品定位与核心原则（模型无关、协议中立、优雅降级……）
 - `docs/consensus-v2.md`：v2 合议协议设计（当前默认协议）
-- `~/workspace/project-brief.md` / `~/workspace/architecture-plan.md`：项目全景（在小do 的机器上，不在仓库里）
+- `~/workspace/docs/project-brief.md` / `~/workspace/docs/architecture-plan.md`：项目全景（在小do 的机器上，不在仓库里）
 
 ## 1. 分支规范（硬性）
 
