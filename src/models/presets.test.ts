@@ -1,4 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Interactive-picker tests drive the real readline path with scripted answers.
+vi.mock('node:readline/promises', () => ({
+  createInterface: () => {
+    const answers = (globalThis as unknown as { __rlAnswers?: string[] }).__rlAnswers ?? [];
+    return { question: async () => answers.shift() ?? '', close: () => {} };
+  },
+}));
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -123,10 +131,12 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
         await runModelsCommand({ config: p, preset: 'openai' });
         expect(readFileSync(p, 'utf-8')).toContain('${OPENAI_API_KEY}');
         expect(readFileSync(p, 'utf-8')).not.toContain(SENTINEL);
-        // a subsequent models save on that source must not leak it either
+        // a subsequent models save on that source must not leak it either,
+        // and the SAVED CANDIDATE must carry the reference, not the value
         await runModelsCommand({ config: p, models: 'openai/gpt-6.1-sol' }, { listers: stubListers() });
         expect(readFileSync(p, 'utf-8')).toContain('${OPENAI_API_KEY}');
         expect(readFileSync(p, 'utf-8')).not.toContain(SENTINEL);
+        expect(rawParticipant(readRawConfig(p).raw, 'openai-gpt-6.1-sol')?.api_key).toBe('${OPENAI_API_KEY}');
       }
     } finally {
       if (savedEnv === undefined) delete process.env.OPENAI_API_KEY;
@@ -286,6 +296,62 @@ describe('downstream behavior (acceptance 5, 6, 7)', () => {
     const before = readFileSync(p, 'utf-8');
     await expect(runModelsCommand({ config: p, models: `${preset}/${model}`, activate: true }, { listers: stubListers() }))
       .rejects.toThrow(/Activation refused/);
+    expect(readFileSync(p, 'utf-8')).toBe(before);
+  });
+});
+
+describe('review R2 remainders', () => {
+  it('instantiation output is byte-exact for a known input (golden)', async () => {
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'gemini-aistudio' });
+    expect(readFileSync(p, 'utf-8')).toBe([
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock }',
+      '  gemini-aistudio:',
+      '    transport: gemini-api',
+      '    api_key: ${GOOGLE_API_KEY}',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n'));
+  });
+
+  it('a preset-generated local source fails through the REAL lister when unreachable', async () => {
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'ollama' });
+    // point the generated source at a closed port: same generated entry,
+    // but discovery now goes through the real HTTP lister, not a stub
+    writeFileSync(p, readFileSync(p, 'utf-8').replace('localhost:11434', 'localhost:1'));
+    const results = await discoverAll(loadConfig(p)); // no injected listers
+    const r = results.find((x) => x.source === 'ollama')!;
+    expect(r.status).toBe('error');
+    expect(r.detail).toBeTruthy();
+  }, 30000);
+
+  it('interactive activation of a CLI preset candidate is refused without writes', async () => {
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'codex' });
+    const before = readFileSync(p, 'utf-8');
+    // Compute the picker's numbering the same way the picker does, so the
+    // scripted answer selects the codex model wherever it lands.
+    const discoveries = await discoverAll(loadConfig(p), stubListers());
+    const flat: string[] = [];
+    for (const d of discoveries) for (const m of d.models) flat.push(`${d.source}/${m.model}`);
+    const pick = flat.indexOf('codex/gpt-6.1-sol') + 1;
+    expect(pick).toBeGreaterThan(0);
+    const g = globalThis as unknown as { __rlAnswers?: string[] };
+    g.__rlAnswers = [String(pick), '', 'y']; // select it, no effort override, yes activate
+    const stdin = process.stdin as unknown as { isTTY?: boolean };
+    const prevTTY = stdin.isTTY;
+    stdin.isTTY = true;
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await expect(runModelsCommand({ config: p, interactive: true }, { listers: stubListers() }))
+        .rejects.toThrow(/Activation refused/);
+    } finally {
+      stdin.isTTY = prevTTY;
+      g.__rlAnswers = [];
+    }
     expect(readFileSync(p, 'utf-8')).toBe(before);
   });
 });
