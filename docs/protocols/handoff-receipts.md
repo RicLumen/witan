@@ -9,7 +9,7 @@ applies_to: release/v0.4
 # Spec：Host 行动交接与执行回执协议（handoff & receipts）
 
 > 本 spec 对应 [ROADMAP](../../ROADMAP.md) 第 3 项，**2026-10-21 重定范围**：原「Executor 进程运行器」改为本协议。定界依据：产品心智模型（老板与智囊团——host 拍板并亲自执行，witan 只审议）+ astra 定界咨询。两版协议的行动项均为纯文本（v1 `ActionItem{id,title,detail,owner,verification}`、v2 `ConsensusActionItem{id,text,owner,risk_refs}`），无可执行载荷；「合议确认了散文」不构成对任何进程的授权。真正的闭环缺口是**执行记账**：host 执行/拒绝/搁置了什么，目前无结构化回执可追溯回决策包。
-> 评审：astra（medium）R1，8 条意见（2 P1 / 5 P2 / 1 P3）已全部并入本版。
+> 评审：astra（medium）R1，8 条意见（2 P1 / 5 P2 / 1 P3）已并入；R2 验证关 5 条，余 3 条（双侧命名空间标签、receipt 的 package_digest 字段与比较口径、拒绝无副作用全局化）已在本版补严。
 
 ## 目标
 
@@ -59,7 +59,7 @@ snapshot = {
 
 ```
 {
-  action_key: string,          // 原生项: `${handoff_id}:${source_action_id}`；host 项: `${handoff_id}:host:${source_action_id}`（命名空间隔离，R1 P1）
+  action_key: string,          // 原生项: `${handoff_id}:native:${source_action_id}`；host 项: `${handoff_id}:host:${source_action_id}`（双侧都打标签，命名空间构造上不交叠——原生 id 即便字面以 `host:` 开头也不会与 host 项撞 key）
   source_action_id: string,
   host_added: boolean,
   source: object,              // 原生项 = 快照中的原行动项；host 项 = host 提交的对象
@@ -92,6 +92,7 @@ v1 的 action id 是位置生成的（`action-N`，单份结果内唯一、跨 j
 {
   handoff_id: string,
   receipt_id: string,          // host 生成，本 handoff 内唯一
+  package_digest?: string,     // 可选回带：给了必须等于交接单 digest；属于提交载荷，参与规范比较
   action_key: string,
   attempt_id: string,          // host 生成，本 action 内唯一
   host: string,
@@ -157,7 +158,9 @@ receipt 与 disposition **互相独立**：receipt 可先于任何 disposition �
 - **引用完整性**：`handoff_id` 必须存在；`action_key` 必须属于该单。receipt 可选回带 `package_digest`，给了必须与交接单 digest 一致，不一致拒绝。
 - **幂等作用域**：`receipt_id`、`disposition_id` 均以 **handoff 为作用域**唯一（host 可在不同交接单间复用编号）。同 id + 同载荷（规范比较）→ 幂等接受，返回既有记录，**不产生新 seq、不改计数与 rollup——对任意历史事件的重报都成立**，不只是最近一条。同 id + 异载荷 → 冲突拒绝，状态不变。
 - **attempt 唯一**：同 action 内 `attempt_id` 已被其他 receipt 使用 → 拒绝（幂等重报走 receipt_id 分支）。
-- **原子性**：store 的「校验 → 分配 seq → append」必须是无 await 的同步临界段（MCP server 的 handler 是并发分发的，交错只能发生在 await 点）；每个事件落盘后带 server 分配的 `seq`（单内单调递增），导出时包含 seq。
+- **提交字段与 server 字段**：事件的身份与规范比较只看**提交字段**（含可选的 `package_digest`——重试时增删或改动它即异载荷）。server 记录时附加 `seq`，导出包含 seq，但 seq 不参与载荷比较。
+- **拒绝无副作用**：任何被拒绝的操作（校验失败/冲突/未知引用）不得改变 store；统一验收口径 = 操作前后 `handoff_status` 导出深相等。
+- **原子性**：store 的「校验 → 分配 seq → append」必须是无 await 的同步临界段（MCP server 的 handler 是并发分发的，交错只能发生在 await 点）；每个事件记录后带 server 分配的 `seq`（单内单调递增），导出时包含 seq。
 - **多写者策略**：**last-report-wins（按 server 接受序），跨 host 同等适用**。全部事件保留在日志中（后到者只影响派生出的 current 值，不删除历史）。这是明示选择：本地 stdio 单用户信任域内，host 间的意图冲突由 host/用户裁决，witan 只保证账目完整可查。
 
 ## 存储边界
@@ -178,7 +181,7 @@ receipt 与 disposition **互相独立**：receipt 可先于任何 disposition �
 2. **资格矩阵**：running/timeout/failed-无结果 → 报错且无记录；timeout 的 job 在结果落地后可建单。
 3. **disposition**：四种值均可记录；同 action 多条时 current 取 seq 最新；未知 action_key 拒绝；同 id 幂等/冲突两分支；**历史** disposition 重报不改 seq/计数/rollup。
 4. **receipt**：正常记录；同 id 同载荷幂等（含历史重报）；同 id 异载荷拒绝且导出状态与操作前深相等；attempt_id 被占 → 拒绝；未知 handoff/action → 拒绝；回带错误 digest → 拒绝。
-5. **host 行动项**：追加后 `host_added: true`、key 带 `host:` 命名空间；与原生同 id 不冲突；同 id 同载荷重试幂等、异载荷冲突拒绝；可正常收 disposition/receipt；不进快照、digest 不变。
+5. **host 行动项**：追加后 `host_added: true`、key 带 `host:` 标签（原生项带 `native:` 标签）；与原生同 id 不冲突，原生 id 字面为 `host:x` 时与 host 项 id `x` 也不冲突（专项用例）；同 id 同载荷重试幂等、异载荷冲突拒绝；可正常收 disposition/receipt；不进快照、digest 不变。
 6. **独立性组合**：receipt 先于 disposition、receipt 在 declined 之后各一份，均成功记录且互不改写对方派生值。
 7. **对账场景**（一项 succeeded 附 evidence+verification、一项 deferred、一项零报告）：rollup 逐项反映；第三项 `reported: false`；输出中无断言其「未执行」的字段或文案。
 8. **并发**：并发提交同一 receipt 两份 → 只落一条、seq 只增一次；并发提交同 action 的两条不同 disposition → 两条都在日志、current 为后接受者。
