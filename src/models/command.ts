@@ -21,6 +21,7 @@ import {
 } from '../config/edit.js';
 import { discoverAll, transportAdmitted, type SourceDiscovery, type DiscoveredModel, type TransportListers } from './discovery.js';
 import { resolveReasoningEffort } from './catalog.js';
+import { planInstantiation } from './presets.js';
 
 export interface ModelsCommandOptions {
   config?: string;
@@ -28,6 +29,8 @@ export interface ModelsCommandOptions {
   interactive?: boolean;
   models?: string;
   activate?: boolean;
+  preset?: string;
+  as?: string;
 }
 
 export interface Selection {
@@ -204,6 +207,33 @@ export async function runModelsCommand(
   opts: ModelsCommandOptions,
   deps: { listers?: TransportListers } = {}
 ): Promise<void> {
+  // --- preset instantiation is a separate mode, dispatched BEFORE any
+  // discovery (zero lister/generation calls) ---
+  if (opts.as !== undefined && opts.preset === undefined) {
+    throw new Error('--as requires --preset');
+  }
+  if (opts.preset !== undefined) {
+    if (opts.models !== undefined || opts.activate || opts.interactive) {
+      throw new Error('--preset cannot be combined with --models, --activate, or --interactive');
+    }
+    let rawFile: RawConfigFile;
+    try {
+      rawFile = readRawConfig(opts.config);
+    } catch {
+      throw new Error('No config file to write to. Run `witan init` first, then instantiate presets.');
+    }
+    const plan = planInstantiation(rawFile, opts.preset, opts.as);
+    const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
+    writeConfigAtomic(rawFile.path, newText);
+    if (opts.json) {
+      console.log(JSON.stringify({ created: plan.id, preset: plan.preset.id, participant: plan.entry }, null, 2));
+    } else {
+      console.log(`Created source "${plan.id}" from preset "${plan.preset.id}" (${plan.preset.name}).`);
+      console.log('Next: run `witan models` to discover its models and select participants.');
+    }
+    return;
+  }
+
   const config: WitanConfig = loadConfig(opts.config);
   let rawFile: RawConfigFile | null = null;
   try {

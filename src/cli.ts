@@ -121,12 +121,23 @@ program
   });
 
 program
+  .command('presets')
+  .description('List built-in provider presets (connection templates)')
+  .option('--json', 'machine-readable output')
+  .action(async (opts) => {
+    const { runPresetsCommand } = await import('./models/presets.js');
+    await runPresetsCommand(opts);
+  });
+
+program
   .command('models')
   .description('Discover models per configured source, save participants, activate roles')
   .option('-c, --config <path>', 'config file path')
   .option('--json', 'machine-readable output')
   .option('--interactive', 'pick participants interactively (requires a TTY)')
   .option('--models <list>', 'save selections: <source>/<model>[@<effort>], comma-separated')
+  .option('--preset <id>', 'instantiate a built-in provider preset as a new source (see: witan presets)')
+  .option('--as <name>', 'participant name for --preset (default: the preset id)')
   .option('--activate', 'assign the saved set to deliberation roles')
   .action(async (opts) => {
     const { runModelsCommand } = await import('./models/command.js');
