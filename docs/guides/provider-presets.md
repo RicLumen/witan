@@ -1,12 +1,14 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
 last_verified_at: 2026-10-21
 applies_to: release/v0.4
 ---
 
 # Spec：Provider preset 目录
+
+> 实现注记（2026-10-21）：已按本 spec 落地——`src/models/presets.ts`（目录/完整性/实例化/列表命令）、`witan models --preset` 分发（command.ts，发现之前、含原配置预检：结构合法 + 首文档 version 受支持，绝不隐性激活）、`witan presets` 命令。astra 两轮评审（R1 5 P2/2 P3、R2 定点复查关 6/7 + version 边角）全部关闭。346 测试通过。
 
 > 本 spec 对应 [ROADMAP](../../ROADMAP.md)「尚未实现的产品工作」第 2 项。前置：`witan models`（第 1 项）已实现——source（连接档案）从已有 participant 派生、发现/保存/激活三段分离。本 spec 只补「第一个 source 从哪来」：让用户不必手写 endpoint/key/model 即可新增连接。
 > 评审：astra（medium）R1，8 条意见（1 P1 / 5 P2 / 2 P3）已全部并入本版。

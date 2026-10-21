@@ -13,10 +13,12 @@
  * admission, judged on the final participant entries.
  */
 import { createInterface } from 'node:readline/promises';
-import { loadConfig } from '../config/loader.js';
+import { parseAllDocuments } from 'yaml';
+import { loadConfig, validateConfig } from '../config/loader.js';
 import { readRawConfig, rawParticipant, inheritConnection, editConfigText, writeConfigAtomic, } from '../config/edit.js';
 import { discoverAll, transportAdmitted } from './discovery.js';
 import { resolveReasoningEffort } from './catalog.js';
+import { planInstantiation } from './presets.js';
 const sanitize = (s) => s.replace(/[^a-zA-Z0-9_.-]+/g, '-');
 /**
  * Participant id for a selection. The source id is reused ONLY for the
@@ -161,6 +163,51 @@ export function buildSave(rawFile, discoveries, selections, activate, config) {
     return { newParticipants, patchParticipants, roles, savedIds, warnings };
 }
 export async function runModelsCommand(opts, deps = {}) {
+    // --- preset instantiation is a separate mode, dispatched BEFORE any
+    // discovery (zero lister/generation calls) ---
+    if (opts.as !== undefined && opts.preset === undefined) {
+        throw new Error('--as requires --preset');
+    }
+    if (opts.preset !== undefined) {
+        if (opts.models !== undefined || opts.activate || opts.interactive) {
+            throw new Error('--preset cannot be combined with --models, --activate, or --interactive');
+        }
+        let rawFile;
+        try {
+            rawFile = readRawConfig(opts.config);
+        }
+        catch (err) {
+            // Only a missing file becomes init guidance; malformed YAML and
+            // other read failures keep their own diagnostics.
+            if (err instanceof Error && err.message.includes('Config file not found')) {
+                throw new Error('No config file to write to. Run `witan init` first, then instantiate presets.');
+            }
+            throw err;
+        }
+        // The pre-existing config must be valid as it stands (note:
+        // loadConfig deliberately does not validate — validate the raw
+        // file object directly). Instantiation is a pure append: it must
+        // never make an invalid config valid by filling a dangling role
+        // reference — that would be implicit activation of a source the
+        // user never selected. validateConfig does not check `version`,
+        // so check the first document's version separately.
+        const firstDocVersion = parseAllDocuments(rawFile.text)[0]?.toJSON()?.version;
+        if (firstDocVersion !== undefined && firstDocVersion !== 1) {
+            throw new Error(`Unsupported config version: ${String(firstDocVersion)} (this witan supports version 1)`);
+        }
+        validateConfig(rawFile.raw);
+        const plan = planInstantiation(rawFile, opts.preset, opts.as);
+        const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
+        writeConfigAtomic(rawFile.path, newText);
+        if (opts.json) {
+            console.log(JSON.stringify({ created: plan.id, preset: plan.preset.id, participant: plan.entry }, null, 2));
+        }
+        else {
+            console.log(`Created source "${plan.id}" from preset "${plan.preset.id}" (${plan.preset.name}).`);
+            console.log('Next: run `witan models` to discover its models and select participants.');
+        }
+        return;
+    }
     const config = loadConfig(opts.config);
     let rawFile = null;
     try {

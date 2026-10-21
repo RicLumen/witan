@@ -7,6 +7,8 @@ export interface ModelsCommandOptions {
     interactive?: boolean;
     models?: string;
     activate?: boolean;
+    preset?: string;
+    as?: string;
 }
 export interface Selection {
     source: string;
