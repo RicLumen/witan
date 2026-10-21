@@ -207,6 +207,13 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
     expect(readFileSync(p2, 'utf-8')).toBe(b2);
   });
 
+  it('an unsupported config version is rejected by the pre-check', async () => {
+    const p = tempConfig(BASE.replace('version: 1', 'version: 2'));
+    const before = readFileSync(p, 'utf-8');
+    await expect(runModelsCommand({ config: p, preset: 'openai' })).rejects.toThrow(/Unsupported config version: 2/);
+    expect(readFileSync(p, 'utf-8')).toBe(before);
+  });
+
   it('malformed YAML keeps its own diagnostics instead of the init message', async () => {
     const p = tempConfig('version: 1\nparticipants: [unclosed\n');
     const before = readFileSync(p, 'utf-8');

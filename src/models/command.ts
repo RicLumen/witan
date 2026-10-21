@@ -13,6 +13,7 @@
  * admission, judged on the final participant entries.
  */
 import { createInterface } from 'node:readline/promises';
+import { parseAllDocuments } from 'yaml';
 import type { WitanConfig, ParticipantConfig, RolesConfig } from '../config/types.js';
 import { loadConfig, validateConfig } from '../config/loader.js';
 import {
@@ -232,7 +233,12 @@ export async function runModelsCommand(
     // file object directly). Instantiation is a pure append: it must
     // never make an invalid config valid by filling a dangling role
     // reference — that would be implicit activation of a source the
-    // user never selected.
+    // user never selected. The merged raw view drops `version`, so
+    // check the first document's version separately.
+    const firstDocVersion = (parseAllDocuments(rawFile.text)[0]?.toJSON() as { version?: unknown } | undefined)?.version;
+    if (firstDocVersion !== undefined && firstDocVersion !== 1) {
+      throw new Error(`Unsupported config version: ${String(firstDocVersion)} (this witan supports version 1)`);
+    }
     validateConfig(rawFile.raw as unknown as WitanConfig);
     const plan = planInstantiation(rawFile, opts.preset, opts.as);
     const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
