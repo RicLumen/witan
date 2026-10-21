@@ -121,6 +121,18 @@ program
   });
 
 program
+  .command('models')
+  .description('Discover models per configured source, save participants, activate roles')
+  .option('-c, --config <path>', 'config file path')
+  .option('--json', 'machine-readable output')
+  .option('--models <list>', 'save selections: <source>/<model>[@<effort>], comma-separated')
+  .option('--activate', 'assign the saved set to deliberation roles')
+  .action(async (opts) => {
+    const { runModelsCommand } = await import('./models/command.js');
+    await runModelsCommand(opts);
+  });
+
+program
   .command('mcp')
   .description('Start the MCP server over stdio (deliberate / deliberation_status tools)')
   .option('-c, --config <path>', 'config file path')

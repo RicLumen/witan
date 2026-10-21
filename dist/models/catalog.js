@@ -1,0 +1,95 @@
+/**
+ * Model capabilities catalog.
+ *
+ * Witan-maintained static metadata, shipped with the package. The catalog
+ * ANNOTATES discovery results; it is not a whitelist — models discovered
+ * live but absent here are listed normally, with capabilities "unknown".
+ *
+ * "Unknown" and "unsupported" are different states and must never be
+ * conflated: unknown means we have no verified data for that
+ * model/transport combination; unsupported means a verified empty option
+ * list.
+ *
+ * reasoning_effort values are the model's NATIVE option values (e.g.
+ * GPT's low/medium/high/xhigh/max/ultra). Witan stores and passes them
+ * through unchanged — no normalized scale, no mapping table.
+ */
+const CATALOG = {
+    // Codex CLI (ChatGPT subscription). Options per the CLI's model
+    // configuration as observed 2026-10; CLI transports have no live model
+    // enumeration, so the catalog is also their discovery source.
+    'codex-cli:gpt-6.1-sol': {
+        reasoningEffortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        note: 'via Codex CLI subscription login',
+    },
+    'codex-cli:gpt-6-sol': {
+        reasoningEffortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        note: 'via Codex CLI subscription login',
+    },
+    'codex-cli:gpt-6-luna': {
+        reasoningEffortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        note: 'via Codex CLI subscription login',
+    },
+    'codex-cli:gpt-6-astra': {
+        reasoningEffortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+        note: 'via Codex CLI subscription login; consumes quota very fast',
+    },
+    // OpenAI API models reachable through the openai-compatible transport.
+    'openai-compatible:gpt-6.1-sol': {
+        reasoningEffortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    },
+    // Gemini API: three thinking tiers exposed by the API surface witan uses.
+    'gemini-api:gemini-3.8-flash': {
+        reasoningEffortOptions: ['low', 'medium', 'high'],
+        note: 'free-tier eligible on AI Studio keys (account-dependent)',
+    },
+    'gemini-api:gemini-3.8-pro': {
+        reasoningEffortOptions: ['low', 'medium', 'high'],
+        note: 'no free quota on AI Studio free tier',
+    },
+    // Mock transport: deterministic test double.
+    'mock:mock': { reasoningEffortOptions: [] },
+};
+/** Look up catalog metadata. Undefined = unknown (NOT unsupported). */
+export function lookupCatalog(transport, model) {
+    return CATALOG[`${transport}:${model}`];
+}
+/** All model ids the catalog knows for a transport (catalog-only discovery). */
+export function catalogModelsForTransport(transport) {
+    return Object.keys(CATALOG)
+        .filter((k) => k.startsWith(`${transport}:`))
+        .map((k) => k.slice(transport.length + 1));
+}
+/**
+ * Resolve a participant's configured reasoning_effort against the catalog.
+ * Invalid values are never passed through silently: the effective setting
+ * falls back to omitting the parameter (provider default).
+ */
+export function resolveReasoningEffort(transport, model, requested) {
+    if (requested === undefined)
+        return { state: 'unset' };
+    const entry = model ? lookupCatalog(transport, model) : undefined;
+    if (!entry) {
+        return {
+            state: 'unverified',
+            requested,
+            effective: requested,
+            warning: `reasoning_effort "${requested}" cannot be verified for ${transport}/${model ?? '(default model)'} (not in catalog); kept as configured`,
+        };
+    }
+    if (entry.reasoningEffortOptions.length === 0) {
+        return {
+            state: 'invalid',
+            requested,
+            warning: `reasoning_effort "${requested}" set but ${transport}/${model} does not support reasoning effort; the parameter will be omitted (provider default applies)`,
+        };
+    }
+    if (!entry.reasoningEffortOptions.includes(requested)) {
+        return {
+            state: 'invalid',
+            requested,
+            warning: `reasoning_effort "${requested}" is not a native option for ${transport}/${model} (options: ${entry.reasoningEffortOptions.join(', ')}); the parameter will be omitted (provider default applies)`,
+        };
+    }
+    return { state: 'ok', requested, effective: requested };
+}

@@ -96,10 +96,16 @@ export function validateConfig(config: WitanConfig): void {
     if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'].includes(p.transport)) {
       throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
-    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group'] as const) {
+    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort'] as const) {
       if (p[field] !== undefined && typeof p[field] !== 'string') {
         throw new Error(`Participant "${id}": ${field} must be a string`);
       }
+    }
+    if (p.reasoning_effort !== undefined && !p.reasoning_effort.trim()) {
+      throw new Error(`Participant "${id}": reasoning_effort must be non-empty when present`);
+    }
+    if (p.free_tier !== undefined && typeof p.free_tier !== 'boolean') {
+      throw new Error(`Participant "${id}": free_tier must be a boolean`);
     }
     if (p.quota_group !== undefined && !p.quota_group.trim()) throw new Error(`Participant "${id}": quota_group must be non-empty`);
   }
