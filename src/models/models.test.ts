@@ -1,13 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lookupCatalog, resolveReasoningEffort, catalogModelsForTransport } from './catalog.js';
 import { discoverAll, type TransportListers } from './discovery.js';
-import { parseSelections, participantIdFor } from './command.js';
-import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig } from '../config/edit.js';
+import { parseSelections, participantIdFor, buildSave, runModelsCommand, type Selection } from './command.js';
+import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig, type RawConfigFile } from '../config/edit.js';
 import { loadConfig, validateConfig } from '../config/loader.js';
+import { deliberate } from '../deliberation/protocol.js';
+import { MockProvider } from '../providers/mock.js';
 import type { WitanConfig } from '../config/types.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 describe('catalog', () => {
   it('distinguishes unknown from unsupported', () => {
@@ -17,6 +21,7 @@ describe('catalog', () => {
   it('lists catalog models per transport', () => {
     expect(catalogModelsForTransport('codex-cli')).toContain('gpt-6.1-sol');
     expect(catalogModelsForTransport('gemini-api')).toContain('gemini-3.8-flash');
+    expect(catalogModelsForTransport('claude-code').length).toBeGreaterThan(0);
   });
 });
 
@@ -27,18 +32,48 @@ describe('resolveReasoningEffort', () => {
     if (r.state === 'ok') expect(r.effective).toBe('xhigh');
   });
   it('rejects a non-native value with fallback to provider default', () => {
-    const r = resolveReasoningEffort('gemini-api', 'gemini-3.8-flash', 'xhigh');
-    expect(r.state).toBe('invalid');
+    expect(resolveReasoningEffort('gemini-api', 'gemini-3.8-flash', 'xhigh').state).toBe('invalid');
   });
   it('rejects any value for a verified-unsupported model', () => {
     expect(resolveReasoningEffort('mock', 'mock', 'high').state).toBe('invalid');
   });
   it('keeps but flags values for unknown models', () => {
-    const r = resolveReasoningEffort('openai-compatible', 'some-new-model', 'high');
-    expect(r.state).toBe('unverified');
+    expect(resolveReasoningEffort('openai-compatible', 'some-new-model', 'high').state).toBe('unverified');
   });
   it('treats missing value as unset', () => {
     expect(resolveReasoningEffort('mock', 'mock', undefined).state).toBe('unset');
+  });
+});
+
+describe('load-time effort resolution', () => {
+  it('strips an invalid stored effort with a warning instead of crashing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-effort-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, [
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock, model: mock, reasoning_effort: bogus }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n'));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cfg = loadConfig(p);
+    expect(cfg.participants.m1.reasoning_effort).toBeUndefined();
+    expect(errSpy.mock.calls.flat().join(' ')).toContain('reasoning_effort');
+    expect(() => validateConfig(cfg)).not.toThrow();
+  });
+  it('keeps a valid native effort', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-effort-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, [
+      'version: 1',
+      'participants:',
+      '  g: { transport: codex-cli, model: gpt-6.1-sol, reasoning_effort: xhigh }',
+      'roles: { deliberators: [g], decider: g, summarizer: g, verifier: g }',
+      '',
+    ].join('\n'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(loadConfig(p).participants.g.reasoning_effort).toBe('xhigh');
   });
 });
 
@@ -97,22 +132,44 @@ describe('discovery', () => {
     expect(results.find((r) => r.source === 'gpt')!.models.length).toBeGreaterThan(0);
     expect(results.find((r) => r.source === 'm')!.admitted).toBe(true);
   });
+
+  it('distinguishes explicit free_tier false from unset', async () => {
+    const cfg: WitanConfig = {
+      version: 1,
+      participants: {
+        a: { transport: 'mock', free_tier: false },
+        b: { transport: 'mock' },
+      },
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+    };
+    const results = await discoverAll(cfg, stubListers());
+    expect(results.find((r) => r.source === 'a')!.freeTier).toBe('no');
+    expect(results.find((r) => r.source === 'b')!.freeTier).toBe('unknown');
+  });
 });
 
 describe('selections and participant ids', () => {
-  it('parses source/model@effort', () => {
-    expect(parseSelections('relay/gpt-6.1-sol@xhigh, gem/gemini-3.8-flash')).toEqual([
+  it('parses source/model@effort and deduplicates identical selections', () => {
+    expect(parseSelections('relay/gpt-6.1-sol@xhigh, gem/gemini-3.8-flash, relay/gpt-6.1-sol@xhigh')).toEqual([
       { source: 'relay', model: 'gpt-6.1-sol', effort: 'xhigh' },
       { source: 'gem', model: 'gemini-3.8-flash', effort: undefined },
     ]);
   });
+  it('rejects conflicting efforts for the same selection', () => {
+    expect(() => parseSelections('a/mock@high,a/mock@low')).toThrow(/Conflicting/);
+  });
   it('rejects malformed selections', () => {
     expect(() => parseSelections('noslash')).toThrow();
   });
-  it('reuses the source id for its own model and suffixes others', () => {
+  it('reuses the source id ONLY for its own configured model', () => {
     const raw = { participants: { relay: { transport: 'openai-compatible', model: 'gpt-6.1-sol' } } };
     expect(participantIdFor(raw, { source: 'relay', model: 'gpt-6.1-sol' })).toBe('relay');
     expect(participantIdFor(raw, { source: 'relay', model: 'other-model' })).toBe('relay-other-model');
+  });
+  it('never reuses the source id when the source has no configured model', () => {
+    const raw = { participants: { relay: { transport: 'openai-compatible' } } };
+    expect(participantIdFor(raw, { source: 'relay', model: 'm-one' })).toBe('relay-m-one');
+    expect(participantIdFor(raw, { source: 'relay', model: 'm-two' })).toBe('relay-m-two');
   });
 });
 
@@ -149,28 +206,48 @@ roles:
 deliberation: { max_rounds: 2 }
 `;
 
-describe('source-level config editing', () => {
-  it('upserts a participant without expanding env refs or dropping comments', () => {
+describe('source-level config editing (splice-based)', () => {
+  it('adds a participant without expanding env refs, dropping comments, or touching other sections', () => {
     const out = editConfigText(SAMPLE, {
-      upsertParticipants: {
+      newParticipants: {
         'relay-other-model': { transport: 'openai-compatible', base_url: 'https://example.invalid/v1', api_key: '${MY_KEY}', model: 'other-model' },
       },
     });
     expect(out).toContain('${MY_KEY}');
-    expect(out).not.toContain('sk-'); // no expanded secret materialized
+    expect(out).not.toMatch(/api_key: (?!['"]?\$\{)/m); // every api_key stays a reference
     expect(out).toContain('# my witan config');
-    expect(out).toContain('max_rounds: 2');
-    const loaded = (() => {
-      const dir = mkdtempSync(join(tmpdir(), 'witan-edit-'));
-      const p = join(dir, 'config.yaml');
-      writeFileSync(p, out);
-      return loadConfig(p);
-    })();
+    // Untouched sections are byte-identical.
+    const head = SAMPLE.slice(0, SAMPLE.indexOf('participants:'));
+    expect(out.startsWith(head)).toBe(true);
+    const tail = SAMPLE.slice(SAMPLE.indexOf('roles:'));
+    expect(out.endsWith(tail)).toBe(true);
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edit-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    const loaded = loadConfig(p);
     expect(loaded.participants['relay-other-model'].model).toBe('other-model');
-    expect(loaded.participants.relay.api_key).toBe(process.env.MY_KEY ?? '');
   });
 
-  it('replaces roles atomically and validates the result', () => {
+  it('patches only the named fields and preserves system_prompt byte-for-byte', () => {
+    const withPrompt = SAMPLE.replace(
+      '  m1: { transport: mock }',
+      '  m1:\n    transport: mock\n    model: mock\n    system_prompt: "keep me exactly"\n    reasoning_effort: high'
+    );
+    const out = editConfigText(withPrompt, {
+      patchParticipants: { m1: { reasoning_effort: null } },
+    });
+    expect(out).toContain('system_prompt: "keep me exactly"');
+    expect(out).not.toContain('reasoning_effort');
+    expect(out).toContain('transport: mock');
+    const out2 = editConfigText(withPrompt, {
+      patchParticipants: { m1: { model: 'mock', reasoning_effort: 'low' } },
+    });
+    // mock catalog says unsupported, but edit layer is dumb transport: value replaced in place
+    expect(out2).toContain('reasoning_effort: low');
+    expect(out2).toContain('system_prompt: "keep me exactly"');
+  });
+
+  it('replaces roles and validates; invalid edits leave the file byte-identical', () => {
     const dir = mkdtempSync(join(tmpdir(), 'witan-edit-'));
     const p = join(dir, 'config.yaml');
     writeFileSync(p, SAMPLE);
@@ -181,17 +258,12 @@ describe('source-level config editing', () => {
     const loaded = loadConfig(p);
     expect(loaded.roles.deliberators).toEqual(['relay', 'm1']);
     expect(() => validateConfig(loaded)).not.toThrow();
-  });
 
-  it('refuses to write an invalid edit and leaves the file byte-identical', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'witan-edit-'));
-    const p = join(dir, 'config.yaml');
-    writeFileSync(p, SAMPLE);
     const bad = editConfigText(SAMPLE, {
       roles: { deliberators: ['ghost'], decider: 'ghost', summarizer: 'ghost', verifier: 'ghost' },
     });
     expect(() => writeConfigAtomic(p, bad)).toThrow();
-    expect(readFileSync(p, 'utf-8')).toBe(SAMPLE);
+    expect(readFileSync(p, 'utf-8')).toBe(out);
     expect(existsSync(`${p}.tmp-${process.pid}`)).toBe(false);
   });
 
@@ -202,5 +274,161 @@ describe('source-level config editing', () => {
     const rawFile = readRawConfig(p);
     const relay = (rawFile.raw.participants as Record<string, { api_key?: string }>).relay;
     expect(relay.api_key).toBe('${MY_KEY}');
+  });
+});
+
+function rawFileOf(text: string): RawConfigFile {
+  const dir = mkdtempSync(join(tmpdir(), 'witan-save-'));
+  const p = join(dir, 'config.yaml');
+  writeFileSync(p, text);
+  return readRawConfig(p);
+}
+
+describe('buildSave', () => {
+  it('rejects a derived id that is already occupied by a different connection', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  a: { transport: mock, model: old }',
+      '  a-mock: { transport: codex-cli, model: gpt-6.1-sol }',
+      'roles: { deliberators: [a], decider: a, summarizer: a, verifier: a }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers());
+    const selections: Selection[] = [
+      { source: 'a', model: 'mock' },            // -> id "a-mock", already the codex-cli entry
+      { source: 'a-mock', model: 'gpt-6.1-sol' }, // -> id "a-mock" (its own model)
+    ];
+    expect(() => buildSave(rawFile, discoveries, selections, true, cfg)).toThrow(/already exists with a different connection/);
+  });
+
+  it('rejects two selections in one batch that derive the same id', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  s1: { transport: mock, model: x }',
+      '  s1-mock: { transport: mock, model: mock }',
+      'roles: { deliberators: [s1], decider: s1, summarizer: s1, verifier: s1 }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers());
+    // s1/mock derives the new id "s1-mock"; s1-mock/mock IS "s1-mock" (its own model).
+    expect(() => buildSave(rawFile, discoveries, [
+      { source: 's1', model: 'mock' },
+      { source: 's1-mock', model: 'mock' },
+    ], false, cfg)).toThrow(/collision/);
+  });
+
+  it('does not collapse two models from a model-less source; inherits quota_group', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  relay: { transport: openai-compatible, api_key: k, quota_group: acct-1 }',
+      'roles: { deliberators: [relay], decider: relay, summarizer: relay, verifier: relay }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers({
+      openaiCompatible: async () => ({ status: 'ok', models: ['m-one', 'm-two'] }),
+    }));
+    const plan = buildSave(rawFile, discoveries, [
+      { source: 'relay', model: 'm-one' },
+      { source: 'relay', model: 'm-two' },
+    ], false, cfg);
+    expect(Object.keys(plan.newParticipants).sort()).toEqual(['relay-m-one', 'relay-m-two']);
+    expect(plan.newParticipants['relay-m-one'].quota_group).toBe('acct-1');
+    expect(plan.newParticipants['relay-m-two'].quota_group).toBe('acct-1');
+  });
+
+  it('refuses activation of a CLI participant but allows saving it as a candidate', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  gpt: { transport: codex-cli }',
+      'roles: { deliberators: [gpt], decider: gpt, summarizer: gpt, verifier: gpt }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers());
+    const sel: Selection[] = [{ source: 'gpt', model: 'gpt-6.1-sol' }];
+    expect(() => buildSave(rawFile, discoveries, sel, true, cfg)).toThrow(/Activation refused/);
+    const plan = buildSave(rawFile, discoveries, sel, false, cfg);
+    expect(plan.savedIds).toEqual(['gpt-gpt-6.1-sol']);
+    expect(plan.roles).toBeUndefined();
+  });
+
+  it('same model under two different sources stays two participants (acceptance 7)', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  one: { transport: openai-compatible, api_key: k1, base_url: https://a.invalid/v1, quota_group: acct-a }',
+      '  two: { transport: openai-compatible, api_key: k2, base_url: https://b.invalid/v1, quota_group: acct-b }',
+      'roles: { deliberators: [one], decider: one, summarizer: one, verifier: one }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers({
+      openaiCompatible: async () => ({ status: 'ok', models: ['shared-model'] }),
+    }));
+    const plan = buildSave(rawFile, discoveries, [
+      { source: 'one', model: 'shared-model' },
+      { source: 'two', model: 'shared-model' },
+    ], true, cfg);
+    expect(plan.savedIds.sort()).toEqual(['one-shared-model', 'two-shared-model']);
+    expect(plan.newParticipants['one-shared-model'].quota_group).toBe('acct-a');
+    expect(plan.newParticipants['two-shared-model'].quota_group).toBe('acct-b');
+    expect(plan.roles?.deliberators.sort()).toEqual(['one-shared-model', 'two-shared-model']);
+  });
+});
+
+describe('runModelsCommand integration', () => {
+  it('save + activate writes roles, and deliberate runs the saved set to completion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-cmd-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, [
+      'version: 1',
+      'participants:',
+      '  srcA: { transport: mock }',
+      '  srcB: { transport: mock }',
+      'roles: { deliberators: [srcA], decider: srcA, summarizer: srcA, verifier: srcA }',
+      'deliberation: { max_rounds: 1 }',
+      '',
+    ].join('\n'));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runModelsCommand({ config: p, models: 'srcA/mock,srcB/mock', activate: true });
+    logSpy.mockRestore();
+
+    const cfg = loadConfig(p);
+    expect(Object.keys(cfg.participants)).toContain('srcA-mock');
+    expect(Object.keys(cfg.participants)).toContain('srcB-mock');
+    expect(cfg.roles.deliberators.sort()).toEqual(['srcA-mock', 'srcB-mock']);
+
+    const fenced = (v: unknown) => '```json\n' + JSON.stringify(v) + '\n```';
+    const action = { title: 'Implement', detail: 'Make the change', owner: 'executor', verification: 'Run the check' };
+    const result = await deliberate('test topic', cfg, {
+      createProvider: (id) => new MockProvider(id, {
+        replies: (_call: number, _msgs: unknown, systemPrompt?: string) => {
+          if (systemPrompt?.includes('approved_actions')) {
+            return fenced({ conclusion: 'Decision conclusion', confidence: 'high', dissent: [], approved_actions: [action] });
+          }
+          if (systemPrompt?.includes('"passed"')) {
+            return fenced({ passed: true, issues: [], corrected_summary: '' });
+          }
+          if (systemPrompt?.includes('candidates')) {
+            return fenced({ conclusion: 'Summary conclusion', candidates: [] });
+          }
+          return 'argument text';
+        },
+      }),
+    });
+    expect(result.status).toBe('completed');
+    expect(result.participants.sort()).toEqual(expect.arrayContaining(['srcA-mock', 'srcB-mock']));
   });
 });

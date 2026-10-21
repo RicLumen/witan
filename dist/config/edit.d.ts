@@ -15,11 +15,20 @@ export declare function rawParticipant(raw: Record<string, unknown>, id: string)
  * deliberately NOT inherited.
  */
 export declare function inheritConnection(source: ParticipantConfig): ParticipantConfig;
-/** Apply edits to a parsed document; returns the new document text. */
-export declare function editConfigText(text: string, edits: {
-    upsertParticipants?: Record<string, ParticipantConfig>;
+/** Field-level patch for an existing participant (null removes the field). */
+export interface ParticipantPatch {
+    model?: string;
+    reasoning_effort?: string | null;
+}
+export interface ConfigEdits {
+    /** Participants that do not exist yet; written as full entries. */
+    newParticipants?: Record<string, ParticipantConfig>;
+    /** Existing participants; only the named fields are touched. */
+    patchParticipants?: Record<string, ParticipantPatch>;
     roles?: RolesConfig;
-}): string;
+}
+/** Apply edits as source splices; untouched bytes are preserved exactly. */
+export declare function editConfigText(text: string, edits: ConfigEdits): string;
 /** Parse edited text the way loadConfig would and run full validation. */
 export declare function validateEditedText(text: string): void;
 /** Validate-then-atomically-write. On any failure the original is untouched. */

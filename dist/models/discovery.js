@@ -37,20 +37,36 @@ export const defaultListers = {
         if (!profile.apiKey)
             return { status: 'no_auth', detail: 'API key not configured' };
         try {
-            const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(profile.apiKey)}`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-            if (res.status === 400 || res.status === 403) {
-                return { status: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+            const models = [];
+            let pageToken;
+            // The models list paginates; follow nextPageToken (bounded).
+            for (let page = 0; page < 5; page++) {
+                const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
+                url.searchParams.set('key', profile.apiKey);
+                if (pageToken)
+                    url.searchParams.set('pageToken', pageToken);
+                const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+                if (res.status === 400 || res.status === 403) {
+                    return { status: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+                }
+                if (res.status === 404 || res.status === 405) {
+                    return { status: 'enumeration_unavailable', detail: `model enumeration unavailable (HTTP ${res.status})` };
+                }
+                if (res.status === 429)
+                    return { status: 'error', detail: 'rate limited during discovery (HTTP 429)' };
+                if (!res.ok)
+                    return { status: 'error', detail: `models list HTTP ${res.status}` };
+                const body = (await res.json());
+                for (const m of body.models ?? []) {
+                    const name = (m.name ?? '').replace(/^models\//, '');
+                    if (name)
+                        models.push(name);
+                }
+                pageToken = body.nextPageToken;
+                if (!pageToken)
+                    break;
             }
-            if (res.status === 429)
-                return { status: 'error', detail: 'rate limited during discovery (HTTP 429)' };
-            if (!res.ok)
-                return { status: 'error', detail: `models list HTTP ${res.status}` };
-            const body = (await res.json());
-            const models = (body.models ?? [])
-                .map((m) => (m.name ?? '').replace(/^models\//, ''))
-                .filter(Boolean)
-                .sort();
-            return { status: 'ok', models };
+            return { status: 'ok', models: [...new Set(models)].sort() };
         }
         catch (err) {
             return { status: 'error', detail: err.message?.slice(0, 200) };
@@ -78,7 +94,7 @@ export function deriveSources(config) {
         baseUrl: p.base_url,
         apiKey: p.api_key,
         quotaGroup: p.quota_group,
-        freeTier: p.free_tier ? 'yes' : 'unknown',
+        freeTier: p.free_tier === true ? 'yes' : p.free_tier === false ? 'no' : 'unknown',
     }));
 }
 /** Zero-tool admission for a transport, via its provider's declared toolPolicy. */
@@ -132,6 +148,15 @@ export async function discoverSource(profile, listers = defaultListers) {
             const r = await listers.gemini(profile);
             if (r.status === 'ok') {
                 return { ...base, status: 'ok', models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+            }
+            if (r.status === 'enumeration_unavailable') {
+                const known = catalogModelsForTransport(profile.transport);
+                return {
+                    ...base,
+                    status: 'enumeration_unavailable',
+                    detail: r.detail,
+                    models: annotate(profile.id, profile.transport, known, false),
+                };
             }
             return { ...base, status: r.status, detail: r.detail, models: [] };
         }

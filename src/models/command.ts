@@ -5,55 +5,196 @@
  * - default: read-only listing (table, or --json for machines)
  * - --models a/b,c/d[@effort]: save selected candidates as participants
  * - --activate: additionally assign the saved set to roles
- * - interactive (TTY, no --models): numbered multi-select prompts
+ * - --interactive (TTY): numbered multi-select prompts
  *
  * Saving edits the raw YAML source (env references stay unexpanded);
- * activation is refused for transports that fail zero-tool admission.
+ * existing participants are patched field-by-field (unrelated fields are
+ * preserved); activation is refused for transports that fail zero-tool
+ * admission, judged on the final participant entries.
  */
 import { createInterface } from 'node:readline/promises';
 import type { WitanConfig, ParticipantConfig, RolesConfig } from '../config/types.js';
 import { loadConfig } from '../config/loader.js';
-import { readRawConfig, rawParticipant, inheritConnection, editConfigText, writeConfigAtomic, type RawConfigFile } from '../config/edit.js';
-import { discoverAll, type SourceDiscovery, type DiscoveredModel } from './discovery.js';
+import {
+  readRawConfig, rawParticipant, inheritConnection, editConfigText, writeConfigAtomic,
+  type RawConfigFile, type ParticipantPatch,
+} from '../config/edit.js';
+import { discoverAll, transportAdmitted, type SourceDiscovery, type DiscoveredModel, type TransportListers } from './discovery.js';
 import { resolveReasoningEffort } from './catalog.js';
 
 export interface ModelsCommandOptions {
   config?: string;
   json?: boolean;
+  interactive?: boolean;
   models?: string;
   activate?: boolean;
 }
 
-interface Selection {
+export interface Selection {
   source: string;
   model: string;
   effort?: string;
 }
 
-const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]+/g, '-');
+const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_.-]+/g, '-');
 
-/** Participant id for a selection: reuse the source id for its own model. */
+/**
+ * Participant id for a selection. The source id is reused ONLY for the
+ * source's own configured model; every other model gets a suffixed id, so
+ * distinct selections can never silently collapse into one participant.
+ */
 export function participantIdFor(raw: Record<string, unknown>, sel: Selection): string {
   const sourceEntry = rawParticipant(raw, sel.source);
-  if (sourceEntry && (sourceEntry.model === sel.model || sourceEntry.model === undefined)) {
+  if (sourceEntry && sourceEntry.model !== undefined && sourceEntry.model === sel.model) {
     return sel.source;
   }
   return `${sel.source}-${sanitize(sel.model)}`;
 }
 
 export function parseSelections(spec: string): Selection[] {
-  return spec.split(',').map((part) => {
+  const out: Selection[] = [];
+  const seen = new Map<string, Selection>();
+  for (const part of spec.split(',')) {
     const trimmed = part.trim();
+    if (!trimmed) continue;
     const [head, effort] = trimmed.split('@');
     const slash = head.indexOf('/');
     if (slash <= 0 || slash === head.length - 1) {
       throw new Error(`Invalid selection "${trimmed}": expected <source>/<model>[@<effort>]`);
     }
-    return { source: head.slice(0, slash), model: head.slice(slash + 1), effort: effort || undefined };
-  }).filter((s) => s.model.length > 0);
+    const sel: Selection = { source: head.slice(0, slash), model: head.slice(slash + 1), effort: effort || undefined };
+    const key = `${sel.source}/${sel.model}`;
+    const prev = seen.get(key);
+    if (prev) {
+      if (prev.effort !== sel.effort) {
+        throw new Error(`Conflicting selections for "${key}": efforts "${prev.effort}" vs "${sel.effort}"`);
+      }
+      continue; // exact duplicate: deduplicate
+    }
+    seen.set(key, sel);
+    out.push(sel);
+  }
+  return out;
 }
 
-export async function runModelsCommand(opts: ModelsCommandOptions): Promise<void> {
+export interface SavePlan {
+  newParticipants: Record<string, ParticipantConfig>;
+  patchParticipants: Record<string, ParticipantPatch>;
+  roles?: RolesConfig;
+  savedIds: string[];
+  warnings: string[];
+}
+
+function sameConnection(a: ParticipantConfig, b: ParticipantConfig): boolean {
+  return a.transport === b.transport
+    && (a.base_url ?? '') === (b.base_url ?? '')
+    && (a.api_key ?? '') === (b.api_key ?? '')
+    && (a.quota_group ?? '') === (b.quota_group ?? '');
+}
+
+export function buildSave(
+  rawFile: RawConfigFile,
+  discoveries: SourceDiscovery[],
+  selections: Selection[],
+  activate: boolean,
+  config: WitanConfig
+): SavePlan {
+  const warnings: string[] = [];
+  const newParticipants: Record<string, ParticipantConfig> = {};
+  const patchParticipants: Record<string, ParticipantPatch> = {};
+  const bySource = new Map(discoveries.map((d) => [d.source, d]));
+  const idOwners = new Map<string, Selection>();
+  const savedIds: string[] = [];
+  /** Final effective entries (for admission checks), keyed by participant id. */
+  const finalTransports = new Map<string, string>();
+
+  for (const sel of selections) {
+    const disc = bySource.get(sel.source);
+    if (!disc) throw new Error(`Unknown source "${sel.source}" (not a configured participant)`);
+    if (!disc.models.some((m) => m.model === sel.model)) {
+      throw new Error(`Model "${sel.model}" was not discovered for source "${sel.source}"`);
+    }
+    const sourceRaw = rawParticipant(rawFile.raw, sel.source);
+    if (!sourceRaw) throw new Error(`Source "${sel.source}" missing from raw config`);
+    const id = participantIdFor(rawFile.raw, sel);
+    const owner = idOwners.get(id);
+    if (owner && (owner.source !== sel.source || owner.model !== sel.model)) {
+      throw new Error(
+        `Participant id collision: "${owner.source}/${owner.model}" and "${sel.source}/${sel.model}" both map to "${id}". ` +
+        'Rename one of the sources in your config first.'
+      );
+    }
+    idOwners.set(id, sel);
+    savedIds.push(id);
+
+    // Validate the requested effort against the catalog up front.
+    let effortToStore: string | undefined;
+    let effortInvalid = false;
+    if (sel.effort !== undefined) {
+      const resolution = resolveReasoningEffort(sourceRaw.transport, sel.model, sel.effort);
+      if (resolution.state === 'invalid') {
+        warnings.push(`${id}: ${resolution.warning} (not stored)`);
+        effortInvalid = true;
+      } else {
+        if (resolution.state === 'unverified') warnings.push(`${id}: ${resolution.warning}`);
+        effortToStore = sel.effort;
+      }
+    }
+
+    const existing = rawParticipant(rawFile.raw, id);
+    if (existing) {
+      // Patch path: the existing entry must be the same connection,
+      // otherwise this id belongs to a different account — refuse.
+      if (!sameConnection(existing, sourceRaw)) {
+        throw new Error(
+          `Participant "${id}" already exists with a different connection (transport/endpoint/credentials) ` +
+          `than source "${sel.source}". Rename it manually before saving.`
+        );
+      }
+      const patch: ParticipantPatch = {};
+      if (existing.model !== sel.model) patch.model = sel.model;
+      if (effortToStore !== undefined) patch.reasoning_effort = effortToStore;
+      else if (effortInvalid && existing.reasoning_effort !== undefined) patch.reasoning_effort = null;
+      if (Object.keys(patch).length > 0) patchParticipants[id] = patch;
+      finalTransports.set(id, existing.transport);
+    } else {
+      const entry = inheritConnection(sourceRaw);
+      entry.model = sel.model;
+      if (effortToStore !== undefined) entry.reasoning_effort = effortToStore;
+      newParticipants[id] = entry;
+      finalTransports.set(id, entry.transport);
+    }
+  }
+
+  let roles: RolesConfig | undefined;
+  if (activate) {
+    const blocked = savedIds.filter((id) => {
+      const transport = finalTransports.get(id);
+      return !transport || !transportAdmitted({ id, transport, freeTier: 'unknown' });
+    });
+    if (blocked.length > 0) {
+      throw new Error(
+        `Activation refused: ${blocked.join(', ')} — their transports do not meet zero-tool deliberation admission. ` +
+        'They can be saved as candidates, but cannot hold deliberation roles.'
+      );
+    }
+    const current = config.roles;
+    const pick = (currentId: string, fallbackIdx: number) =>
+      savedIds.includes(currentId) ? currentId : savedIds[Math.min(fallbackIdx, savedIds.length - 1)];
+    roles = {
+      deliberators: savedIds,
+      decider: pick(current.decider, 0),
+      summarizer: pick(current.summarizer, 0),
+      verifier: pick(current.verifier, Math.min(1, savedIds.length - 1)),
+    };
+  }
+  return { newParticipants, patchParticipants, roles, savedIds, warnings };
+}
+
+export async function runModelsCommand(
+  opts: ModelsCommandOptions,
+  deps: { listers?: TransportListers } = {}
+): Promise<void> {
   const config: WitanConfig = loadConfig(opts.config);
   let rawFile: RawConfigFile | null = null;
   try {
@@ -61,68 +202,81 @@ export async function runModelsCommand(opts: ModelsCommandOptions): Promise<void
   } catch {
     rawFile = null; // listing still works from defaults; saving will refuse
   }
-  const discoveries = await discoverAll(config);
+  const discoveries = await discoverAll(config, deps.listers);
 
   let selections: Selection[] = [];
-  if (opts.models) {
-    selections = parseSelections(opts.models);
-  }
+  if (opts.models) selections = parseSelections(opts.models);
 
-  let interactive = false;
   let activate = opts.activate === true;
-  if (!opts.models && !opts.json && process.stdin.isTTY) {
-    interactive = true;
-    const picked = await interactiveSelect(discoveries);
-    selections = picked.selections;
-    activate = picked.activate;
+  let tablePrinted = false;
+  if (opts.interactive && !opts.models && !opts.json) {
+    if (!process.stdin.isTTY) {
+      console.log('(interactive mode needs a TTY; listing only)');
+    } else {
+      printTable(discoveries);
+      tablePrinted = true;
+      const picked = await interactiveSelect(discoveries);
+      selections = picked.selections;
+      activate = picked.activate;
+    }
   }
 
-  let saved: Record<string, ParticipantConfig> | undefined;
-  let roles: RolesConfig | undefined;
-  const warnings: string[] = [];
-
+  let plan: SavePlan | undefined;
   if (selections.length > 0) {
     if (!rawFile) {
       throw new Error('No config file to write to. Run `witan init` first, then configure your providers.');
     }
-    const result = buildSave(rawFile, discoveries, selections, activate, config);
-    saved = result.saved;
-    roles = result.roles;
-    warnings.push(...result.warnings);
-    const newText = editConfigText(rawFile.text, { upsertParticipants: saved, roles });
+    plan = buildSave(rawFile, discoveries, selections, activate, config);
+    const newText = editConfigText(rawFile.text, {
+      newParticipants: plan.newParticipants,
+      patchParticipants: plan.patchParticipants,
+      roles: plan.roles,
+    });
     writeConfigAtomic(rawFile.path, newText);
   }
 
   if (opts.json) {
     console.log(JSON.stringify({
       sources: discoveries.map(toJsonSource),
-      ...(saved ? { saved: Object.keys(saved) } : {}),
-      ...(roles ? { roles } : {}),
-      ...(warnings.length ? { warnings } : {}),
+      ...(plan ? { saved: plan.savedIds } : {}),
+      ...(plan?.roles ? { roles: plan.roles } : {}),
+      ...(plan?.warnings.length ? { warnings: plan.warnings } : {}),
     }, null, 2));
   } else {
-    if (!saved) printTable(discoveries);
-    if (!opts.models && !interactive && !process.stdin.isTTY) {
-      console.log('\n(non-interactive terminal: listing only. Use --models <source>/<model>,... to save, --activate to assign roles.)');
+    if (!plan) {
+      if (!tablePrinted) printTable(discoveries);
+      if (!opts.models && !opts.interactive) {
+        console.log('\n(listing only. --interactive to pick, or --models <source>/<model>,... to save; add --activate to assign roles.)');
+      }
+    } else {
+      // In save mode, still surface per-source failures compactly.
+      for (const d of discoveries) {
+        if (d.status !== 'ok') console.log(`  ! source ${d.source}: ${d.status}${d.detail ? ` — ${d.detail}` : ''}`);
+      }
     }
-    for (const w of warnings) console.log(`  ! ${w}`);
-    if (saved) {
-      console.log(`\nSaved participants: ${Object.keys(saved).join(', ')}`);
-      if (roles) {
-        console.log(`Roles: deliberators=[${roles.deliberators.join(', ')}], decider=${roles.decider}, summarizer=${roles.summarizer}, verifier=${roles.verifier}`);
+    for (const w of plan?.warnings ?? []) console.log(`  ! ${w}`);
+    if (plan) {
+      console.log(`\nSaved participants: ${plan.savedIds.join(', ')}`);
+      if (plan.roles) {
+        console.log(`Roles: deliberators=[${plan.roles.deliberators.join(', ')}], decider=${plan.roles.decider}, summarizer=${plan.roles.summarizer}, verifier=${plan.roles.verifier}`);
       } else {
         console.log('(saved as candidates only — not activated into roles)');
       }
+      const storedEffort =
+        Object.values(plan.newParticipants).some((e) => e.reasoning_effort !== undefined) ||
+        Object.values(plan.patchParticipants).some((p) => typeof p.reasoning_effort === 'string');
+      if (storedEffort) {
+        console.log('Note: reasoning_effort is stored as a preset. Runtime request encoding is not implemented yet (roadmap), so it does not affect generation yet.');
+      }
     }
-    const freeSources = discoveries.filter((d) => d.freeTier === 'yes');
-    if (freeSources.length > 0) {
+    if (discoveries.some((d) => d.freeTier === 'yes')) {
       console.log('\nNote: free-tier sources are flagged in config. Free-tier inputs may be used by the provider to improve their products — do not deliberate unpublished material on them unknowingly.');
     }
   }
 
-  // Exit code: non-zero only when discovery found nothing usable at all.
-  const anyModels = discoveries.some((d) => d.models.length > 0);
-  if (!anyModels) process.exitCode = 1;
+  // Exit code: non-zero only when every source failed discovery.
+  const allFailed = discoveries.length > 0 && discoveries.every((d) => d.status === 'error' || d.status === 'no_auth');
+  if (allFailed) process.exitCode = 1;
 }
 
 function toJsonSource(d: SourceDiscovery) {
@@ -152,74 +306,13 @@ function printTable(discoveries: SourceDiscovery[]): void {
     for (const m of d.models) {
       const effort = m.catalog
         ? (m.catalog.reasoningEffortOptions.length > 0
-          ? `effort: ${m.catalog.reasoningEffortOptions.join('/')}`
-          : 'effort: unsupported')
-        : 'effort: unknown';
+          ? `reasoning_effort: ${m.catalog.reasoningEffortOptions.join('/')}`
+          : 'reasoning_effort: unsupported')
+        : 'reasoning_effort: unknown';
       console.log(`      - ${d.source}/${m.model}${m.verified ? '' : ' (catalog, unverified)'}  [${effort}]${m.catalog?.note ? `  ${m.catalog.note}` : ''}`);
     }
     if (d.models.length === 0) console.log('      (no models)');
   }
-}
-
-function buildSave(
-  rawFile: RawConfigFile,
-  discoveries: SourceDiscovery[],
-  selections: Selection[],
-  activate: boolean,
-  config: WitanConfig
-): { saved: Record<string, ParticipantConfig>; roles?: RolesConfig; warnings: string[] } {
-  const warnings: string[] = [];
-  const saved: Record<string, ParticipantConfig> = {};
-  const bySource = new Map(discoveries.map((d) => [d.source, d]));
-
-  for (const sel of selections) {
-    const disc = bySource.get(sel.source);
-    if (!disc) throw new Error(`Unknown source "${sel.source}" (not a configured participant)`);
-    if (!disc.models.some((m) => m.model === sel.model)) {
-      throw new Error(`Model "${sel.model}" was not discovered for source "${sel.source}"`);
-    }
-    const sourceRaw = rawParticipant(rawFile.raw, sel.source);
-    if (!sourceRaw) throw new Error(`Source "${sel.source}" missing from raw config`);
-    const id = participantIdFor(rawFile.raw, sel);
-    const existing = rawParticipant(rawFile.raw, id);
-    if (existing && existing.transport === sourceRaw.transport && existing.model !== undefined && existing.model !== sel.model) {
-      throw new Error(`Participant id "${id}" already exists with model "${existing.model}"; rename it manually before saving "${sel.model}" under the same id`);
-    }
-    const entry = inheritConnection(sourceRaw);
-    entry.model = sel.model;
-    if (sel.effort !== undefined) entry.reasoning_effort = sel.effort;
-    const resolution = resolveReasoningEffort(entry.transport, entry.model, entry.reasoning_effort);
-    if (resolution.state === 'invalid' || resolution.state === 'unverified') {
-      warnings.push(`${id}: ${resolution.warning}`);
-      if (resolution.state === 'invalid') delete entry.reasoning_effort;
-    }
-    saved[id] = entry;
-  }
-
-  let roles: RolesConfig | undefined;
-  if (activate) {
-    const ids = Object.keys(saved);
-    const blocked = ids.filter((id) => {
-      const sel = selections.find((s) => participantIdFor(rawFile.raw, s) === id);
-      return sel ? bySource.get(sel.source)?.admitted !== true : true;
-    });
-    if (blocked.length > 0) {
-      throw new Error(
-        `Activation refused: ${blocked.join(', ')} — their transports do not meet zero-tool deliberation admission. ` +
-        'They can be saved as candidates, but cannot hold deliberation roles.'
-      );
-    }
-    const current = config.roles;
-    const pick = (currentId: string, fallbackIdx: number) =>
-      ids.includes(currentId) ? currentId : ids[Math.min(fallbackIdx, ids.length - 1)];
-    roles = {
-      deliberators: ids,
-      decider: pick(current.decider, 0),
-      summarizer: pick(current.summarizer, 0),
-      verifier: pick(current.verifier, Math.min(1, ids.length - 1)),
-    };
-  }
-  return { saved, roles, warnings };
 }
 
 async function interactiveSelect(discoveries: SourceDiscovery[]): Promise<{ selections: Selection[]; activate: boolean }> {

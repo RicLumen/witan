@@ -125,6 +125,7 @@ program
   .description('Discover models per configured source, save participants, activate roles')
   .option('-c, --config <path>', 'config file path')
   .option('--json', 'machine-readable output')
+  .option('--interactive', 'pick participants interactively (requires a TTY)')
   .option('--models <list>', 'save selections: <source>/<model>[@<effort>], comma-separated')
   .option('--activate', 'assign the saved set to deliberation roles')
   .action(async (opts) => {

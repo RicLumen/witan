@@ -2,7 +2,7 @@ import type { WitanConfig } from '../config/types.js';
 import type { ProviderStatus } from '../providers/types.js';
 import { type CatalogEntry } from './catalog.js';
 export type DiscoveryStatus = 'ok' | 'no_auth' | 'enumeration_unavailable' | 'error';
-export type FreeTier = 'yes' | 'unknown';
+export type FreeTier = 'yes' | 'no' | 'unknown';
 export interface SourceProfile {
     id: string;
     transport: string;

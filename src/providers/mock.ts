@@ -2,7 +2,7 @@
 import type { AIProvider, ChatMessage, ProviderStatus } from './types.js';
 
 export interface MockBehavior {
-  replies?: string[] | ((callIndex: number, messages: ChatMessage[]) => string);
+  replies?: string[] | ((callIndex: number, messages: ChatMessage[], systemPrompt?: string) => string);
   available?: boolean;
   unavailableReason?: string;
   failOnCall?: Set<number>;
@@ -29,7 +29,7 @@ export class MockProvider implements AIProvider {
       throw new Error(`mock failure on call ${callIndex}`);
     }
     const replies = this.behavior.replies ?? ['mock reply'];
-    if (typeof replies === 'function') return replies(callIndex, messages);
+    if (typeof replies === 'function') return replies(callIndex, messages, systemPrompt);
     return replies[callIndex % replies.length];
   }
 

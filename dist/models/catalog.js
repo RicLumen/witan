@@ -47,6 +47,14 @@ const CATALOG = {
         reasoningEffortOptions: ['low', 'medium', 'high'],
         note: 'no free quota on AI Studio free tier',
     },
+    // Claude Code CLI: the CLI exposes no per-model native effort tiers to
+    // witan, so through this transport no reasoning_effort options are
+    // selectable (verified-unsupported via this transport, not a claim
+    // about the models themselves).
+    'claude-code:claude-sonnet-5': {
+        reasoningEffortOptions: [],
+        note: 'via Claude Code CLI subscription login; no effort tiers exposed by the CLI',
+    },
     // Mock transport: deterministic test double.
     'mock:mock': { reasoningEffortOptions: [] },
 };

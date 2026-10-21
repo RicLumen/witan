@@ -1,18 +1,20 @@
 /**
  * Source-level config editing for `witan models`.
  *
- * Safety rules (spec, astra R1 P1-4):
- * - Edit the raw YAML document, NEVER the loadConfig() output: that output
+ * Safety rules (spec, astra R1 P1-4; impl review P2-5):
+ * - Edit the raw YAML source, NEVER the loadConfig() output: that output
  *   has ${ENV_VAR} references expanded, and serializing it would persist
  *   plaintext secrets to disk.
- * - Untouched parts of the document (other participants, comments,
- *   unrelated sections) keep their original representation.
+ * - Edits are applied as source-range splices computed from the YAML
+ *   parser's node ranges. Untouched sections keep their exact original
+ *   bytes (comments, flow style, blank lines); only the targeted
+ *   participant fields / roles section are (re)written.
  * - The edited document must pass full validation before anything is
  *   written; writes go through a temp file + atomic rename, so a failure
  *   or cancellation leaves the original file byte-identical.
  */
 import { readFileSync, writeFileSync, renameSync, existsSync, rmSync } from 'node:fs';
-import { parse, parseDocument, type Document } from 'yaml';
+import { parse, parseDocument, stringify, isMap, type YAMLMap } from 'yaml';
 import { DEFAULT_CONFIG, type ParticipantConfig, type RolesConfig, type WitanConfig } from './types.js';
 import { expandEnv, validateConfig, defaultConfigPath } from './loader.js';
 
@@ -58,22 +60,186 @@ export function inheritConnection(source: ParticipantConfig): ParticipantConfig 
   return out;
 }
 
-/** Apply edits to a parsed document; returns the new document text. */
-export function editConfigText(
-  text: string,
-  edits: { upsertParticipants?: Record<string, ParticipantConfig>; roles?: RolesConfig }
-): string {
-  const doc: Document = parseDocument(text);
+/** Field-level patch for an existing participant (null removes the field). */
+export interface ParticipantPatch {
+  model?: string;
+  reasoning_effort?: string | null;
+}
+
+export interface ConfigEdits {
+  /** Participants that do not exist yet; written as full entries. */
+  newParticipants?: Record<string, ParticipantConfig>;
+  /** Existing participants; only the named fields are touched. */
+  patchParticipants?: Record<string, ParticipantPatch>;
+  roles?: RolesConfig;
+}
+
+interface Splice { start: number; end: number; text: string }
+
+const lineStart = (text: string, offset: number) => text.lastIndexOf('\n', offset - 1) + 1;
+const indentAt = (text: string, offset: number) => offset - lineStart(text, offset);
+const scalarText = (value: string) => stringify(value).replace(/\n$/, '');
+
+function blockEntry(id: string, entry: ParticipantConfig, indent: number): string {
+  const pad = ' '.repeat(indent);
+  const body = stringify(entry).replace(/\n$/, '');
+  const bodyIndented = body.split('\n').map((l) => ' '.repeat(indent + 2) + l).join('\n');
+  return `${pad}${scalarText(id)}:\n${bodyIndented}`;
+}
+
+function findPair(map: YAMLMap, key: string) {
+  return map.items.find((item) => {
+    const k = item.key as { value?: unknown } | null;
+    return k != null && typeof k === 'object' && 'value' in k && k.value === key;
+  });
+}
+
+function rangeOf(node: unknown): [number, number, number] {
+  const r = (node as { range?: [number, number, number] }).range;
+  if (!r) throw new Error('YAML node has no source range; cannot splice safely');
+  return r;
+}
+
+/**
+ * Splice that inserts whole lines at a node boundary. YAML range semantics
+ * differ by node kind (a block map's valueEnd includes its last line's
+ * newline; a scalar's does not), so normalize here: the inserted block
+ * starts on its own line and is newline-terminated when more content
+ * follows, without ever gluing onto a neighbour or adding a blank line.
+ */
+function insertLinesAt(text: string, pos: number, block: string): Splice {
+  const prevNl = pos === 0 || text[pos - 1] === '\n';
+  const atNl = pos < text.length && text[pos] === '\n';
+  const prefix = prevNl ? '' : '\n';
+  const suffix = atNl || pos >= text.length ? '' : '\n';
+  return { start: pos, end: pos, text: prefix + block + suffix };
+}
+
+/** End offset for replacing a node, keeping one trailing newline in place. */
+function replaceEnd(text: string, vs: number, ve: number): number {
+  return ve > vs && text[ve - 1] === '\n' ? ve - 1 : ve;
+}
+
+/** Apply edits as source splices; untouched bytes are preserved exactly. */
+export function editConfigText(text: string, edits: ConfigEdits): string {
+  const doc = parseDocument(text);
   if (doc.errors.length > 0) throw new Error(`Config YAML parse error: ${doc.errors[0].message}`);
-  if (edits.upsertParticipants) {
-    for (const [id, entry] of Object.entries(edits.upsertParticipants)) {
-      doc.setIn(['participants', id], entry);
+  const splices: Splice[] = [];
+  const appends: string[] = [];
+
+  const participantsNode = doc.getIn(['participants'], true) as YAMLMap | undefined;
+  const newEntries = Object.entries(edits.newParticipants ?? {});
+  const patches = Object.entries(edits.patchParticipants ?? {});
+
+  if (participantsNode !== undefined && !isMap(participantsNode)) {
+    throw new Error('participants section is not a mapping; refusing to edit');
+  }
+
+  if (participantsNode && isMap(participantsNode)) {
+    const pm = participantsNode;
+    const firstKeyIndent = pm.items.length > 0 ? indentAt(text, rangeOf(pm.items[0].key)[0]) : 2;
+
+    // --- patches on existing entries (field-level, byte-surgical) ---
+    for (const [id, patch] of patches) {
+      const pair = findPair(pm, id);
+      if (!pair) throw new Error(`Cannot patch unknown participant "${id}"`);
+      const entryNode = pair.value as YAMLMap;
+      if (!isMap(entryNode)) throw new Error(`Participant "${id}" is not a mapping; refusing to edit`);
+      const keyIndent = entryNode.items.length > 0 ? indentAt(text, rangeOf(entryNode.items[0].key)[0]) : firstKeyIndent + 2;
+      const setField = (field: string, value: string | null) => {
+        const fp = findPair(entryNode, field);
+        if (value === null) {
+          if (!fp) return;
+          const [ks] = rangeOf(fp.key);
+          const [, ve] = rangeOf(fp.value);
+          if (entryNode.flow) {
+            // Remove "key: value" plus one separating comma.
+            const after = text.slice(ve, entryNode.range?.[1] ?? ve);
+            const commaAfter = after.startsWith(',');
+            if (commaAfter) splices.push({ start: ks, end: ve + 1, text: '' });
+            else {
+              const before = text.slice(entryNode.range?.[0] ?? ks, ks);
+              const commaBefore = before.lastIndexOf(',');
+              splices.push({ start: commaBefore >= 0 ? (entryNode.range?.[0] ?? ks) + commaBefore : ks, end: ve, text: '' });
+            }
+          } else {
+            const from = lineStart(text, ks);
+            let to = ve;
+            if (text[to] === '\n') to += 1; // newline outside the value range: consume it
+            splices.push({ start: from, end: to, text: '' });
+          }
+          return;
+        }
+        if (fp) {
+          const [vs, ve] = rangeOf(fp.value);
+          splices.push({ start: vs, end: ve, text: scalarText(value) });
+        } else if (entryNode.flow) {
+          const [, ve] = rangeOf(entryNode);
+          splices.push({ start: ve - 1, end: ve - 1, text: `, ${field}: ${scalarText(value)}` });
+        } else {
+          const [, ve] = rangeOf(entryNode);
+          splices.push(insertLinesAt(text, ve, `${' '.repeat(keyIndent)}${field}: ${scalarText(value)}`));
+        }
+      };
+      if (patch.model !== undefined) setField('model', patch.model);
+      if (patch.reasoning_effort !== undefined) setField('reasoning_effort', patch.reasoning_effort);
+    }
+
+    // --- new entries ---
+    if (newEntries.length > 0) {
+      if (pm.flow) {
+        const [, ve] = rangeOf(pm);
+        const inner = newEntries
+          .map(([id, e]) => `${scalarText(id)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
+          .join(', ');
+        splices.push({ start: ve - 1, end: ve - 1, text: pm.items.length > 0 ? `, ${inner}` : inner });
+      } else if (pm.items.length === 0) {
+        const [vs, ve] = rangeOf(pm);
+        const body = newEntries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+        splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: `\n${body}` });
+      } else {
+        const [, ve] = rangeOf(pm);
+        const body = newEntries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+        splices.push(insertLinesAt(text, ve, body));
+      }
+    }
+  } else if (newEntries.length > 0 || patches.length > 0) {
+    if (patches.length > 0) throw new Error('Cannot patch participants: no participants section');
+    const body = newEntries.map(([id, e]) => blockEntry(id, e, 2)).join('\n');
+    appends.push(`participants:\n${body}`);
+  }
+
+  // --- roles replacement ---
+  if (edits.roles) {
+    const rolesNode = doc.getIn(['roles'], true) as YAMLMap | undefined;
+    if (rolesNode && isMap(rolesNode)) {
+      const [vs, ve] = rangeOf(rolesNode);
+      if (rolesNode.flow) {
+        splices.push({ start: vs, end: ve, text: stringify(edits.roles, { collectionStyle: 'flow' }).replace(/\n$/, '') });
+      } else {
+        const keyIndent = rolesNode.items.length > 0 ? indentAt(text, rangeOf(rolesNode.items[0].key)[0]) : 2;
+        const body = stringify(edits.roles).replace(/\n$/, '');
+        const indented = body.split('\n').map((l, i) => (i === 0 ? l : ' '.repeat(keyIndent) + l)).join('\n');
+        splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: indented });
+      }
+    } else if (rolesNode !== undefined) {
+      throw new Error('roles section is not a mapping; refusing to edit');
+    } else {
+      const body = stringify(edits.roles).replace(/\n$/, '');
+      appends.push(`roles:\n${body}`);
     }
   }
-  if (edits.roles) {
-    doc.setIn(['roles'], edits.roles);
+
+  splices.sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const s of splices) {
+    out = out.slice(0, s.start) + s.text + out.slice(s.end);
   }
-  return doc.toString();
+  if (appends.length > 0) {
+    if (!out.endsWith('\n')) out += '\n';
+    out += appends.join('\n') + '\n';
+  }
+  return out;
 }
 
 /** Parse edited text the way loadConfig would and run full validation. */
