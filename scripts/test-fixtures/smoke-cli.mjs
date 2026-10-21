@@ -84,6 +84,10 @@ if (isVersion) {
           per_action: [{ action_key: 'h_fixture:host:smoke-action', host_added: true, current_disposition: 'accepted', latest_outcome: 'succeeded', receipt_count: 1, reported: true }],
         },
       }) }] }));
+      // final-tail: the unterminated suffix must ride on the LAST
+      // response the smoke script reads, or later replies would
+      // terminate the line and mask the EOF fault.
+      if (mode === 'final-tail') process.stdout.write('UNTERMINATED TAIL');
     } else if (args?.job_id === 'nope' || !args?.question && !args?.job_id) {
       process.stdout.write(reply(id, { isError: true, content: [{ type: 'text', text: 'Unknown job_id / missing question' }] }));
     } else if (args?.question) {
@@ -95,7 +99,7 @@ if (isVersion) {
         parse_errors: ['ordinary mock output'], verification_status: 'failed' };
       const line = reply(id, { content: [{ type: 'text', text: JSON.stringify(final) }] });
       if (mode === 'final-same-chunk') process.stdout.write(line + 'INVALID AFTER FINAL\n');
-      else if (mode === 'final-tail') process.stdout.write(line + 'UNTERMINATED TAIL');
+      else if (mode === 'final-tail') process.stdout.write(line); // tail moved to the handoff_status reply (see above)
       else if (mode === 'final-unmatched') process.stdout.write(line + reply(999, {}));
       else if (mode === 'final-next-chunk') {
         tailPending = true;

@@ -207,6 +207,20 @@ describe('host actions (acceptance 5)', () => {
     expect(store.addHostAction(input)).toEqual(a1);
     expect(store.status(handoff.handoff_id)).toEqual(before);
     expect(() => store.addHostAction({ ...input, source: { text: 'DIFFERENT' } })).toThrow(/different payload/);
+    // a host-identity-only change is also a different payload
+    expect(() => store.addHostAction({ ...input, host: 'other-host' })).toThrow(/different payload/);
+    expect(store.status(handoff.handoff_id)).toEqual(before);
+  });
+
+  it('a host-identity-only change makes a disposition/receipt replay a conflict', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    const hid = handoff.handoff_id;
+    store.reportDisposition(disp(hid, key1) as never);
+    store.reportReceipt(receipt(hid, key1) as never);
+    const before = store.status(hid);
+    expect(() => store.reportDisposition(disp(hid, key1, { host: 'other-host' }) as never)).toThrow(/different payload/);
+    expect(() => store.reportReceipt(receipt(hid, key1, { host: 'other-host' }) as never)).toThrow(/different payload/);
+    expect(store.status(hid)).toEqual(before);
   });
 });
 
