@@ -6,9 +6,10 @@ import {
   PRESETS, validatePresets, findPreset, presetEntry, planInstantiation, runPresetsCommand, LOCAL_PLACEHOLDER_KEY,
 } from './presets.js';
 import { discoverAll, type TransportListers } from './discovery.js';
-import { runModelsCommand, buildSave } from './command.js';
+import { runModelsCommand } from './command.js';
 import { readRawConfig, rawParticipant } from '../config/edit.js';
-import { loadConfig } from '../config/loader.js';
+import { loadConfig, validateConfig } from '../config/loader.js';
+import { parse as parseYaml } from 'yaml';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -67,16 +68,20 @@ describe('preset catalog (acceptance 1, 5)', () => {
     expect(() => validatePresets(presets as never)).toThrow();
   });
 
-  it('presets --json has a stable shape and needs no config', async () => {
+  it('presets --json serializes the preset data model and needs no config', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await runPresetsCommand({ json: true });
     const parsed = JSON.parse(log.mock.calls.map((c) => c.join(' ')).join('\n'));
     expect(parsed).toHaveLength(8);
-    expect(parsed.find((p: { id: string }) => p.id === 'openai')).toMatchObject({
-      transport: 'openai-compatible', base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY', auth: '${OPENAI_API_KEY}',
+    expect(parsed.find((p: { id: string }) => p.id === 'openai')).toEqual({
+      id: 'openai', name: 'OpenAI API', transport: 'openai-compatible',
+      base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY',
     });
-    expect(parsed.find((p: { id: string }) => p.id === 'codex').auth).toBe('subscription login');
-    expect(parsed.find((p: { id: string }) => p.id === 'ollama').auth).toBe('local (no auth)');
+    const codex = parsed.find((p: { id: string }) => p.id === 'codex');
+    expect(codex).not.toHaveProperty('base_url');
+    expect(codex).not.toHaveProperty('api_key_env');
+    expect(codex).not.toHaveProperty('auth');
+    expect(parsed.find((p: { id: string }) => p.id === 'ollama')).toMatchObject({ local: true });
   });
 });
 
@@ -94,9 +99,15 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
       else if (preset.local) expect(entry.api_key).toBe(LOCAL_PLACEHOLDER_KEY);
       else expect(entry.api_key).toBeUndefined();
       expect(entry.model).toBeUndefined(); // presets never pick a model
-      expect(() => loadConfig(p)).not.toThrow();
-      // untouched prefix (everything before participants' new entry) keeps prior content
-      expect(readFileSync(p, 'utf-8')).toContain(before.split('\n')[2]); // m1 line intact
+      expect(() => validateConfig(parseYaml(readFileSync(p, 'utf-8')))).not.toThrow();
+      // Preservation: every original line survives, in order (subsequence).
+      const resultLines = readFileSync(p, 'utf-8').split('\n');
+      let cursor = 0;
+      for (const line of before.split('\n')) {
+        const idx = resultLines.indexOf(line, cursor);
+        expect(idx, `line preserved: ${line}`).toBeGreaterThanOrEqual(0);
+        cursor = idx + 1;
+      }
     }
   });
 
@@ -104,24 +115,35 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
     const SENTINEL = 'sk-sentinel-do-not-persist';
     const savedEnv = process.env.OPENAI_API_KEY;
     try {
-      process.env.OPENAI_API_KEY = SENTINEL;
-      const p1 = tempConfig();
-      await runModelsCommand({ config: p1, preset: 'openai' });
-      expect(readFileSync(p1, 'utf-8')).toContain('${OPENAI_API_KEY}');
-      expect(readFileSync(p1, 'utf-8')).not.toContain(SENTINEL);
-      // a subsequent models save on that source must not leak it either
       vi.spyOn(console, 'log').mockImplementation(() => {});
-      await runModelsCommand({ config: p1, models: 'openai/gpt-6.1-sol' }, { listers: stubListers() });
-      expect(readFileSync(p1, 'utf-8')).not.toContain(SENTINEL);
-
-      delete process.env.OPENAI_API_KEY;
-      const p2 = tempConfig();
-      await runModelsCommand({ config: p2, preset: 'openai' });
-      expect(readFileSync(p2, 'utf-8')).toContain('${OPENAI_API_KEY}');
+      for (const set of [true, false]) {
+        if (set) process.env.OPENAI_API_KEY = SENTINEL;
+        else delete process.env.OPENAI_API_KEY;
+        const p = tempConfig();
+        await runModelsCommand({ config: p, preset: 'openai' });
+        expect(readFileSync(p, 'utf-8')).toContain('${OPENAI_API_KEY}');
+        expect(readFileSync(p, 'utf-8')).not.toContain(SENTINEL);
+        // a subsequent models save on that source must not leak it either
+        await runModelsCommand({ config: p, models: 'openai/gpt-6.1-sol' }, { listers: stubListers() });
+        expect(readFileSync(p, 'utf-8')).toContain('${OPENAI_API_KEY}');
+        expect(readFileSync(p, 'utf-8')).not.toContain(SENTINEL);
+      }
     } finally {
       if (savedEnv === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = savedEnv;
     }
+  });
+
+  it('instantiation --json reports { created, preset, participant }', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'ollama', json: true });
+    const parsed = JSON.parse(log.mock.calls.map((c) => c.join(' ')).join('\n'));
+    expect(parsed).toEqual({
+      created: 'ollama',
+      preset: 'ollama',
+      participant: { transport: 'openai-compatible', base_url: 'http://localhost:11434/v1', api_key: LOCAL_PLACEHOLDER_KEY },
+    });
   });
 
   it('refuses duplicates, supports --as, validates the name grammar, lists ids for unknown presets', async () => {
@@ -162,23 +184,68 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
     await expect(runModelsCommand({ config: bad, preset: 'openai' })).rejects.toThrow();
     expect(readFileSync(bad, 'utf-8')).toBe(before);
   });
-});
 
-describe('downstream behavior (acceptance 5, 6, 7)', () => {
-  it('local preset discovery failure is a graceful error status', async () => {
+  it('a dangling role matching the new id does NOT get implicitly activated', async () => {
+    // Roles reference "openai" / "gemini-2", which do not exist yet: the
+    // config is invalid as it stands, and instantiation must refuse
+    // rather than "repair" it into an activation.
+    const dangling = (roleId: string) => [
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock }',
+      `roles: { deliberators: [${roleId}], decider: ${roleId}, summarizer: m1, verifier: m1 }`,
+      '',
+    ].join('\n');
+    const p1 = tempConfig(dangling('openai'));
+    const b1 = readFileSync(p1, 'utf-8');
+    await expect(runModelsCommand({ config: p1, preset: 'openai' })).rejects.toThrow(/unknown participant/);
+    expect(readFileSync(p1, 'utf-8')).toBe(b1);
+
+    const p2 = tempConfig(dangling('gemini-2'));
+    const b2 = readFileSync(p2, 'utf-8');
+    await expect(runModelsCommand({ config: p2, preset: 'gemini-aistudio', as: 'gemini-2' })).rejects.toThrow(/unknown participant/);
+    expect(readFileSync(p2, 'utf-8')).toBe(b2);
+  });
+
+  it('malformed YAML keeps its own diagnostics instead of the init message', async () => {
+    const p = tempConfig('version: 1\nparticipants: [unclosed\n');
+    const before = readFileSync(p, 'utf-8');
+    const err = await runModelsCommand({ config: p, preset: 'openai' }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain('witan init');
+    expect(readFileSync(p, 'utf-8')).toBe(before);
+  });
+
+  it('null or scalar entries still occupy their id', async () => {
     const p = tempConfig([
       'version: 1',
       'participants:',
-      '  ollama: { transport: openai-compatible, base_url: http://localhost:11434/v1, api_key: local }',
-      'roles: { deliberators: [ollama], decider: ollama, summarizer: ollama, verifier: ollama }',
+      '  openai:',
+      '  relay: just-a-scalar',
+      '  m1: { transport: mock }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
       '',
     ].join('\n'));
+    const rawFile = readRawConfig(p);
+    expect(() => planInstantiation(rawFile, 'openai')).toThrow(/already exists/);
+    expect(() => planInstantiation(rawFile, 'deepseek', 'relay')).toThrow(/already exists/);
+  });
+});
+
+describe('downstream behavior (acceptance 5, 6, 7)', () => {
+  it('preset-generated local sources fail discovery gracefully (both local presets)', async () => {
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'ollama' });
+    await runModelsCommand({ config: p, preset: 'lmstudio' });
     const cfg = loadConfig(p);
     const results = await discoverAll(cfg, stubListers({
-      openaiCompatible: async () => ({ status: 'error', detail: 'connect ECONNREFUSED 127.0.0.1:11434' }),
+      openaiCompatible: async () => ({ status: 'error', detail: 'connect ECONNREFUSED 127.0.0.1' }),
     }));
-    expect(results[0].status).toBe('error');
-    expect(results[0].detail).toContain('ECONNREFUSED');
+    for (const id of ['ollama', 'lmstudio']) {
+      const r = results.find((x) => x.source === id)!;
+      expect(r.status, id).toBe('error');
+      expect(r.detail).toContain('ECONNREFUSED');
+    }
   });
 
   it('a preset-generated source discovers identically to a hand-written one', async () => {
@@ -198,19 +265,21 @@ describe('downstream behavior (acceptance 5, 6, 7)', () => {
     expect(a).toEqual(b);
   });
 
-  it('CLI preset sources save as candidates but cannot be activated', async () => {
+  it.each([
+    ['codex', 'gpt-6.1-sol', 'codex-gpt-6.1-sol'],
+    ['claude-code', 'claude-sonnet-5', 'claude-code-claude-sonnet-5'],
+  ])('CLI preset %s: candidates persist on save, activation is refused', async (preset, model, candidateId) => {
     const p = tempConfig();
-    await runModelsCommand({ config: p, preset: 'codex' });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runModelsCommand({ config: p, preset });
+    // save (no activation) persists the candidate
+    await runModelsCommand({ config: p, models: `${preset}/${model}` }, { listers: stubListers() });
+    expect(rawParticipant(readRawConfig(p).raw, candidateId)).toBeDefined();
+    // activation is refused and writes nothing
     const before = readFileSync(p, 'utf-8');
-    await expect(runModelsCommand({ config: p, models: 'codex/gpt-6.1-sol', activate: true }, { listers: stubListers() }))
+    await expect(runModelsCommand({ config: p, models: `${preset}/${model}`, activate: true }, { listers: stubListers() }))
       .rejects.toThrow(/Activation refused/);
     expect(readFileSync(p, 'utf-8')).toBe(before);
-
-    const cfg = loadConfig(p);
-    const discoveries = await discoverAll(cfg, stubListers());
-    const rawFile = readRawConfig(p);
-    const plan = buildSave(rawFile, discoveries, [{ source: 'codex', model: 'gpt-6.1-sol' }], false, cfg);
-    expect(plan.savedIds).toEqual(['codex-gpt-6.1-sol']);
   });
 });
 
@@ -223,16 +292,31 @@ describe('mode exclusivity (acceptance 8)', () => {
     await expect(runModelsCommand({ config: p, as: 'orphan' })).rejects.toThrow(/--as requires --preset/);
   });
 
-  it('preset mode performs zero lister calls', async () => {
+  it('preset mode performs zero lister calls even with discoverable sources present', async () => {
     const counts = { openai: 0, gemini: 0, cli: 0 };
     const counting: TransportListers = {
       openaiCompatible: async () => { counts.openai++; return { status: 'ok', models: [] }; },
       gemini: async () => { counts.gemini++; return { status: 'ok', models: [] }; },
       cliStatus: async () => { counts.cli++; return { available: true }; },
     };
-    const p = tempConfig();
+    // Seed sources that WOULD call every lister if discovery ran.
+    const p = tempConfig([
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock }',
+      '  api1: { transport: openai-compatible, base_url: https://api.example.com/v1, api_key: "${EXAMPLE_API_KEY}" }',
+      '  cli1: { transport: codex-cli }',
+      '  gem1: { transport: gemini-api, api_key: "${GOOGLE_API_KEY}" }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n'));
     await runModelsCommand({ config: p, preset: 'deepseek' }, { listers: counting });
     expect(counts).toEqual({ openai: 0, gemini: 0, cli: 0 });
     expect(rawParticipant(readRawConfig(p).raw, 'deepseek')).toBeDefined();
+  });
+
+  it('an empty preset id is an unknown preset, not a crash', async () => {
+    const p = tempConfig();
+    await expect(runModelsCommand({ config: p, preset: '' })).rejects.toThrow(/Unknown preset ""/);
   });
 });

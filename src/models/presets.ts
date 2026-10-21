@@ -12,7 +12,7 @@
  * subscription CLI presets write no api_key at all.
  */
 import type { ParticipantConfig } from '../config/types.js';
-import { rawParticipant, type RawConfigFile } from '../config/edit.js';
+import type { RawConfigFile } from '../config/edit.js';
 
 export interface ProviderPreset {
   id: string;
@@ -157,7 +157,11 @@ export function planInstantiation(rawFile: RawConfigFile, presetId: string, asNa
   if (!PARTICIPANT_ID_RE.test(id)) {
     throw new Error(`Invalid participant id "${id}": must match ${PARTICIPANT_ID_RE.source}`);
   }
-  if (rawParticipant(rawFile.raw, id) !== undefined) {
+  // Own-key existence: a null or scalar entry still occupies the id
+  // (rawParticipant would report it absent, and the write would then
+  // fail later with a confusing duplicate-key error).
+  const participants = (rawFile.raw.participants ?? {}) as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(participants, id)) {
     throw new Error(`Participant "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
   }
   return { id, preset, entry: presetEntry(preset) };
@@ -171,15 +175,15 @@ export function presetAuthLabel(preset: ProviderPreset): string {
 
 export async function runPresetsCommand(opts: { json?: boolean }): Promise<void> {
   if (opts.json) {
-    console.log(JSON.stringify(PRESETS.map((p) => ({
-      id: p.id,
-      name: p.name,
-      transport: p.transport,
-      base_url: p.base_url ?? null,
-      api_key_env: p.api_key_env ?? null,
-      auth: presetAuthLabel(p),
-      note: p.note ?? null,
-    })), null, 2));
+    // Serialize the preset data model itself: only fields that are set.
+    console.log(JSON.stringify(PRESETS.map((p) => {
+      const out: Record<string, unknown> = { id: p.id, name: p.name, transport: p.transport };
+      if (p.base_url !== undefined) out.base_url = p.base_url;
+      if (p.api_key_env !== undefined) out.api_key_env = p.api_key_env;
+      if (p.local) out.local = true;
+      if (p.note !== undefined) out.note = p.note;
+      return out;
+    }), null, 2));
     return;
   }
   console.log('Built-in provider presets. Instantiate one with:');

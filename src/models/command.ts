@@ -14,7 +14,7 @@
  */
 import { createInterface } from 'node:readline/promises';
 import type { WitanConfig, ParticipantConfig, RolesConfig } from '../config/types.js';
-import { loadConfig } from '../config/loader.js';
+import { loadConfig, validateConfig } from '../config/loader.js';
 import {
   readRawConfig, rawParticipant, inheritConnection, editConfigText, writeConfigAtomic,
   type RawConfigFile, type ParticipantPatch,
@@ -219,9 +219,21 @@ export async function runModelsCommand(
     let rawFile: RawConfigFile;
     try {
       rawFile = readRawConfig(opts.config);
-    } catch {
-      throw new Error('No config file to write to. Run `witan init` first, then instantiate presets.');
+    } catch (err) {
+      // Only a missing file becomes init guidance; malformed YAML and
+      // other read failures keep their own diagnostics.
+      if (err instanceof Error && err.message.includes('Config file not found')) {
+        throw new Error('No config file to write to. Run `witan init` first, then instantiate presets.');
+      }
+      throw err;
     }
+    // The pre-existing config must be valid as it stands (note:
+    // loadConfig deliberately does not validate — validate the raw
+    // file object directly). Instantiation is a pure append: it must
+    // never make an invalid config valid by filling a dangling role
+    // reference — that would be implicit activation of a source the
+    // user never selected.
+    validateConfig(rawFile.raw as unknown as WitanConfig);
     const plan = planInstantiation(rawFile, opts.preset, opts.as);
     const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
     writeConfigAtomic(rawFile.path, newText);
