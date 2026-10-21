@@ -7,6 +7,8 @@
 
 ### Added
 
+- `witan models` 模型发现 + 多选参与者（spec：docs/guides/witan-models.md）。
+- Provider preset 目录：`witan presets` 列表 + `witan models --preset <id> [--as <name>]` 一键生成连接（spec：docs/guides/provider-presets.md）。
 - 架构、协议、配置、Provider、MCP 和研发指南，历史 Review 导航与逐问题台账（P1/P2）。
 - PR/main push 的只读 GitHub Actions 工作流：干净安装、离线测试、类型、构建、dist 一致性和 CLI/MCP smoke。
 - 发布流程与 PR 模板；CI 的首次远端运行仍待推送后验证。
