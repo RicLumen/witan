@@ -15,7 +15,12 @@ export function canonicalStringify(value) {
         return JSON.stringify(value);
     }
     if (Array.isArray(value)) {
-        return '[' + value.map((v) => (v === undefined ? 'null' : canonicalStringify(v))).join(',') + ']';
+        const parts = [];
+        for (let i = 0; i < value.length; i++) {
+            const v = value[i];
+            parts.push(v === undefined ? 'null' : canonicalStringify(v));
+        }
+        return '[' + parts.join(',') + ']';
     }
     if (typeof value === 'object') {
         const obj = value;
@@ -31,4 +36,41 @@ export function snapshotDigest(snapshot) {
 /** Canonical deep equality over submitted payloads (key order irrelevant, array order significant). */
 export function canonicalEqual(a, b) {
     return canonicalStringify(a) === canonicalStringify(b);
+}
+/**
+ * Recursively enforce plain-JSON values before storage. In-process
+ * callers could otherwise smuggle in values that canonicalize
+ * deceptively (a Date has no enumerable keys, so two different Dates
+ * compare "identical") or share memory with the store (typed arrays
+ * over a SharedArrayBuffer survive structuredClone). JSON arriving
+ * over stdio always satisfies this; the check makes the store safe
+ * for every caller.
+ */
+export function assertJsonValue(value, path = 'value') {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean')
+        return;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value))
+            throw new Error(`${path}: non-finite numbers are not JSON values`);
+        return;
+    }
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            if (!(i in value))
+                throw new Error(`${path}[${i}]: sparse arrays are not JSON values`);
+            assertJsonValue(value[i], `${path}[${i}]`);
+        }
+        return;
+    }
+    if (typeof value === 'object') {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+            throw new Error(`${path}: only plain objects are JSON values`);
+        }
+        for (const [k, v] of Object.entries(value)) {
+            assertJsonValue(v, `${path}.${k}`);
+        }
+        return;
+    }
+    throw new Error(`${path}: values of type ${typeof value} are not JSON values`);
 }

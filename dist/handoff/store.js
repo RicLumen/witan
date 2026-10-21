@@ -8,7 +8,7 @@
  * can never mutate the store through a result.
  */
 import { randomUUID } from 'node:crypto';
-import { canonicalEqual, snapshotDigest } from './digest.js';
+import { assertJsonValue, canonicalEqual, snapshotDigest } from './digest.js';
 import { DIGEST_VERSION, } from './types.js';
 const DISPOSITIONS = ['accepted', 'declined', 'deferred', 'needs_human'];
 const OUTCOMES = ['succeeded', 'failed', 'partial', 'unknown'];
@@ -60,6 +60,12 @@ export function validateAddHostActionArgs(raw) {
     const source = raw.source;
     if (!isPlainObject(source))
         throw new Error(`${tool}: source must be an object (the host action's content)`);
+    try {
+        assertJsonValue(source, 'source');
+    }
+    catch (e) {
+        throw new Error(`${tool}: ${e.message}`);
+    }
     return {
         handoff_id: reqString(tool, raw, 'handoff_id'),
         source_action_id: reqString(tool, raw, 'source_action_id'),
@@ -145,23 +151,30 @@ export function validateReceiptArgs(raw) {
 }
 /** Build the frozen decision snapshot from a job's materialized result. Throws when no result exists yet. */
 export function snapshotFromJob(job) {
+    let snapshot;
     if (job.resultV2) {
-        return {
+        snapshot = {
             digest_version: DIGEST_VERSION,
             protocol: 'v2',
             native_status: job.resultV2.status,
             actions: clone(job.resultV2.action_items),
         };
     }
-    if (job.result) {
-        return {
+    else if (job.result) {
+        snapshot = {
             digest_version: DIGEST_VERSION,
             protocol: 'v1',
             native_status: job.result.status,
             actions: clone(job.result.actionItems),
         };
     }
-    throw new Error(`create_handoff: job ${job.id} has no materialized result yet (status: ${job.status})`);
+    else {
+        throw new Error(`create_handoff: job ${job.id} has no materialized result yet (status: ${job.status})`);
+    }
+    // The snapshot must be plain JSON: anything else would make the
+    // digest and payload comparisons lie (see assertJsonValue).
+    assertJsonValue(snapshot.actions, 'snapshot.actions');
+    return snapshot;
 }
 export class HandoffStore {
     byId = new Map();
@@ -222,6 +235,14 @@ export class HandoffStore {
     }
     addHostAction(input) {
         const tool = 'add_host_action';
+        // Enforce at the storage boundary too, not only in arg validation:
+        // direct in-process callers must not smuggle non-JSON sources in.
+        try {
+            assertJsonValue(input.source, 'source');
+        }
+        catch (e) {
+            throw new Error(`${tool}: ${e.message}`);
+        }
         const h = this.requireHandoff(tool, input.handoff_id);
         const key = `${h.handoff_id}:host:${input.source_action_id}`;
         const existing = h.actions.find((a) => a.action_key === key);

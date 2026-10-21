@@ -267,6 +267,118 @@ describe('concurrency (acceptance 8)', () => {
     const st = store.status(hid);
     expect(st.rollup.counts.dispositions).toBe(2);
     expect(st.handoff.dispositions.map((d) => d.seq)).toEqual([2, 3]);
+    // the winner is the later-accepted report (dy: deferred, seq 3)
+    expect(st.rollup.per_action[0].current_disposition).toBe('deferred');
+  });
+});
+
+describe('review R1 hardening', () => {
+  it('independent vector: unicode + array order + v2 shape digest to the pinned sha256', () => {
+    const snapshot: DecisionSnapshot = {
+      digest_version: 1, protocol: 'v2', native_status: 'completed',
+      actions: [{ id: 'a1', text: '做 X', owner: 'o', risk_refs: ['r2', 'r10'] }],
+    };
+    expect(canonicalStringify(snapshot)).toBe(
+      '{"actions":[{"id":"a1","owner":"o","risk_refs":["r2","r10"],"text":"做 X"}],"digest_version":1,"native_status":"completed","protocol":"v2"}'
+    );
+    expect(snapshotDigest(snapshot)).toBe('cfc83678bae939da38e83f9ced3e6875ef3e6052c604ffda2909d8a107a79543');
+    // integer-like keys sort as strings, not numerically (direct emission, no JS key-order trap)
+    expect(canonicalStringify({ '2': 'b', '10': 'a', '1': 'c' })).toBe('{"1":"c","10":"a","2":"b"}');
+    // sparse arrays canonicalize per JSON semantics (holes read as null)
+    expect(canonicalStringify(Array(2))).toBe('[null,null]');
+  });
+
+  it('timeout jobs are ineligible until the result lands', () => {
+    const store = new HandoffStore();
+    const waiting = v1Job({ id: 'job-t', status: 'timeout', result: undefined });
+    expect(() => store.createHandoff(() => waiting, 'job-t')).toThrow(/status: timeout/);
+    const landed = v1Job({ id: 'job-t', status: 'partial' });
+    expect(store.createHandoff(() => landed, 'job-t').snapshot.native_status).toBe('completed');
+  });
+
+  it('isolated single-field changes are conflicts (digest presence, summary)', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    const hid = handoff.handoff_id;
+    store.reportReceipt(receipt(hid, key1) as never); // recorded WITHOUT package_digest
+    const before = store.status(hid);
+    // identical replay still fine
+    expect(store.reportReceipt(receipt(hid, key1) as never).seq).toBe(1);
+    // adding ONLY a (valid) package_digest is a different payload
+    expect(() => store.reportReceipt(receipt(hid, key1, { package_digest: handoff.digest }) as never)).toThrow(/different payload/);
+    // changing ONLY summary is a different payload
+    expect(() => store.reportReceipt(receipt(hid, key1, { summary: 's' }) as never)).toThrow(/different payload/);
+    expect(store.status(hid)).toEqual(before);
+  });
+
+  it('seq accounting: host actions consume seq; replays never do', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    const hid = handoff.handoff_id;
+    const added = store.addHostAction({ handoff_id: hid, source_action_id: 'x1', source: { text: 'X' }, host: 'codex' });
+    expect(added.added_seq).toBe(1);
+    expect(store.addHostAction({ handoff_id: hid, source_action_id: 'x1', source: { text: 'X' }, host: 'codex' }).added_seq).toBe(1);
+    const d = store.reportDisposition(disp(hid, key1) as never);
+    expect(d.seq).toBe(2);
+  });
+
+  it('non-JSON host sources are rejected (Date, typed array, nested class instance)', () => {
+    const { store, handoff } = storeWithV1();
+    const hid = handoff.handoff_id;
+    const before = store.status(hid);
+    expect(() => store.addHostAction({ handoff_id: hid, source_action_id: 'd', source: { when: new Date() } as never, host: 'h' }))
+      .toThrow(/plain objects|not JSON/);
+    expect(() => store.addHostAction({ handoff_id: hid, source_action_id: 't', source: { buf: new Uint8Array([1]) } as never, host: 'h' }))
+      .toThrow(/plain objects|not JSON/);
+    expect(store.status(hid)).toEqual(before);
+  });
+
+  it('returned objects are clones: mutating them never reaches the store', () => {
+    const { store, handoff } = storeWithV1();
+    const hid = handoff.handoff_id;
+    (handoff.actions[0].source as { title: string }).title = 'MUTATED';
+    handoff.snapshot.actions[0].title = 'MUTATED';
+    const st = store.status(hid);
+    expect(st.handoff.actions[0].source.title).toBe('Do it');
+    (st.handoff.actions[0].source as { title: string }).title = 'MUTATED-2';
+    expect(store.status(hid).handoff.actions[0].source.title).toBe('Do it');
+  });
+
+  it('nested unknown fields in evidence/verification are rejected', async () => {
+    const store = new HandoffStore();
+    const jobs = new Map([['job-v1', v1Job()]]);
+    const tools = buildHandoffTools(store, (id) => jobs.get(id));
+    const call = (name: string, args: Record<string, unknown>) =>
+      tools.find((t) => t.definition.name === name)!.handler(args);
+    const created = await call('create_handoff', { job_id: 'job-v1' }) as { handoff_id: string; actions: { action_key: string }[] };
+    const hid = created.handoff_id;
+    const k = created.actions[0].action_key;
+    await expect(call('report_receipt', { ...receipt(hid, k), evidence: [{ kind: 'x', ref: 'y', bogus: 1 }] })).rejects.toThrow(/unknown field "bogus"/);
+    await expect(call('report_receipt', { ...receipt(hid, k), verification: { method: 'm', by: 'b', extra: 1 } })).rejects.toThrow(/unknown field "extra"/);
+    expect(store.status(hid).rollup.counts.receipts).toBe(0);
+  });
+
+  it('runtime guard: handlers touch no job/provider entrypoint beyond the single create lookup', async () => {
+    const store = new HandoffStore();
+    const job = v1Job();
+    let lookups = 0;
+    const getJob = (id: string) => {
+      lookups++;
+      if (lookups > 1) throw new Error('guard: unexpected job lookup');
+      return id === 'job-v1' ? job : undefined;
+    };
+    const tools = buildHandoffTools(store, getJob);
+    const call = (name: string, args: Record<string, unknown>) =>
+      tools.find((t) => t.definition.name === name)!.handler(args);
+    const created = await call('create_handoff', { job_id: 'job-v1' }) as { handoff_id: string; actions: { action_key: string }[] };
+    await call('create_handoff', { job_id: 'job-v1' }); // byJob hit: no lookup
+    const hid = created.handoff_id;
+    const k = created.actions[0].action_key;
+    await call('add_host_action', { handoff_id: hid, source_action_id: 'g', source: { text: 'G' }, host: 'codex' });
+    await call('report_disposition', disp(hid, k));
+    await call('report_receipt', receipt(hid, k));
+    await call('report_receipt', receipt(hid, k)); // replay
+    await expect(call('report_receipt', { ...receipt(hid, k), outcome: 'failed' })).rejects.toThrow(/different payload/);
+    await call('handoff_status', { handoff_id: hid });
+    expect(lookups).toBe(1);
   });
 });
 

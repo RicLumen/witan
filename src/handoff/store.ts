@@ -9,7 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Job } from '../mcp/jobs.js';
-import { canonicalEqual, snapshotDigest } from './digest.js';
+import { assertJsonValue, canonicalEqual, snapshotDigest } from './digest.js';
 import {
   DIGEST_VERSION,
   type DecisionSnapshot, type DispositionInput, type DispositionKind, type Handoff,
@@ -74,6 +74,11 @@ export function validateAddHostActionArgs(raw: unknown): AddHostActionInput {
   rejectUnknownKeys(tool, raw, ['handoff_id', 'source_action_id', 'source', 'host']);
   const source = raw.source;
   if (!isPlainObject(source)) throw new Error(`${tool}: source must be an object (the host action's content)`);
+  try {
+    assertJsonValue(source, 'source');
+  } catch (e) {
+    throw new Error(`${tool}: ${(e as Error).message}`);
+  }
   return {
     handoff_id: reqString(tool, raw, 'handoff_id'),
     source_action_id: reqString(tool, raw, 'source_action_id'),
@@ -153,23 +158,28 @@ export function validateReceiptArgs(raw: unknown): ReceiptInput {
 
 /** Build the frozen decision snapshot from a job's materialized result. Throws when no result exists yet. */
 export function snapshotFromJob(job: Job): DecisionSnapshot {
+  let snapshot: DecisionSnapshot;
   if (job.resultV2) {
-    return {
+    snapshot = {
       digest_version: DIGEST_VERSION,
       protocol: 'v2',
       native_status: job.resultV2.status,
       actions: clone(job.resultV2.action_items) as unknown as Record<string, unknown>[],
     };
-  }
-  if (job.result) {
-    return {
+  } else if (job.result) {
+    snapshot = {
       digest_version: DIGEST_VERSION,
       protocol: 'v1',
       native_status: job.result.status,
       actions: clone(job.result.actionItems) as unknown as Record<string, unknown>[],
     };
+  } else {
+    throw new Error(`create_handoff: job ${job.id} has no materialized result yet (status: ${job.status})`);
   }
-  throw new Error(`create_handoff: job ${job.id} has no materialized result yet (status: ${job.status})`);
+  // The snapshot must be plain JSON: anything else would make the
+  // digest and payload comparisons lie (see assertJsonValue).
+  assertJsonValue(snapshot.actions, 'snapshot.actions');
+  return snapshot;
 }
 
 export class HandoffStore {
@@ -232,6 +242,13 @@ export class HandoffStore {
 
   addHostAction(input: AddHostActionInput): HandoffAction {
     const tool = 'add_host_action';
+    // Enforce at the storage boundary too, not only in arg validation:
+    // direct in-process callers must not smuggle non-JSON sources in.
+    try {
+      assertJsonValue(input.source, 'source');
+    } catch (e) {
+      throw new Error(`${tool}: ${(e as Error).message}`);
+    }
     const h = this.requireHandoff(tool, input.handoff_id);
     const key = `${h.handoff_id}:host:${input.source_action_id}`;
     const existing = h.actions.find((a) => a.action_key === key);

@@ -164,6 +164,32 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     assert.equal(final.calls_made, 5);
     assert.ok(final.parse_errors.length > 0);
     assert.deepEqual(final.action_items, []);
+    // Handoff lifecycle over stdio: create → host action → disposition → receipt → status.
+    const handoff = await call('create_handoff', { job_id: started.job_id });
+    assert.match(handoff.handoff_id, /^h_/);
+    assert.equal(handoff.snapshot.native_status, 'partial');
+    assert.deepEqual(handoff.actions, []);
+    const handoffAgain = await call('create_handoff', { job_id: started.job_id });
+    assert.equal(handoffAgain.handoff_id, handoff.handoff_id);
+    const added = await call('add_host_action', {
+      handoff_id: handoff.handoff_id, source_action_id: 'smoke-action',
+      source: { text: 'Smoke action' }, host: 'witan-smoke',
+    });
+    assert.equal(added.host_added, true);
+    assert.equal(added.action_key, `${handoff.handoff_id}:host:smoke-action`);
+    await call('report_disposition', {
+      handoff_id: handoff.handoff_id, disposition_id: 'd-1', action_key: added.action_key,
+      disposition: 'accepted', host: 'witan-smoke', at: '2026-10-22T00:00:00Z',
+    });
+    const rec = await call('report_receipt', {
+      handoff_id: handoff.handoff_id, receipt_id: 'r-1', action_key: added.action_key,
+      attempt_id: 'a-1', host: 'witan-smoke', at: '2026-10-22T00:01:00Z', outcome: 'succeeded', evidence: [],
+    });
+    assert.equal(typeof rec.seq, 'number');
+    const hstatus = await call('handoff_status', { handoff_id: handoff.handoff_id });
+    assert.deepEqual(hstatus.rollup.counts, { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1 });
+    assert.equal(hstatus.rollup.per_action[0].current_disposition, 'accepted');
+    assert.equal(hstatus.rollup.per_action[0].latest_outcome, 'succeeded');
     check();
     phase = 'draining';
   } catch (error) {
