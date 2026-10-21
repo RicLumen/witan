@@ -146,13 +146,16 @@ program
 
 program
   .command('mcp')
-  .description('Start the MCP server over stdio (deliberate / deliberation_status tools)')
+  .description('Start the MCP server over stdio (deliberate / deliberation_status / handoff tools)')
   .option('-c, --config <path>', 'config file path')
   .action(async (opts) => {
     const { runMcpServer } = await import('./mcp/server.js');
     const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
+    const { HandoffStore } = await import('./handoff/store.js');
+    const { buildHandoffTools } = await import('./handoff/tools.js');
     const configPath = opts.config as string | undefined;
     const manager = new JobManager(() => loadConfig(configPath));
+    const handoffStore = new HandoffStore();
     // Validate early so a broken config fails fast instead of per-job.
     validateConfig(loadConfig(configPath));
     await runMcpServer({
@@ -174,6 +177,7 @@ program
             return jobToResult(job);
           },
         },
+        ...buildHandoffTools(handoffStore, (id) => manager.get(id)),
       ],
       onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
       onShutdown: () => manager.shutdown(),
