@@ -22,6 +22,17 @@ export interface ParticipantConfig {
     };
     /** Shared account quota ledger key. Give aliases of one account the same group. */
     quota_group?: string;
+    /** User-declared: this source is a free-tier account (drives discovery labels). */
+    free_tier?: boolean;
+    /**
+     * Native reasoning-effort value for this participant's model (e.g. "xhigh").
+     * Stored as the model's own native value, passed through unchanged by the
+     * transport. Validated against the capabilities catalog at resolution
+     * time (invalid values warn + fall back, never hard-fail loading).
+     * NOTE: runtime request encoding is tracked separately in the roadmap;
+     * until it lands, this field is a stored preset.
+     */
+    reasoning_effort?: string;
     /** System prompt for this participant (anti-sycophancy etc.). */
     system_prompt?: string;
 }

@@ -18,7 +18,7 @@ export class MockProvider {
         }
         const replies = this.behavior.replies ?? ['mock reply'];
         if (typeof replies === 'function')
-            return replies(callIndex, messages);
+            return replies(callIndex, messages, systemPrompt);
         return replies[callIndex % replies.length];
     }
     async checkAvailability() {

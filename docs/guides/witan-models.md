@@ -1,6 +1,6 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
 last_verified_at: 2026-10-21
 applies_to: release/v0.4
@@ -94,3 +94,32 @@ provider 登录/API 配好后，一条命令列出每家可用模型（含可用
 6. 未准入 participant 可保存、激活被拒（交互/非交互一致），且有断言其不产生任何生成调用
 7. 同一 model id 出现在两个不同 source（不同 endpoint/账号）时，选择 id 无歧义、可分别保存与激活
 8. 离线回归：mock transport 全流程可测；新增单测覆盖目录富化、配置源级写入、档位校验、准入拒绝、配额继承
+
+## 实现说明（v0.4 落地）
+
+- 代码：`src/models/{catalog,discovery,command}.ts`、`src/config/edit.ts`；CLI 为 `witan models [--json] [--interactive] [--models <source>/<model>[@<effort>],...] [--activate]`。默认只读列表，写操作必须显式给 `--models` 或 `--interactive`（实现评审 P2-6）。
+- 配置写入为**源码范围拼接**（按 YAML 节点 range 定点修改）：未触及段落逐字节保留；已存在 participant 只 patch `model`/`reasoning_effort` 字段（`system_prompt` 等无关字段不动）；档位在加载时统一校验，无效值告警并从生效配置剔除、不回写文件（实现评审 P1-3/P2-4/P2-5）。
+- participant id 规则：仅当选择的是 source 自己配置的 model 时复用 source id，其余一律 `<source>-<model>` 后缀；派生 id 被异连接占用或批次内碰撞一律报错拒绝（实现评审 P1-1/P1-2）。
+- `--json` 输出结构（定版）：
+
+```json
+{
+  "sources": [{
+    "source": "relay", "transport": "openai-compatible",
+    "status": "ok | no_auth | enumeration_unavailable | error",
+    "detail": "可选说明",
+    "admitted_zero_tool": true,
+    "free_tier": "yes | no | unknown",
+    "models": [{ "model": "gpt-6.1-sol", "verified": true,
+                 "reasoning_effort_options": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                 "note": "可选" }]
+  }],
+  "saved": ["participant-id"],
+  "roles": { "deliberators": ["..."], "decider": "...", "summarizer": "...", "verifier": "..." },
+  "warnings": ["..."]
+}
+```
+
+`reasoning_effort_options` 为 `null` 表示目录未知（≠ 不支持），`[]` 表示已核实不支持。`saved`/`roles`/`warnings` 仅在发生保存时出现。
+- 退出码：全部 source 发现失败（error/no_auth）时非零；部分失败为零且逐条报告。
+- `reasoning_effort` 目前仅存储为预设：运行时请求编码按路线图单独立项，命令在存入档位时会明确提示这一点。
