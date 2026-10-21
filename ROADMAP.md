@@ -33,7 +33,7 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 ## 尚未实现的产品工作
 
-1. `witan models` 模型发现和多选参与者。
+1. ~~`witan models` 模型发现和多选参与者。~~ ✅ 已实现（PR #8，spec 见 [witan-models](docs/guides/witan-models.md)）。
 2. Provider preset 目录，减少手写 endpoint/key/model 配置。
 3. Executor 进程运行器；现有行动交接不等于执行闭环已完成。
 4. 阶段状态机持久化和重启恢复。
