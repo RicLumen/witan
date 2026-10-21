@@ -88,6 +88,19 @@ if (isVersion) {
       // response the smoke script reads, or later replies would
       // terminate the line and mask the EOF fault.
       if (mode === 'final-tail') process.stdout.write('UNTERMINATED TAIL');
+      // final-next-chunk: the delayed invalid line must likewise
+      // arrive only after the LAST response, so the scenario tests
+      // rejection of late output during final draining — a mid-flow
+      // injection could be masked or surfaced by later valid calls.
+      if (mode === 'final-next-chunk') {
+        tailPending = true;
+        setTimeout(() => {
+          process.stdout.write('INVALID AFTER FINAL\n', () => {
+            tailPending = false;
+            if (ended) process.exit(0);
+          });
+        }, 40);
+      }
     } else if (args?.job_id === 'nope' || !args?.question && !args?.job_id) {
       process.stdout.write(reply(id, { isError: true, content: [{ type: 'text', text: 'Unknown job_id / missing question' }] }));
     } else if (args?.question) {
@@ -101,16 +114,7 @@ if (isVersion) {
       if (mode === 'final-same-chunk') process.stdout.write(line + 'INVALID AFTER FINAL\n');
       else if (mode === 'final-tail') process.stdout.write(line); // tail moved to the handoff_status reply (see above)
       else if (mode === 'final-unmatched') process.stdout.write(line + reply(999, {}));
-      else if (mode === 'final-next-chunk') {
-        tailPending = true;
-        process.stdout.write(line);
-        setTimeout(() => {
-          process.stdout.write('INVALID AFTER FINAL\n', () => {
-            tailPending = false;
-            if (ended) process.exit(0);
-          });
-        }, 40);
-      } else process.stdout.write(line);
+      else process.stdout.write(line); // final-next-chunk: delayed injection moved to the handoff_status reply (see above)
     }
   });
 }
