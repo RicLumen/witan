@@ -83,9 +83,13 @@ export const defaultListers: TransportListers = {
     if (!profile.apiKey) return { status: 'no_auth', detail: 'API key not configured' };
     try {
       const models: string[] = [];
+      const seenTokens = new Set<string>();
       let pageToken: string | undefined;
-      // The models list paginates; follow nextPageToken (bounded).
-      for (let page = 0; page < 5; page++) {
+      let truncated = false;
+      // The models list paginates; follow nextPageToken until exhausted,
+      // with a repeated-token guard and a high safety cap. Hitting the cap
+      // is reported, never silently presented as a complete list.
+      for (let page = 0; page < 50; page++) {
         const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
         url.searchParams.set('key', profile.apiKey);
         if (pageToken) url.searchParams.set('pageToken', pageToken);
@@ -103,10 +107,18 @@ export const defaultListers: TransportListers = {
           const name = (m.name ?? '').replace(/^models\//, '');
           if (name) models.push(name);
         }
-        pageToken = body.nextPageToken;
-        if (!pageToken) break;
+        const next = body.nextPageToken;
+        if (!next) break;
+        if (seenTokens.has(next)) { truncated = true; break; }
+        seenTokens.add(next);
+        pageToken = next;
+        if (page === 49) truncated = true;
       }
-      return { status: 'ok', models: [...new Set(models)].sort() };
+      return {
+        status: 'ok',
+        models: [...new Set(models)].sort(),
+        ...(truncated ? { detail: 'model list may be incomplete (pagination limit reached)' } : {}),
+      };
     } catch (err) {
       return { status: 'error', detail: (err as Error).message?.slice(0, 200) };
     }
@@ -175,7 +187,7 @@ export async function discoverSource(
     case 'openai-compatible': {
       const r = await listers.openaiCompatible(profile);
       if (r.status === 'ok') {
-        return { ...base, status: 'ok', models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+        return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
       }
       if (r.status === 'enumeration_unavailable') {
         // Fall back to catalog-known models, clearly marked unverified.
@@ -192,7 +204,7 @@ export async function discoverSource(
     case 'gemini-api': {
       const r = await listers.gemini(profile);
       if (r.status === 'ok') {
-        return { ...base, status: 'ok', models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+        return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
       }
       if (r.status === 'enumeration_unavailable') {
         const known = catalogModelsForTransport(profile.transport);

@@ -113,7 +113,14 @@ export function buildSave(rawFile, discoveries, selections, activate, config) {
                     `than source "${sel.source}". Rename it manually before saving.`);
             }
             const patch = {};
-            if (existing.model !== sel.model)
+            if (existing.model !== undefined && existing.model !== sel.model) {
+                // This id already belongs to a different selection (possibly from
+                // an earlier save). Retargeting it would silently change what an
+                // existing — possibly active — participant points at.
+                throw new Error(`Participant "${id}" already exists with model "${existing.model}"; refusing to retarget it to "${sel.model}". ` +
+                    'Rename or remove the existing entry manually first.');
+            }
+            if (existing.model === undefined)
                 patch.model = sel.model;
             if (effortToStore !== undefined)
                 patch.reasoning_effort = effortToStore;

@@ -95,6 +95,25 @@ function insertLinesAt(text, pos, block) {
 function replaceEnd(text, vs, ve) {
     return ve > vs && text[ve - 1] === '\n' ? ve - 1 : ve;
 }
+/**
+ * Where to insert into a flow map (just before its closing brace) and
+ * whether a separating comma is needed — a trailing comma or an empty
+ * map needs none.
+ */
+function flowInsert(text, mapValueEnd) {
+    let pos = mapValueEnd - 1;
+    while (pos > 0 && /\s/.test(text[pos]))
+        pos--; // land on '}'
+    let needsComma = true;
+    for (let i = pos - 1; i >= 0; i--) {
+        if (/\s/.test(text[i]))
+            continue;
+        if (text[i] === ',' || text[i] === '{')
+            needsComma = false;
+        break;
+    }
+    return { pos, needsComma };
+}
 /** Apply edits as source splices; untouched bytes are preserved exactly. */
 export function editConfigText(text, edits) {
     const doc = parseDocument(text);
@@ -128,15 +147,35 @@ export function editConfigText(text, edits) {
                     const [ks] = rangeOf(fp.key);
                     const [, ve] = rangeOf(fp.value);
                     if (entryNode.flow) {
-                        // Remove "key: value" plus one separating comma.
-                        const after = text.slice(ve, entryNode.range?.[1] ?? ve);
-                        const commaAfter = after.startsWith(',');
-                        if (commaAfter)
-                            splices.push({ start: ks, end: ve + 1, text: '' });
+                        // Remove "key: value" plus one separating comma, wherever it
+                        // sits (whitespace may surround it on either side).
+                        const mapStart = entryNode.range?.[0] ?? ks;
+                        const mapEnd = entryNode.range?.[1] ?? ve;
+                        let commaAfter = -1;
+                        for (let i = ve; i < mapEnd; i++) {
+                            if (text[i] === ',') {
+                                commaAfter = i;
+                                break;
+                            }
+                            if (!/\s/.test(text[i]))
+                                break;
+                        }
+                        if (commaAfter >= 0) {
+                            splices.push({ start: ks, end: commaAfter + 1, text: '' });
+                        }
                         else {
-                            const before = text.slice(entryNode.range?.[0] ?? ks, ks);
-                            const commaBefore = before.lastIndexOf(',');
-                            splices.push({ start: commaBefore >= 0 ? (entryNode.range?.[0] ?? ks) + commaBefore : ks, end: ve, text: '' });
+                            let commaBefore = -1;
+                            for (let i = ks - 1; i >= mapStart; i--) {
+                                if (text[i] === ',') {
+                                    commaBefore = i;
+                                    break;
+                                }
+                                if (!/\s/.test(text[i]))
+                                    break;
+                            }
+                            splices.push(commaBefore >= 0
+                                ? { start: commaBefore, end: ve, text: '' }
+                                : { start: ks, end: ve, text: '' });
                         }
                     }
                     else {
@@ -150,15 +189,17 @@ export function editConfigText(text, edits) {
                 }
                 if (fp) {
                     const [vs, ve] = rangeOf(fp.value);
-                    splices.push({ start: vs, end: ve, text: scalarText(value) });
+                    // replaceEnd keeps a block scalar's terminating newline in place.
+                    splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: scalarText(value) });
                 }
                 else if (entryNode.flow) {
                     const [, ve] = rangeOf(entryNode);
-                    splices.push({ start: ve - 1, end: ve - 1, text: `, ${field}: ${scalarText(value)}` });
+                    const ins = flowInsert(text, ve);
+                    splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${field}: ${scalarText(value)}` });
                 }
                 else {
                     const [, ve] = rangeOf(entryNode);
-                    splices.push(insertLinesAt(text, ve, `${' '.repeat(keyIndent)}${field}: ${scalarText(value)}`));
+                    splices.push({ ...insertLinesAt(text, ve, `${' '.repeat(keyIndent)}${field}: ${scalarText(value)}`), ord: 0 });
                 }
             };
             if (patch.model !== undefined)
@@ -173,7 +214,8 @@ export function editConfigText(text, edits) {
                 const inner = newEntries
                     .map(([id, e]) => `${scalarText(id)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
                     .join(', ');
-                splices.push({ start: ve - 1, end: ve - 1, text: pm.items.length > 0 ? `, ${inner}` : inner });
+                const ins = flowInsert(text, ve);
+                splices.push({ start: ins.pos, end: ins.pos, text: ins.needsComma && pm.items.length > 0 ? `, ${inner}` : inner, ord: 1 });
             }
             else if (pm.items.length === 0) {
                 const [vs, ve] = rangeOf(pm);
@@ -183,7 +225,7 @@ export function editConfigText(text, edits) {
             else {
                 const [, ve] = rangeOf(pm);
                 const body = newEntries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
-                splices.push(insertLinesAt(text, ve, body));
+                splices.push({ ...insertLinesAt(text, ve, body), ord: 1 });
             }
         }
     }
@@ -213,12 +255,38 @@ export function editConfigText(text, edits) {
         }
         else {
             const body = stringify(edits.roles).replace(/\n$/, '');
-            appends.push(`roles:\n${body}`);
+            appends.push(`roles:\n${body.split('\n').map((l) => `  ${l}`).join('\n')}`);
         }
     }
-    splices.sort((a, b) => b.start - a.start);
-    let out = text;
+    // Coalesce same-offset insertions in structural order (fields of an
+    // existing entry land before new sibling entries), joining members with
+    // a newline when neither side supplies one; then apply descending.
+    const insertGroups = new Map();
+    const rest = [];
     for (const s of splices) {
+        if (s.start === s.end) {
+            const g = insertGroups.get(s.start) ?? [];
+            g.push(s);
+            insertGroups.set(s.start, g);
+        }
+        else {
+            rest.push(s);
+        }
+    }
+    const all = [...rest];
+    for (const [start, group] of insertGroups) {
+        group.sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0));
+        let text2 = '';
+        for (const g of group) {
+            if (text2 && !text2.endsWith('\n') && !g.text.startsWith('\n'))
+                text2 += '\n';
+            text2 += g.text;
+        }
+        all.push({ start, end: start, text: text2 });
+    }
+    all.sort((a, b) => b.start - a.start);
+    let out = text;
+    for (const s of all) {
         out = out.slice(0, s.start) + s.text + out.slice(s.end);
     }
     if (appends.length > 0) {

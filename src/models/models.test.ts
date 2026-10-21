@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { lookupCatalog, resolveReasoningEffort, catalogModelsForTransport } from './catalog.js';
 import { discoverAll, type TransportListers } from './discovery.js';
 import { parseSelections, participantIdFor, buildSave, runModelsCommand, type Selection } from './command.js';
-import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig, type RawConfigFile } from '../config/edit.js';
+import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig, rawParticipant, type RawConfigFile } from '../config/edit.js';
 import { loadConfig, validateConfig } from '../config/loader.js';
 import { deliberate } from '../deliberation/protocol.js';
 import { MockProvider } from '../providers/mock.js';
@@ -363,6 +363,25 @@ describe('buildSave', () => {
     expect(plan.roles).toBeUndefined();
   });
 
+  it('refuses to retarget a participant id occupied by an earlier save (review R2)', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  s: { transport: openai-compatible, api_key: k }',
+      '  s-a-b: { transport: openai-compatible, api_key: k, model: a/b }',
+      'roles: { deliberators: [s], decider: s, summarizer: s, verifier: s }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const discoveries = await discoverAll(cfg, stubListers({
+      openaiCompatible: async () => ({ status: 'ok', models: ['a-b'] }),
+    }));
+    // "s" + model "a-b" derives id "s-a-b", which already holds model "a/b".
+    expect(() => buildSave(rawFile, discoveries, [{ source: 's', model: 'a-b' }], false, cfg))
+      .toThrow(/refusing to retarget/);
+  });
+
   it('same model under two different sources stays two participants (acceptance 7)', async () => {
     const text = [
       'version: 1',
@@ -388,6 +407,140 @@ describe('buildSave', () => {
   });
 });
 
+describe('edit splice edge cases (review R2)', () => {
+  it('coalesces same-offset insertions: a patched field lands on its own participant, not the appended one', () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  s:',
+      '    transport: openai-compatible',
+      '    api_key: k',
+      '    model: gpt-6.1-sol',
+      'roles: { deliberators: [s], decider: s, summarizer: s, verifier: s }',
+      '',
+    ].join('\n');
+    const out = editConfigText(text, {
+      patchParticipants: { s: { reasoning_effort: 'xhigh' } },
+      newParticipants: { 's-other': { transport: 'openai-compatible', api_key: 'k', model: 'other' } },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    const loaded = loadConfig(p);
+    expect(loaded.participants.s.reasoning_effort).toBe('xhigh');
+    expect(loaded.participants['s-other'].model).toBe('other');
+    expect(loaded.participants['s-other'].reasoning_effort).toBeUndefined();
+  });
+
+  it('replaces a block-scalar model without gluing the next field', () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  m1:',
+      '    transport: mock',
+      '    model: |-',
+      '      old-model',
+      '    system_prompt: keep',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n');
+    const out = editConfigText(text, { patchParticipants: { m1: { model: 'new-model' } } });
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    const loaded = loadConfig(p);
+    expect(loaded.participants.m1.model).toBe('new-model');
+    expect(loaded.participants.m1.system_prompt).toBe('keep');
+  });
+
+  it('removes a flow-map field when whitespace precedes the comma', () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock, reasoning_effort: high , model: mock }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n');
+    const out = editConfigText(text, { patchParticipants: { m1: { reasoning_effort: null } } });
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    const loaded = loadConfig(p);
+    expect(loaded.participants.m1.transport).toBe('mock');
+    expect(loaded.participants.m1.model).toBe('mock');
+    expect(loaded.participants.m1.reasoning_effort).toBeUndefined();
+  });
+
+  it('inserts into a flow map that already has a trailing comma', () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock, model: mock, }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      '',
+    ].join('\n');
+    const out = editConfigText(text, { patchParticipants: { m1: { reasoning_effort: 'low' } } });
+    expect(out).not.toContain(',,');
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    // Assert on the raw file: load-time resolution would strip an effort
+    // the catalog marks unsupported for mock, which is a separate concern.
+    expect(rawParticipant(readRawConfig(p).raw, 'm1')?.reasoning_effort).toBe('low');
+  });
+
+  it('appends an indented roles section when none exists', () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  m1: { transport: mock }',
+      '',
+    ].join('\n');
+    const out = editConfigText(text, {
+      roles: { deliberators: ['m1'], decider: 'm1', summarizer: 'm1', verifier: 'm1' },
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, out);
+    expect(loadConfig(p).roles).toEqual({ deliberators: ['m1'], decider: 'm1', summarizer: 'm1', verifier: 'm1' });
+  });
+});
+
+describe('gemini pagination (review R2)', () => {
+  it('merges pages and reports truncation on a repeated page token', async () => {
+    const { defaultListers } = await import('./discovery.js');
+    const profile = { id: 'g', transport: 'gemini-api', apiKey: 'k', freeTier: 'unknown' as const };
+    let calls = 0;
+    vi.stubGlobal('fetch', async () => {
+      calls++;
+      return {
+        status: 200, ok: true,
+        json: async () => ({ models: [{ name: `models/m${calls}` }], nextPageToken: 'same-token' }),
+      };
+    });
+    const r = await defaultListers.gemini(profile);
+    vi.unstubAllGlobals();
+    expect(r.status).toBe('ok');
+    expect(r.detail).toContain('incomplete');
+    expect(r.models).toEqual(['m1', 'm2']);
+  });
+
+  it('follows distinct page tokens to completion', async () => {
+    const { defaultListers } = await import('./discovery.js');
+    const profile = { id: 'g', transport: 'gemini-api', apiKey: 'k', freeTier: 'unknown' as const };
+    const pages = [
+      { models: [{ name: 'models/a' }], nextPageToken: 't2' },
+      { models: [{ name: 'models/b' }] },
+    ];
+    let i = 0;
+    vi.stubGlobal('fetch', async () => ({ status: 200, ok: true, json: async () => pages[i++] }));
+    const r = await defaultListers.gemini(profile);
+    vi.unstubAllGlobals();
+    expect(r.status).toBe('ok');
+    expect(r.detail).toBeUndefined();
+    expect(r.models).toEqual(['a', 'b']);
+  });
+});
 describe('runModelsCommand integration', () => {
   it('save + activate writes roles, and deliberate runs the saved set to completion', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'witan-cmd-'));

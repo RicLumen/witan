@@ -152,7 +152,16 @@ export function buildSave(
         );
       }
       const patch: ParticipantPatch = {};
-      if (existing.model !== sel.model) patch.model = sel.model;
+      if (existing.model !== undefined && existing.model !== sel.model) {
+        // This id already belongs to a different selection (possibly from
+        // an earlier save). Retargeting it would silently change what an
+        // existing — possibly active — participant points at.
+        throw new Error(
+          `Participant "${id}" already exists with model "${existing.model}"; refusing to retarget it to "${sel.model}". ` +
+          'Rename or remove the existing entry manually first.'
+        );
+      }
+      if (existing.model === undefined) patch.model = sel.model;
       if (effortToStore !== undefined) patch.reasoning_effort = effortToStore;
       else if (effortInvalid && existing.reasoning_effort !== undefined) patch.reasoning_effort = null;
       if (Object.keys(patch).length > 0) patchParticipants[id] = patch;
