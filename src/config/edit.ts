@@ -163,10 +163,14 @@ export function editConfigText(text: string, edits: ConfigEdits): string {
       const entryNode = pair.value as YAMLMap;
       if (!isMap(entryNode)) throw new Error(`Participant "${id}" is not a mapping; refusing to edit`);
       const keyIndent = entryNode.items.length > 0 ? indentAt(text, rangeOf(entryNode.items[0].key)[0]) : firstKeyIndent + 2;
-      const setField = (field: string, value: string | null) => {
+      const fields: [string, string | null][] = [];
+      if (patch.model !== undefined) fields.push(['model', patch.model]);
+      if (patch.reasoning_effort !== undefined) fields.push(['reasoning_effort', patch.reasoning_effort]);
+      const missing: [string, string][] = [];
+      for (const [field, value] of fields) {
         const fp = findPair(entryNode, field);
         if (value === null) {
-          if (!fp) return;
+          if (!fp) continue;
           const [ks] = rangeOf(fp.key);
           const [, ve] = rangeOf(fp.value);
           if (entryNode.flow) {
@@ -197,23 +201,30 @@ export function editConfigText(text: string, edits: ConfigEdits): string {
             if (text[to] === '\n') to += 1; // newline outside the value range: consume it
             splices.push({ start: from, end: to, text: '' });
           }
-          return;
+          continue;
         }
         if (fp) {
           const [vs, ve] = rangeOf(fp.value);
           // replaceEnd keeps a block scalar's terminating newline in place.
           splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: scalarText(value) });
-        } else if (entryNode.flow) {
-          const [, ve] = rangeOf(entryNode);
-          const ins = flowInsert(text, ve);
-          splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${field}: ${scalarText(value)}` });
         } else {
-          const [, ve] = rangeOf(entryNode);
-          splices.push({ ...insertLinesAt(text, ve, `${' '.repeat(keyIndent)}${field}: ${scalarText(value)}`), ord: 0 });
+          missing.push([field, value]);
         }
-      };
-      if (patch.model !== undefined) setField('model', patch.model);
-      if (patch.reasoning_effort !== undefined) setField('reasoning_effort', patch.reasoning_effort);
+      }
+      // All absent fields go in as ONE insertion: several same-offset
+      // insertions cannot be joined safely after the fact (a flow map
+      // needs ", " between fields, not a newline).
+      if (missing.length > 0) {
+        const [, ve] = rangeOf(entryNode);
+        if (entryNode.flow) {
+          const ins = flowInsert(text, ve);
+          const body = missing.map(([f, v]) => `${f}: ${scalarText(v)}`).join(', ');
+          splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${body}` });
+        } else {
+          const body = missing.map(([f, v]) => `${' '.repeat(keyIndent)}${f}: ${scalarText(v)}`).join('\n');
+          splices.push({ ...insertLinesAt(text, ve, body), ord: 0 });
+        }
+      }
     }
 
     // --- new entries ---

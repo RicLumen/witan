@@ -489,6 +489,26 @@ describe('edit splice edge cases (review R2)', () => {
     expect(rawParticipant(readRawConfig(p).raw, 'm1')?.reasoning_effort).toBe('low');
   });
 
+  it('inserts two missing fields into a flow map as one comma-separated insertion (review R3)', () => {
+    for (const entry of ['{ transport: mock }', '{ transport: mock, }']) {
+      const text = [
+        'version: 1',
+        'participants:',
+        `  m1: ${entry}`,
+        'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+        '',
+      ].join('\n');
+      const out = editConfigText(text, { patchParticipants: { m1: { model: 'mock', reasoning_effort: 'low' } } });
+      const dir = mkdtempSync(join(tmpdir(), 'witan-edge-'));
+      const p = join(dir, 'config.yaml');
+      writeFileSync(p, out);
+      const raw = rawParticipant(readRawConfig(p).raw, 'm1');
+      expect(raw?.model).toBe('mock');
+      expect(raw?.reasoning_effort).toBe('low');
+      expect(raw?.transport).toBe('mock');
+    }
+  });
+
   it('appends an indented roles section when none exists', () => {
     const text = [
       'version: 1',

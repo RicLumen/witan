@@ -139,11 +139,17 @@ export function editConfigText(text, edits) {
             if (!isMap(entryNode))
                 throw new Error(`Participant "${id}" is not a mapping; refusing to edit`);
             const keyIndent = entryNode.items.length > 0 ? indentAt(text, rangeOf(entryNode.items[0].key)[0]) : firstKeyIndent + 2;
-            const setField = (field, value) => {
+            const fields = [];
+            if (patch.model !== undefined)
+                fields.push(['model', patch.model]);
+            if (patch.reasoning_effort !== undefined)
+                fields.push(['reasoning_effort', patch.reasoning_effort]);
+            const missing = [];
+            for (const [field, value] of fields) {
                 const fp = findPair(entryNode, field);
                 if (value === null) {
                     if (!fp)
-                        return;
+                        continue;
                     const [ks] = rangeOf(fp.key);
                     const [, ve] = rangeOf(fp.value);
                     if (entryNode.flow) {
@@ -185,27 +191,32 @@ export function editConfigText(text, edits) {
                             to += 1; // newline outside the value range: consume it
                         splices.push({ start: from, end: to, text: '' });
                     }
-                    return;
+                    continue;
                 }
                 if (fp) {
                     const [vs, ve] = rangeOf(fp.value);
                     // replaceEnd keeps a block scalar's terminating newline in place.
                     splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: scalarText(value) });
                 }
-                else if (entryNode.flow) {
-                    const [, ve] = rangeOf(entryNode);
+                else {
+                    missing.push([field, value]);
+                }
+            }
+            // All absent fields go in as ONE insertion: several same-offset
+            // insertions cannot be joined safely after the fact (a flow map
+            // needs ", " between fields, not a newline).
+            if (missing.length > 0) {
+                const [, ve] = rangeOf(entryNode);
+                if (entryNode.flow) {
                     const ins = flowInsert(text, ve);
-                    splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${field}: ${scalarText(value)}` });
+                    const body = missing.map(([f, v]) => `${f}: ${scalarText(v)}`).join(', ');
+                    splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${body}` });
                 }
                 else {
-                    const [, ve] = rangeOf(entryNode);
-                    splices.push({ ...insertLinesAt(text, ve, `${' '.repeat(keyIndent)}${field}: ${scalarText(value)}`), ord: 0 });
+                    const body = missing.map(([f, v]) => `${' '.repeat(keyIndent)}${f}: ${scalarText(v)}`).join('\n');
+                    splices.push({ ...insertLinesAt(text, ve, body), ord: 0 });
                 }
-            };
-            if (patch.model !== undefined)
-                setField('model', patch.model);
-            if (patch.reasoning_effort !== undefined)
-                setField('reasoning_effort', patch.reasoning_effort);
+            }
         }
         // --- new entries ---
         if (newEntries.length > 0) {
