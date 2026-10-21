@@ -317,11 +317,20 @@ describe('review R2 remainders', () => {
   });
 
   it('a preset-generated local source fails through the REAL lister when unreachable', async () => {
+    // A controlled loopback failure: bind an ephemeral port, then close
+    // it, so connecting is a genuine ECONNREFUSED. (Port 1 would be
+    // rejected by fetch as a "bad port" before any socket is attempted.)
+    const { createServer } = await import('node:net');
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const deadPort = (server.address() as { port: number }).port;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
     const p = tempConfig();
     await runModelsCommand({ config: p, preset: 'ollama' });
-    // point the generated source at a closed port: same generated entry,
+    // point the generated source at the dead port: same generated entry,
     // but discovery now goes through the real HTTP lister, not a stub
-    writeFileSync(p, readFileSync(p, 'utf-8').replace('localhost:11434', 'localhost:1'));
+    writeFileSync(p, readFileSync(p, 'utf-8').replace('localhost:11434', `127.0.0.1:${deadPort}`));
     const results = await discoverAll(loadConfig(p)); // no injected listers
     const r = results.find((x) => x.source === 'ollama')!;
     expect(r.status).toBe('error');

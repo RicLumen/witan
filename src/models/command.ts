@@ -233,8 +233,8 @@ export async function runModelsCommand(
     // file object directly). Instantiation is a pure append: it must
     // never make an invalid config valid by filling a dangling role
     // reference — that would be implicit activation of a source the
-    // user never selected. The merged raw view drops `version`, so
-    // check the first document's version separately.
+    // user never selected. validateConfig does not check `version`,
+    // so check the first document's version separately.
     const firstDocVersion = (parseAllDocuments(rawFile.text)[0]?.toJSON() as { version?: unknown } | undefined)?.version;
     if (firstDocVersion !== undefined && firstDocVersion !== 1) {
       throw new Error(`Unsupported config version: ${String(firstDocVersion)} (this witan supports version 1)`);
