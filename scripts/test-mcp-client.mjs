@@ -132,7 +132,7 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     log('Versions match: package / CLI / MCP = ' + version);
     write({ jsonrpc: '2.0', method: 'notifications/initialized' });
     const list = await send('tools/list');
-    assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['deliberate', 'deliberation_status']);
+    assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['add_host_action', 'create_handoff', 'deliberate', 'deliberation_status', 'handoff_status', 'report_disposition', 'report_receipt']);
     const tool = list.result.tools.find((tool) => tool.name === 'deliberate');
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), [...properties].sort());
     assert.deepEqual(tool.inputSchema.required, ['question']);
