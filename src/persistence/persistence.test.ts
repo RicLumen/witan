@@ -737,6 +737,51 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
     } as unknown as HandoffEvent;
     expect(() => HandoffStore.fromEvents([created, nonJsonSource]))
       .toThrow(/non-finite numbers are not JSON values/);
+  });
+
+  it('round-5 P2: a real JSONL startup refuses a non-finite host-action source, file untouched', () => {
+    // The full startup path (not just fromEvents): a hand-edited JSONL
+    // line whose source parses from JSON but is not a JSON value.
+    // NOTE: the raw literal 1e400 must be written as text — JSON.stringify
+    // would turn Infinity into null and lose the counterexample.
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const { committed } = HandoffLog.open(path);
+    const created = committed.events[0];
+    const actionKey = `${handoff.handoff_id}:host:extra`;
+    const badLine = JSON.stringify({
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'host_action_added',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        action: {
+          action_key: actionKey, source_action_id: 'extra', host_added: true,
+          source: { n: 'NUM' }, added_by: 'codex', added_seq: 1,
+        },
+      },
+    }).replace('"NUM"', '1e400');
+    expect(badLine).toContain('1e400');
+    writeFileSync(path, JSON.stringify(created) + '\n' + badLine + '\n' + '{"v":1,"seq_glo'); // torn tail
+    const before = readFileSync(path);
+    process.env.WITAN_STATE_DIR = dir;
+    // Startup refuses on the non-finite source; the file (including the
+    // torn tail, which must NOT be truncated) is byte-identical, and the
+    // lock is released so a later attempt can retry.
+    expect(() => openDurableState()).toThrow(/non-finite numbers are not JSON values/);
+    expect(readFileSync(path)).toEqual(before);
+    const retry = StateLock.acquire(dir);
+    retry.release();
+  });
+
+  it('round-3 P2: replay rejects bad disposition and handoff record shapes', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const { committed } = HandoffLog.open(path);
+    const created = committed.events[0];
+    const key = handoff.actions[0].action_key;
 
     // Dispositions: blank host/at, empty disposition_id, and a
     // disposition whose own handoff_id disagrees with the envelope.
