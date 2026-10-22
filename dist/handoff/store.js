@@ -431,6 +431,20 @@ export class HandoffStore {
                         if (keys.has(a.action_key))
                             throw invalid(ev, `duplicate action_key ${a.action_key}`);
                         keys.add(a.action_key);
+                        // P2-1: a native action's payload is bound to the frozen
+                        // snapshot — the digest covers the snapshot, so the action
+                        // must be byte-identical to its snapshot entry. Tampering
+                        // with `source` while keeping the digest is rejected.
+                        if (typeof a.source_action_id !== 'string' || !a.source_action_id) {
+                            throw invalid(ev, 'handoff_created native action is missing source_action_id');
+                        }
+                        if (a.action_key !== `${h.handoff_id}:native:${a.source_action_id}`) {
+                            throw invalid(ev, `handoff_created native action_key ${a.action_key} does not match its source_action_id`);
+                        }
+                        const snapAction = h.snapshot.actions.find((s) => isPlainObject(s) && s.id === a.source_action_id);
+                        if (!snapAction || !canonicalEqual(a.source, snapAction)) {
+                            throw invalid(ev, `handoff_created native action ${a.action_key} differs from the frozen snapshot`);
+                        }
                     }
                     const restored = clone(h);
                     this.byId.set(restored.handoff_id, restored);
@@ -446,6 +460,12 @@ export class HandoffStore {
                     if (!isPlainObject(action) || action.host_added !== true ||
                         action.action_key !== `${h.handoff_id}:host:${action.source_action_id}`) {
                         throw invalid(ev, 'host_action_added payload is not a well-formed host action');
+                    }
+                    // P2-1: the live path requires source_action_id and host —
+                    // replay must not accept records the live store would reject.
+                    if (typeof action.source_action_id !== 'string' || !action.source_action_id ||
+                        typeof action.added_by !== 'string' || !action.added_by) {
+                        throw invalid(ev, 'host_action_added payload is missing source_action_id/added_by');
                     }
                     if (h.actions.some((a) => a.action_key === action.action_key)) {
                         throw invalid(ev, `duplicate action_key ${action.action_key}`);
@@ -465,6 +485,11 @@ export class HandoffStore {
                     if (!isPlainObject(disposition) || typeof disposition.disposition_id !== 'string' ||
                         !DISPOSITIONS.includes(disposition.disposition)) {
                         throw invalid(ev, 'disposition_recorded payload is not a well-formed disposition');
+                    }
+                    // P2-1: host/at are required by the live validator.
+                    if (typeof disposition.host !== 'string' || !disposition.host ||
+                        typeof disposition.at !== 'string' || !disposition.at) {
+                        throw invalid(ev, 'disposition_recorded payload is missing host/at');
                     }
                     if (!h.actions.some((a) => a.action_key === disposition.action_key)) {
                         throw invalid(ev, `disposition references unknown action_key ${String(disposition.action_key)}`);
@@ -487,6 +512,17 @@ export class HandoffStore {
                     if (!isPlainObject(receipt) || typeof receipt.receipt_id !== 'string' ||
                         !OUTCOMES.includes(receipt.outcome)) {
                         throw invalid(ev, 'receipt_recorded payload is not a well-formed receipt');
+                    }
+                    // P2-1: the live validator requires attempt_id, host, at and
+                    // an evidence array — replay must enforce the same set.
+                    if (typeof receipt.attempt_id !== 'string' || !receipt.attempt_id ||
+                        typeof receipt.host !== 'string' || !receipt.host ||
+                        typeof receipt.at !== 'string' || !receipt.at) {
+                        throw invalid(ev, 'receipt_recorded payload is missing attempt_id/host/at');
+                    }
+                    if (!Array.isArray(receipt.evidence) || !receipt.evidence.every((e) => isPlainObject(e) && typeof e.kind === 'string' &&
+                        typeof e.ref === 'string')) {
+                        throw invalid(ev, 'receipt_recorded payload has a malformed evidence array');
                     }
                     if (!h.actions.some((a) => a.action_key === receipt.action_key)) {
                         throw invalid(ev, `receipt references unknown action_key ${String(receipt.action_key)}`);

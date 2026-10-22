@@ -64,21 +64,24 @@ program
     const { QuotaLedger, QuotaScheduler } = await import('./deliberation/scheduler.js');
     let lock;
     let scheduler;
-    if (!isVolatileOptIn()) {
-        const dir = resolveStateDir();
-        ensureStateDir(dir);
-        lock = StateLock.acquire(dir);
-        const health = new PersistenceHealth('durable');
-        const ledger = new QuotaLedger({
-            persistence: new FileQuotaStore(join(dir, 'quota.json'), health),
-            health,
-        });
-        const quotaGroups = Object.fromEntries(Object.entries(config.participants)
-            .filter(([, participant]) => participant.quota_group !== undefined)
-            .map(([id, participant]) => [id, participant.quota_group]));
-        scheduler = new QuotaScheduler(200, ledger, { quotaGroups });
-    }
+    // P2-3: lock acquisition and quota setup live INSIDE the
+    // try/finally — a failure between acquire() and the old try block
+    // (e.g. a corrupt quota.json) used to leak the lock.
     try {
+        if (!isVolatileOptIn()) {
+            const dir = resolveStateDir();
+            ensureStateDir(dir);
+            lock = StateLock.acquire(dir);
+            const health = new PersistenceHealth('durable');
+            const ledger = new QuotaLedger({
+                persistence: new FileQuotaStore(join(dir, 'quota.json'), health),
+                health,
+            });
+            const quotaGroups = Object.fromEntries(Object.entries(config.participants)
+                .filter(([, participant]) => participant.quota_group !== undefined)
+                .map(([id, participant]) => [id, participant.quota_group]));
+            scheduler = new QuotaScheduler(200, ledger, { quotaGroups });
+        }
         if (protocol === 'v2') {
             await runDeliberateV2(topic, config, opts, scheduler);
             return;

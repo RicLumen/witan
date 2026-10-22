@@ -106,7 +106,21 @@ export function buildHandoffTools(store, getJob, opts = {}) {
     };
     const tool = (name, handler) => ({
         definition: byName.get(name),
-        handler: async (args) => annotate(handler(args)),
+        // P2-4: the persistence annotation rides on error responses too —
+        // a failed append (health failed) or a validation throw must not
+        // come back as a bare { error } with the mode unknown.
+        handler: async (args) => {
+            try {
+                return annotate(await handler(args));
+            }
+            catch (err) {
+                const ann = opts.persistenceAnnotation?.();
+                if (ann && typeof err === 'object' && err !== null) {
+                    err.persistence = ann;
+                }
+                throw err;
+            }
+        },
     });
     return [
         tool('create_handoff', (args) => {

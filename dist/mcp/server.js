@@ -183,8 +183,15 @@ export async function runMcpServer(opts) {
                     });
                 }
                 catch (err) {
+                    // P2-4: a handler may attach the persistence mode to its
+                    // error (see handoff tools) — surface it so a failed or
+                    // volatile-mode call never reports a bare { error }.
+                    const ann = err.persistence;
                     reply(req.id, {
-                        content: [{ type: 'text', text: JSON.stringify({ error: err.message }) }],
+                        content: [{ type: 'text', text: JSON.stringify({
+                                    error: err.message,
+                                    ...(typeof ann === 'string' ? { persistence: ann } : {}),
+                                }) }],
                         isError: true,
                     });
                 }

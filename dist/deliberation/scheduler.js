@@ -14,6 +14,7 @@ export class QuotaLedger {
     queues = new Map();
     cooldownUntil = new Map();
     limits = new Map();
+    writesDisabled = false;
     persistence;
     health;
     nowFn;
@@ -60,7 +61,18 @@ export class QuotaLedger {
     }
     /** Synchronous durable write; failures propagate (the store marks health failed). */
     persist() {
+        if (this.writesDisabled)
+            return;
         this.persistence?.save(this.snapshot());
+    }
+    /**
+     * P1-2: permanently stop writing. Called by the owning JobManager
+     * when shutdown() times out — late-settling tasks must not write
+     * quota state after the lock moved to a successor. In-memory
+     * accounting continues; only the disk write is suppressed.
+     */
+    disableWrites() {
+        this.writesDisabled = true;
     }
     cooldown(key, ms) {
         this.cooldownUntil.set(key, Math.max(this.cooldownUntil.get(key) ?? 0, this.nowMs() + ms));

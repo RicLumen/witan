@@ -34,6 +34,12 @@ export class JobManager {
     ledger;
     closing = false;
     shutdownTask;
+    /**
+     * P1-2: set when shutdown() times out. A manager that timed out can
+     * never write again — the lock is released to a successor, and any
+     * late-settling task must not overwrite that successor's snapshot.
+     */
+    writesDisabled = false;
     controllers = new Map();
     tasks = new Map();
     jobStore;
@@ -61,10 +67,12 @@ export class JobManager {
      * Terminal settlement is a system observation, not a caller
      * mutation: it stands in memory even if this write fails — the
      * store marks health failed (halting further mutations) and a
-     * restart decides from disk.
+     * restart decides from disk. After a timed-out shutdown this
+     * manager is permanently write-disabled (P1-2): the lock belongs
+     * to its successor now.
      */
     persistFinished() {
-        if (!this.jobStore)
+        if (!this.jobStore || this.writesDisabled)
             return;
         const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
         try {
@@ -74,6 +82,11 @@ export class JobManager {
             // Already recorded by health.fail inside the store.
         }
     }
+    /** Permanently stop this manager (and its quota ledger) from writing. */
+    disableWrites() {
+        this.writesDisabled = true;
+        this.ledger.disableWrites();
+    }
     static validateStatusArgs(raw) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
             typeof raw.job_id !== 'string' ||
@@ -82,14 +95,24 @@ export class JobManager {
         }
         return raw.job_id;
     }
+    /**
+     * Wait for in-flight jobs and child processes. P1-2: if the deadline
+     * hits, this manager is permanently write-disabled BEFORE the
+     * caller releases the state lock — a late-settling task can then
+     * never overwrite the lock successor's snapshot. Resolves (never
+     * rejects on timeout) once no further disk write is possible.
+     */
     shutdown(timeoutMs = 5000) {
         this.closing = true;
         for (const controller of this.controllers.values())
             controller.abort(new Error('Server is shutting down'));
-        return this.shutdownTask ??= new Promise((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error('Shutdown deadline exceeded waiting for jobs/process cleanup')), timeoutMs);
+        return this.shutdownTask ??= new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                this.disableWrites();
+                resolve();
+            }, timeoutMs);
             Promise.all([Promise.allSettled([...this.tasks.values()]), killAllCliChildren()])
-                .then(() => { clearTimeout(timer); resolve(); }, (error) => { clearTimeout(timer); reject(error); });
+                .then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); this.disableWrites(); resolve(); });
         });
     }
     /** Strict argument validation BEFORE any job is created or model called (R06). */
@@ -188,16 +211,15 @@ export class JobManager {
         this.controllers.set(job.id, controller);
         const task = withAbortSignal(controller.signal, () => withProviderScope(() => this.run(job, args, budgetTimer, controller.signal)));
         this.tasks.set(job.id, task);
+        // The task settles inside run(): terminal state, final progress and
+        // eviction are persisted in run()'s finally, BEFORE the provider
+        // scope tears down — a poll that observes a terminal status must
+        // never find the snapshot missing from disk (P1-1).
         void task.catch((err) => {
             job.status = 'failed';
             job.error = err.message;
             job.finishedAt = new Date().toISOString();
-        }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); })
-            // Single persistence hook covering every terminal path (the
-            // run() body, its failure transition, and the outer catch above):
-            // by the time the task settles, settlement + eviction are done.
-            .finally(() => { if (TERMINAL.has(job.status))
-            this.persistFinished(); });
+        }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
         return job;
     }
     get(id) {
@@ -271,6 +293,11 @@ export class JobManager {
         }
         finally {
             this.evictFinished();
+            // P1-1: settlement + persistence share one boundary, inside the
+            // task and before provider-scope teardown. By the time the outer
+            // promise settles, the terminal snapshot is already durable.
+            if (TERMINAL.has(job.status))
+                this.persistFinished();
         }
     }
 }
