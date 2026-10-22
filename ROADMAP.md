@@ -8,7 +8,7 @@
 | --- | --- |
 | Protocol v1 | 盲答、交叉质疑、总结、核验、决策；冻结维护 |
 | Protocol v2 | 六阶段共识、风险与确认包；仍有[逐项限制](docs/reviews/status.md) |
-| CLI/MCP | CLI 开发入口和 stdio 异步 job 已实现；无持久化恢复 |
+| CLI/MCP | CLI 开发入口和 stdio 异步 job 已实现；终态 job / handoff / quota 持久化与重启恢复已实现（`docs/architecture/persistence.md`） |
 | Provider | API 与 mock 可进入零工具审议；CLI 适配器存在但不满足准入；不支持原生 anthropic-api/gemini-cli |
 | 文档治理 | P1/P2 已分别通过 PR #1/#2 合并，架构、指南、历史索引与台账已建立 |
 | 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 与独立 Review 尚待执行 |
