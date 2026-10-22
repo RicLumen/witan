@@ -1036,8 +1036,15 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
     // confirming the process is gone, then restart must succeed with
     // the never-settled job absent.
     rmSync(join(dir, 'lock'), { force: true });
+    // Reopen the SAME directory the child used. Without this the parent
+    // falls back to the ambient/default state dir: the assertions below
+    // would pass vacuously against it, and startup would tighten/repair
+    // real state files. The file-level afterEach restores the ambient
+    // value after the test.
+    process.env.WITAN_STATE_DIR = dir;
     const state = openDurableState();
     try {
+      expect(state.dir).toBe(dir);
       expect(state.health.mode).toBe('durable');
       expect(state.jobStore.load().find((j) => j.id === jobId)).toBeUndefined();
       const manager = new JobManager(mockConfig, { jobStore: state.jobStore, health: state.health });
