@@ -8,15 +8,19 @@
  * - R-12/R-21 独立支持与 deadlock；R-18 空行动包；R-20 MCP 原生结果；
  * - R-22 批评者选择；R-23 配置校验；R-24 共享配额；R-25 判别 union。
  */
-import { describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
+import { canonicalize } from './consensus/host.js';
+import { AuditLedger } from './consensus/audit.js';
+import type { ConsensusAudit } from './consensus/types.js';
+import { describe, it, expect, vi } from 'vitest';
 import { validateBallot, type BallotContext } from './consensus/host.js';
-import { deliberateV2, selectCritic, consensusToDeliberationResult, type ConsensusOptions } from './consensus/protocol.js';
+import { deliberateV2, selectCritic, type ConsensusOptions } from './consensus/protocol.js';
 import { validateConsensusV2Config, completedResult, blockedResult } from './consensus/types.js';
 import { FakeEmbeddingProvider } from './consensus/embedding.js';
 import { MockProvider } from './providers/mock.js';
 import type { AIProvider, ChatMessage } from './providers/types.js';
 import type { WitanConfig } from './config/types.js';
-import { QuotaScheduler } from './deliberation/scheduler.js';
+import { QuotaLedger, QuotaScheduler } from './deliberation/scheduler.js';
 import { JobManager, jobToResult } from './mcp/jobs.js';
 import type { ValidBallot, ProposalV1, RiskDecisionInput } from './consensus/types.js';
 
@@ -287,11 +291,17 @@ describe('R-01：小预算零调用', () => {
 
 describe('R-02：zero-tool 准入', () => {
   it('sandboxed transport（codex-cli 类）被拒绝，零调用', async () => {
-    class SandboxedMock extends MockProvider {
+    class SandboxedMock implements AIProvider {
       readonly transport = 'codex-cli';
       readonly toolPolicy = 'sandboxed' as const;
+      readonly model = 'mock';
+      private mock: MockProvider;
+      constructor(readonly name: string) { this.mock = new MockProvider(name); }
+      get calls() { return this.mock.calls; }
+      chat = (...args: Parameters<MockProvider['chat']>) => this.mock.chat(...args);
+      checkAvailability = () => this.mock.checkAvailability();
     }
-    const mocks: Record<string, MockProvider> = {
+    const mocks: Record<string, AIProvider & { calls: MockProvider['calls'] }> = {
       alice: new SandboxedMock('alice'),
       bob: new MockProvider('bob'),
       carol: new MockProvider('carol'),
@@ -308,12 +318,18 @@ describe('R-02：zero-tool 准入', () => {
   });
 
   it('诱导内容（候选材料含工具调用指令）同样在准入被拦下', async () => {
-    class SandboxedMock extends MockProvider {
+    class SandboxedMock implements AIProvider {
       readonly transport = 'claude-code';
       readonly toolPolicy = 'sandboxed' as const;
+      readonly model = 'mock';
+      private mock: MockProvider;
+      constructor(readonly name: string) { this.mock = new MockProvider(name); }
+      get calls() { return this.mock.calls; }
+      chat = (...args: Parameters<MockProvider['chat']>) => this.mock.chat(...args);
+      checkAvailability = () => this.mock.checkAvailability();
     }
     // 即使候选内容试图诱导工具调用，transport 层准入直接拒绝
-    const mocks: Record<string, MockProvider> = {
+    const mocks: Record<string, AIProvider & { calls: MockProvider['calls'] }> = {
       alice: new SandboxedMock('alice'),
       bob: new SandboxedMock('bob'),
       carol: new SandboxedMock('carol'),
@@ -679,11 +695,6 @@ describe('R-20：MCP 原生 v2 结果', () => {
     expect(out.protocol).toBeUndefined();
     expect(out.job_id).toBe('witan-2');
   });
-  it('JobManager 共享 ledger 存在（R-24 接线不崩）', () => {
-    const jm = new JobManager(() => baseConfig());
-    expect(() => JobManager.validateArgs({ question: 'q', protocol: 'v2' })).not.toThrow();
-    expect(jm.get('nope')).toBeUndefined();
-  });
 });
 
 describe('R-22：批评者选择', () => {
@@ -732,6 +743,34 @@ describe('R-22：批评者选择', () => {
 });
 
 describe('R-24：v2 经共享配额账本', () => {
+  it('MCP v2 jobs consume the same shared ledger across runs', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const chat = Object.fromEntries(Object.entries(mocks).map(([id, mock]) => [id, mock.chat.bind(mock)]));
+    const manager = new JobManager(() => baseConfig());
+    const ledger: QuotaLedger = manager['ledger'];
+    const used = () => [...ledger['dayCount'].values()].reduce((sum, entry) => sum + entry.count, 0);
+    const replies = vi.spyOn(MockProvider.prototype, 'chat').mockImplementation(function(this: MockProvider, messages) {
+      return chat[this.name](messages);
+    });
+    try {
+      expect(used()).toBe(0);
+      for (let run = 0; run < 2; run++) {
+        const before = used();
+        const job = manager.start({ question: 'topic', protocol: 'v2' });
+        await vi.waitFor(() => expect(job.resultV2).toBeDefined(), { timeout: 10000, interval: 10 });
+        expect(job.resultV2!.callsMade).toBeGreaterThan(0);
+        expect(used() - before).toBe(job.resultV2!.callsMade);
+      }
+    } finally {
+      await manager.shutdown();
+      replies.mockRestore();
+    }
+  }, 30000);
+
   it('scheduler 额度为 0 → 调用被账本拒绝 → blocked', async () => {
     const mocks = stdMocks(stdProposals(), {
       alice: [advocateReply(null), criticReply(), confirmReply('accept')],
@@ -856,8 +895,30 @@ describe('R-16/R-17：灰区与补位', () => {
   }, 90000);
 });
 
+// Recompute from payloads; stored hashes are only compared against derived values.
+function verifyAudit({ events, chain_head }: ConsensusAudit): boolean {
+  let prev = 'genesis';
+  for (const [index, event] of events.entries()) {
+    const { seq, t, kind, data } = event;
+    const hash = createHash('sha256').update(canonicalize({ seq, t, kind, prev, data })).digest('hex');
+    if (seq !== index + 1 || event.prev !== prev || event.hash !== hash) return false;
+    prev = hash;
+  }
+  return chain_head === (events.length ? prev : createHash('sha256').update('genesis').digest('hex'));
+}
+
 describe('R-19：审计链', () => {
-  it('终态审计事件成链：chain_head 等于最后一个事件哈希', async () => {
+  it('AuditLedger.verify detects a mutated recorded payload', () => {
+    const ledger = new AuditLedger();
+    ledger.record('start', { topic: 'original' });
+    const event = ledger.record('decision', { approved: false });
+    ledger.record('finish');
+    expect(ledger.verify()).toBe(-1);
+    event.data.approved = true;
+    expect(ledger.verify()).toBe(1);
+  });
+
+  it('recomputes the terminal audit chain and rejects payload tampering', async () => {
     const mocks = stdMocks(stdProposals(), {
       alice: [advocateReply(null), criticReply(), confirmReply('accept')],
       bob: [advocateReply(null), criticReply(), confirmReply('accept')],
@@ -868,11 +929,10 @@ describe('R-19：审计链', () => {
     });
     const { events, chain_head } = result.audit;
     expect(events.length).toBeGreaterThan(10);
-    expect(chain_head).toBe(events[events.length - 1].hash);
-    // 链连续：每个事件的 prev 等于上一个 hash
-    for (let i = 1; i < events.length; i++) {
-      expect(events[i].prev).toBe(events[i - 1].hash);
-    }
+    expect(verifyAudit({ events, chain_head })).toBe(true);
+    const tampered = structuredClone(result.audit);
+    tampered.events[1].data = { ...tampered.events[1].data, tampered: true };
+    expect(verifyAudit(tampered)).toBe(false);
     // 确认四元组记录存在
     expect(events.some((e) => e.kind === 'confirmation_vote')).toBe(true);
   }, 60000);

@@ -38,7 +38,7 @@ describe('deep review batch 4', () => {
 
   it.each([null, 42, 'bad', []])('isolates malformed participant %j from valid sources', async (bad) => {
     const cfg = config();
-    cfg.participants = { bad, ...cfg.participants } as WitanConfig['participants'];
+    cfg.participants = { bad, ...cfg.participants } as unknown as WitanConfig['participants'];
     const result = await discoverAll(cfg);
     expect(result[0]).toMatchObject({ source: 'bad', status: 'error', models: [] });
     expect(result[0].detail).toContain('Invalid participant');
@@ -110,6 +110,7 @@ describe('deep review batch 4', () => {
     });
     const result = await (path === 'nested phase1' ? withProviderScope(run) : run());
     expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') throw new Error('Expected blocked result');
     expect(result.block_reason).toBe(path === 'budget' ? 'budget_exhausted' : 'provider_failure');
     expect(result.phases).toContainEqual(expect.objectContaining({
       phase: path === 'budget' ? 'admission' : 'phase1', status: 'failed',

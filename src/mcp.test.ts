@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { JobManager } from './mcp/jobs.js';
 import { asRequest } from './mcp/server.js';
 import { QuotaLedger, QuotaScheduler } from './deliberation/scheduler.js';
@@ -132,24 +132,24 @@ describe('shared quota ledger (R02)', () => {
 });
 
 describe('job lifecycle (R01)', () => {
-  it('does not evict running/timeout jobs when trimming', async () => {
+  it('evicts the oldest finished job after crossing the 100-job cap', async () => {
     const manager = new JobManager(mockConfig);
-    // validateArgs is sync; start() with mock transport runs fast.
-    // We test eviction logic via many quick jobs: start 5, let them finish,
-    // then check terminal jobs are queryable.
     const ids: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const job = manager.start({ question: `q${i}`, effort: 'quick' });
-      ids.push(job.id);
+    try {
+      for (let i = 0; i < 101; i++) {
+        const job = manager.start({ question: `q${i}`, effort: 'quick' });
+        ids.push(job.id);
+        await vi.waitFor(() => expect(job.finishedAt).toBeDefined(), { timeout: 2000, interval: 1 });
+        if (i === 99) {
+          expect(manager['jobs'].size).toBe(100);
+          expect(manager.get(ids[0])).toBeDefined();
+        }
+      }
+      expect(manager.get(ids[0])).toBeUndefined();
+      expect(manager['jobs'].size).toBe(100);
+      for (const id of ids.slice(1)) expect(manager.get(id)).toBeDefined();
+    } finally {
+      await manager.shutdown();
     }
-    // Wait for completion.
-    for (let i = 0; i < 60; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      const states = ids.map((id) => manager.get(id)?.status);
-      if (states.every((s) => s && ['completed', 'partial', 'blocked', 'failed'].includes(s))) break;
-    }
-    for (const id of ids) {
-      expect(manager.get(id)).toBeDefined();
-    }
-  });
+  }, 30000);
 });

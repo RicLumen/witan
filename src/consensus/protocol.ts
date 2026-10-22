@@ -12,7 +12,7 @@ import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { resolveParticipants } from '../providers/factory.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
-import { extractJsonBlock, type ActionItem, type DeliberationResult, type StageStatus } from '../deliberation/output.js';
+import { extractJsonBlock } from '../deliberation/output.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import {
@@ -821,6 +821,7 @@ export async function deliberateV2(
   });
   const ctx: Ctx = {
     emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
+    // The engine builds the default scheduler; MCP injects one backed by its shared ledger.
     cfg: c2, topic, runId, scheduler: opts.scheduler ?? new QuotaScheduler(), quotaOf,
     frozenE: [], admission: null, startedAt,
   };
@@ -2333,71 +2334,6 @@ export async function deliberateV2(
     });
   }
   });
-}
-
-// ============ v2 → v1 结果适配（显式适配视图；原生 v2 结果另存，R-20） ============
-
-/**
- * 把 v2 结果投影为 v1 DeliberationResult 形状（MCP 兼容视图）。
- * 这只是**适配视图**：protocol_version 明确标注，dissent 压平为字符串；
- * 消费者如需原生契约（共识等级/哈希/确认/审计），应读 job 的 v2 原生结果。
- */
-export function consensusToDeliberationResult(
-  r: ConsensusResultV2,
-  topic: string,
-  deciderId = ''
-): DeliberationResult {
-  const status = r.status === 'completed' ? 'completed' : r.status === 'deadlock' ? 'partial' : 'blocked';
-  const toV1Owner = (o: string): 'executor' | 'user' => (o === 'user' ? 'user' : 'executor');
-  const actionItems: ActionItem[] = r.action_items.map((a) => ({
-    id: a.id,
-    title: a.text.slice(0, 120) || a.id,
-    detail: a.text,
-    owner: toV1Owner(a.owner),
-    verification: a.risk_refs.length > 0 ? `risk_refs: ${a.risk_refs.join(', ')}` : '',
-  }));
-  const dissentViews = r.dissent.map((d) => `${d.direction_id}: ${d.rejected_because}`);
-  const conclusion = r.status === 'completed'
-    ? r.conclusion
-    : `${r.block_reason ?? r.status}: ${r.conclusion ?? ''}`.slice(0, 500);
-  const stages: StageStatus[] = r.phases.map((p) => ({
-    stage: p.phase as StageStatus['stage'],
-    status: p.status === 'ok' ? 'ok' : p.status === 'partial' ? 'partial' : p.status === 'failed' ? 'failed' : 'skipped',
-    detail: p.detail,
-  }));
-  return {
-    topic,
-    status,
-    stages,
-    participants: r.participants,
-    degraded: r.degraded,
-    rounds: [],
-    summaryMarkdown: r.status === 'completed'
-      ? `[适配视图] 共识等级 ${(r as { consensus_level?: string }).consensus_level}（material ${(r as { material_hash?: string }).material_hash}）。\n\n${r.conclusion}`
-      : `[适配视图] 未完成：${conclusion}`,
-    summaryStatus: r.status === 'completed' ? 'ok' : 'skipped',
-    verification: {
-      status: 'skipped',
-      verifier: '',
-      issues: [],
-      verifiedConclusion: '',
-      rawText: '',
-    },
-    decision: {
-      decider: deciderId,
-      decidedBy: deciderId || 'host',
-      conclusion,
-      confidence: r.confidence,
-      dissent: dissentViews,
-      approvedActions: actionItems,
-      rawText: r.status === 'completed' ? (r.decision_rationale ?? '') : '',
-    },
-    actionItems,
-    parseErrors: r.parseErrors,
-    callsMade: r.callsMade,
-    startedAt: r.startedAt,
-    finishedAt: r.finishedAt,
-  };
 }
 
 // Re-export ChatMessage type for tests that import from protocol (kept for compat).
