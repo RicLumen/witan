@@ -11,7 +11,7 @@
  */
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
-import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
@@ -50,7 +50,17 @@ export class GeminiApiProvider {
         }));
         const chat = model.startChat({ history });
         const last = messages[messages.length - 1];
-        const result = await chat.sendMessage(last.content, { signal });
+        // Match the ten-minute generation bound used by CLI and OpenAI transports.
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(new Error('Gemini generation timed out')), 10 * 60 * 1000);
+        const generationSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+        let result;
+        try {
+            result = await abortable(chat.sendMessage(last.content, { signal: generationSignal }), generationSignal);
+        }
+        finally {
+            clearTimeout(timer);
+        }
         const text = result.response.text();
         if (!text.trim())
             throw new Error('Gemini returned empty response');

@@ -7,7 +7,7 @@
  *     最多 3 次尝试）按因子 3 计入；超 budget_cap_tokens → 零调用直接
  *     blocked(budget_exhausted)。
  *  2. 执行层：每次实际尝试单独预留 (input_est + output_cap)，完成后按
- *     实际（估算）usage 结算，多退少不补——预留不足直接阻断，不发出
+ *     实际（估算）usage 结算，超额完整记账——预留不足直接阻断，不发出
  *     未预留请求。无法取消的在途请求（超时）不结算，全额计入已消费。
  *
  * token 估算：estimateTokens = ceil(chars/4) 是启发式（非账单口径），
@@ -22,6 +22,7 @@
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
+import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import type { AuditLedger } from './audit.js';
 
 /** token 估算：启发式，非账单口径（见文件头说明）。 */
@@ -42,8 +43,7 @@ export type CallClass =
 
 /**
  * 协议固定的每类输出 token 上限（R-01"固定输出上限"）。
- * 超出记入 parseErrors/审计（ providers 不提供输出截断时无法硬截，
- * 故按上界计费，见 §7.3 "usage 缺失按上界计入"）。
+ * 超出视为失败尝试，实际估算用量完整计入账本。
  */
 export const OUTPUT_CAPS: Record<CallClass, number> = {
   phase1: 1500,      // proposal-v1：≤800字正文 + 结构字段
@@ -130,10 +130,10 @@ export class TokenBudget {
     return { cls, amount };
   }
 
-  /** 结算：按实际（估算）usage 多退少不补。 */
+  /** 结算：按实际（估算）usage，包括超额输出。 */
   settle(res: { cls: CallClass; amount: number }, actualTokens: number): void {
     this.reservedTotal -= res.amount;
-    this.consumedTotal += Math.min(actualTokens, res.amount);
+    this.consumedTotal += actualTokens;
   }
 
   /** 放弃结算：无法取消的在途请求，全额计入已消费（§7.3）。 */
@@ -203,33 +203,6 @@ export interface MeteringCtx {
   quotaOf?: (providerId: string) => QuotaConfig | undefined;
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): { promise: Promise<T | null>; onLate: (cb: () => void) => void } {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let late = false;
-  const lateCbs: (() => void)[] = [];
-  const wrapped = p.then(
-    (v) => {
-      if (timer) clearTimeout(timer);
-      if (late) lateCbs.forEach((cb) => { try { cb(); } catch { /* ignore */ } });
-      return v as T | null;
-    },
-    (e) => {
-      if (timer) clearTimeout(timer);
-      throw e;
-    }
-  );
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => {
-      late = true;
-      resolve(null);
-    }, ms);
-  });
-  return {
-    promise: Promise.race([wrapped, timeout]),
-    onLate: (cb) => { lateCbs.push(cb); },
-  };
-}
-
 /**
  * 可观测调用适配层（R-01）：逻辑计数 + token 两层预留 + usage 记录 +
  * 共享配额账本（R-24）+ 超时处理。返回模型文本；失败返回 null（调用方
@@ -244,81 +217,67 @@ export async function meteredCall(
   what: string,
   opts: { scheduler?: QuotaScheduler; timeoutMs?: number } = {}
 ): Promise<string | null> {
-  // 1) 逻辑调用计数（§7.3 硬上限）
   mctx.calls.consume(cls);
-  // 2) token 预留（执行层）
   const inputTokens = estimateTokens(prompt);
-  const res = mctx.tokens.reserve(cls, inputTokens);
-  const usage: AttemptUsage = {
-    cls, provider: providerId, inputTokens, outputTokens: 0,
-    reserved: res.amount, settled: 0, ok: false,
-  };
-  mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
+  const callerSignal = currentSignal();
+  const deadline = new AbortController();
+  const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+  const timer = opts.timeoutMs === undefined ? undefined : setTimeout(
+    () => deadline.abort(new Error(`timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs
+  );
 
-  const invoke = async (): Promise<string> => {
-    const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
-    const fn = () => provider.chat(messages);
-    if (opts.scheduler) {
-      return opts.scheduler.schedule(providerId, mctx.quotaOf?.(providerId), fn);
+  // The scheduler invokes this callback once per dispatched attempt, including retries.
+  const attempt = async (): Promise<string> => {
+    throwIfAborted(signal);
+    const res = mctx.tokens.reserve(cls, inputTokens);
+    const usage: AttemptUsage = {
+      cls, provider: providerId, inputTokens, outputTokens: 0,
+      reserved: res.amount, settled: 0, ok: false,
+    };
+    mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
+    try {
+      const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
+      const text = await abortable(provider.chat(messages, undefined, { signal }), signal);
+      usage.outputTokens = estimateTokens(text);
+      if (usage.outputTokens > OUTPUT_CAPS[cls]) {
+        mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
+        throw new Error(`output ~${usage.outputTokens} tokens exceeded class cap ${OUTPUT_CAPS[cls]}`);
+      }
+      usage.ok = true;
+      return text;
+    } catch (err) {
+      usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
+      throw err;
+    } finally {
+      // Unknown usage on an aborted in-flight request is charged at its reservation.
+      // Known output (including an overrun) is accounted in full, never clipped.
+      usage.settled = signal.aborted ? res.amount : inputTokens + usage.outputTokens;
+      mctx.tokens.settle(res, usage.settled);
+      mctx.usage.push(usage);
+      mctx.audit.record(usage.ok ? 'attempt_ok' : signal.aborted ? 'attempt_timeout' : 'attempt_failed', {
+        cls, provider: providerId, inputTokens, outputTokens: usage.outputTokens,
+        settled: usage.settled, what, ...(usage.note ? { detail: usage.note } : {}),
+      });
     }
-    return fn();
   };
 
   try {
-    let text: string | null;
-    if (opts.timeoutMs !== undefined) {
-      const t = withTimeout(invoke(), opts.timeoutMs);
-      t.onLate(() => {
-        // 迟到到达：只入审计，不改变已发出的协议结果（R-19）
-        usage.late = true;
-        mctx.audit.record('late_response', { cls, provider: providerId, what });
-      });
-      text = await t.promise;
-      if (text === null) {
-        // 超时：无法取消的在途请求，全额计入已消费（§7.3）
-        mctx.tokens.abandon(res);
-        usage.settled = res.amount;
-        usage.note = 'timeout: reservation consumed in full (in-flight request not cancellable)';
-        mctx.usage.push(usage);
-        mctx.audit.record('attempt_timeout', { cls, provider: providerId, reserved: res.amount, what });
-        mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);
-        return null;
-      }
-    } else {
-      text = await invoke();
-    }
-    const outputTokens = estimateTokens(text);
-    if (outputTokens > OUTPUT_CAPS[cls]) {
-      // 输出超上限：无法硬截，按上界计费并显式记录（R-01）
-      mctx.parseErrors.push(`${what}: output ~${outputTokens} tokens exceeded class cap ${OUTPUT_CAPS[cls]}, billed at cap`);
-      mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens, cap: OUTPUT_CAPS[cls], what });
-    }
-    mctx.tokens.settle(res, inputTokens + outputTokens);
-    usage.outputTokens = outputTokens;
-    usage.settled = Math.min(inputTokens + outputTokens, res.amount);
-    usage.ok = true;
-    mctx.usage.push(usage);
-    mctx.audit.record('attempt_ok', { cls, provider: providerId, inputTokens, outputTokens, what });
-    return text;
+    return await withAbortSignal(signal, () => opts.scheduler
+      ? opts.scheduler.schedule(providerId, mctx.quotaOf?.(providerId), attempt, signal)
+      : attempt());
   } catch (err) {
-    if (err instanceof QuotaExceededError) {
-      // 共享配额账本拒绝：结算输入部分，显式记录（R-24）
-      mctx.tokens.settle(res, inputTokens);
-      usage.settled = inputTokens;
-      usage.note = `quota: ${(err as Error).message}`;
-      mctx.usage.push(usage);
-      mctx.audit.record('attempt_quota', { cls, provider: providerId, what, detail: (err as Error).message });
-      mctx.parseErrors.push(`${what}: quota exhausted for "${providerId}" (${(err as Error).message})`);
-      return null;
+    if (err instanceof BudgetExceeded) throw err;
+    if (deadline.signal.aborted) {
+      mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);
+    } else if (err instanceof QuotaExceededError) {
+      mctx.audit.record('attempt_quota', { cls, provider: providerId, what, detail: err.message });
+      mctx.parseErrors.push(`${what}: quota exhausted for "${providerId}" (${err.message})`);
+    } else {
+      mctx.parseErrors.push(`${what}: call failed (${((err as Error).message ?? 'unknown').slice(0, 200)})`);
     }
-    // 调用失败：结算输入部分（输出为 0）
-    mctx.tokens.settle(res, inputTokens);
-    usage.settled = inputTokens;
-    usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
-    mctx.usage.push(usage);
-    mctx.audit.record('attempt_failed', { cls, provider: providerId, what, detail: usage.note });
-    mctx.parseErrors.push(`${what}: call failed (${((err as Error).message ?? 'unknown').slice(0, 200)})`);
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

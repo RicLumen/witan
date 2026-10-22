@@ -1460,3 +1460,31 @@ describe('R3：四个 P1 的状态与终态回归', () => {
     expect(trace.some((c) => c.marker === 'phase-6-confirm')).toBe(false);
   });
 });
+
+describe('v2 owns runtime quotas', () => {
+  it.each([false, true])('enforces rpd=1 with shared group=%s without an injected scheduler', async (grouped) => {
+    const config = baseConfig();
+    for (const [id, participant] of Object.entries(config.participants)) {
+      participant.quota = { rpd: 1 };
+      if (grouped && id !== 'carol') participant.quota_group = 'shared-account';
+    }
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const result = await deliberateV2('topic', config, { createProvider: id => mocks[id] });
+    expect(result.status).toBe('blocked');
+    expect(mocks.carol.calls).toHaveLength(1);
+    expect(mocks.alice.calls.length + mocks.bob.calls.length).toBe(grouped ? 1 : 2);
+    for (const mock of Object.values(mocks)) expect(mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it('respects the injected scheduler call budget', async () => {
+    const mocks = stdMocks(stdProposals());
+    const scheduler = new QuotaScheduler(1);
+    await deliberateV2('topic', baseConfig(), { scheduler, createProvider: id => mocks[id] });
+    expect(scheduler.callsMade).toBe(1);
+    expect(Object.values(mocks).reduce((n, p) => n + p.calls.length, 0)).toBe(1);
+  });
+});

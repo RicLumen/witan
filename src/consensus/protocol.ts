@@ -91,7 +91,7 @@ export interface ConsensusOptions {
   createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
   embedding?: EmbeddingProvider;
   runId?: string;
-  /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；CLI 缺省自建。 */
+  /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
   scheduler?: QuotaScheduler;
   /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
   requestRiskDecisions?: (request: {
@@ -816,10 +816,12 @@ export async function deliberateV2(
     revise6Review: Math.max(c2.confirm_revote_max, 1),
   });
   const tokens = new TokenBudget(c2.budget_cap_tokens);
-  const quotaOf = (id: string): QuotaConfig | undefined => config.participants[id]?.quota;
+  const quotaOf = (id: string): QuotaConfig => ({
+    ...config.participants[id]?.quota, group: config.participants[id]?.quota_group,
+  });
   const ctx: Ctx = {
     emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
-    cfg: c2, topic, runId, scheduler: opts.scheduler, quotaOf,
+    cfg: c2, topic, runId, scheduler: opts.scheduler ?? new QuotaScheduler(), quotaOf,
     frozenE: [], admission: null, startedAt,
   };
   const call = (

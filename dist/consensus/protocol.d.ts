@@ -19,7 +19,7 @@ export interface ConsensusOptions {
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
     embedding?: EmbeddingProvider;
     runId?: string;
-    /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；CLI 缺省自建。 */
+    /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
     scheduler?: QuotaScheduler;
     /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
     requestRiskDecisions?: (request: {

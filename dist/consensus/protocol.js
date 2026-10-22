@@ -1,5 +1,6 @@
 import { resolveParticipants } from '../providers/factory.js';
 import { extractJsonBlock } from '../deliberation/output.js';
+import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
@@ -611,10 +612,12 @@ export async function deliberateV2(topic, config, opts = {}) {
         revise6Review: Math.max(c2.confirm_revote_max, 1),
     });
     const tokens = new TokenBudget(c2.budget_cap_tokens);
-    const quotaOf = (id) => config.participants[id]?.quota;
+    const quotaOf = (id) => ({
+        ...config.participants[id]?.quota, group: config.participants[id]?.quota_group,
+    });
     const ctx = {
         emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
-        cfg: c2, topic, runId, scheduler: opts.scheduler, quotaOf,
+        cfg: c2, topic, runId, scheduler: opts.scheduler ?? new QuotaScheduler(), quotaOf,
         frozenE: [], admission: null, startedAt,
     };
     const call = (cls, providerId, provider, prompt, what, extra = {}) => meteredCall(ctx, cls, providerId, provider, prompt, what, {
