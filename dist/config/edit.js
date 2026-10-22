@@ -13,7 +13,8 @@
  *   written; writes go through a temp file + atomic rename, so a failure
  *   or cancellation leaves the original file byte-identical.
  */
-import { readFileSync, writeFileSync, renameSync, existsSync, rmSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { readFileSync, writeFileSync, renameSync, existsSync, rmSync, statSync, chmodSync, openSync, closeSync } from 'node:fs';
 import { parse, parseDocument, stringify, isMap } from 'yaml';
 import { DEFAULT_CONFIG } from './types.js';
 import { expandEnv, validateConfig, defaultConfigPath } from './loader.js';
@@ -58,7 +59,7 @@ export function inheritConnection(source) {
 }
 const lineStart = (text, offset) => text.lastIndexOf('\n', offset - 1) + 1;
 const indentAt = (text, offset) => offset - lineStart(text, offset);
-const scalarText = (value) => stringify(value).replace(/\n$/, '');
+const scalarText = (value, flow = false) => flow ? JSON.stringify(value) : stringify(value).replace(/\n$/, '');
 function blockEntry(id, entry, indent) {
     const pad = ' '.repeat(indent);
     const body = stringify(entry).replace(/\n$/, '');
@@ -196,7 +197,7 @@ export function editConfigText(text, edits) {
                 if (fp) {
                     const [vs, ve] = rangeOf(fp.value);
                     // replaceEnd keeps a block scalar's terminating newline in place.
-                    splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: scalarText(value) });
+                    splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: scalarText(value, !!entryNode.flow) });
                 }
                 else {
                     missing.push([field, value]);
@@ -209,7 +210,7 @@ export function editConfigText(text, edits) {
                 const [, ve] = rangeOf(entryNode);
                 if (entryNode.flow) {
                     const ins = flowInsert(text, ve);
-                    const body = missing.map(([f, v]) => `${f}: ${scalarText(v)}`).join(', ');
+                    const body = missing.map(([f, v]) => `${f}: ${scalarText(v, true)}`).join(', ');
                     splices.push({ start: ins.pos, end: ins.pos, text: `${ins.needsComma ? ', ' : ''}${body}` });
                 }
                 else {
@@ -223,7 +224,7 @@ export function editConfigText(text, edits) {
             if (pm.flow) {
                 const [, ve] = rangeOf(pm);
                 const inner = newEntries
-                    .map(([id, e]) => `${scalarText(id)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
+                    .map(([id, e]) => `${scalarText(id, true)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
                     .join(', ');
                 const ins = flowInsert(text, ve);
                 splices.push({ start: ins.pos, end: ins.pos, text: ins.needsComma && pm.items.length > 0 ? `, ${inner}` : inner, ord: 1 });
@@ -305,6 +306,28 @@ export function editConfigText(text, edits) {
             out += '\n';
         out += appends.join('\n') + '\n';
     }
+    // Schema validation alone cannot detect a valid YAML splice changing meaning.
+    const expected = doc.toJS();
+    for (const [id, patch] of patches) {
+        for (const [field, value] of Object.entries(patch)) {
+            if (value === undefined)
+                continue;
+            if (value === null)
+                delete expected.participants[id][field];
+            else
+                expected.participants[id][field] = value;
+        }
+    }
+    if (newEntries.length > 0) {
+        expected.participants ??= {};
+        for (const [id, entry] of newEntries)
+            expected.participants[id] = entry;
+    }
+    if (edits.roles)
+        expected.roles = edits.roles;
+    if (!isDeepStrictEqual(parse(out), expected)) {
+        throw new Error('Config edit changed YAML semantics; refusing to write');
+    }
     return out;
 }
 /** Parse edited text the way loadConfig would and run full validation. */
@@ -319,19 +342,47 @@ export function validateEditedText(text) {
     const merged = { ...structuredClone(DEFAULT_CONFIG), ...expanded };
     validateConfig(merged);
 }
-/** Validate-then-atomically-write. On any failure the original is untouched. */
-export function writeConfigAtomic(path, newText) {
+/**
+ * Validate and check the base text before atomic replacement.
+ * baseText is null only when the file did not exist at the base read.
+ * On any failure the destination is untouched.
+ */
+export function writeConfigAtomic(path, newText, baseText) {
     validateEditedText(newText);
     const tmp = `${path}.tmp-${process.pid}`;
+    let created = false;
     try {
-        writeFileSync(tmp, newText, 'utf-8');
+        const fd = openSync(tmp, 'wx', 0o600);
+        created = true;
+        try {
+            writeFileSync(fd, newText, 'utf-8');
+        }
+        finally {
+            closeSync(fd);
+        }
+        let currentText = null;
+        let mode = 0o600;
+        try {
+            currentText = readFileSync(path, 'utf-8');
+            mode = statSync(path).mode & 0o7777;
+        }
+        catch (err) {
+            if (err.code !== 'ENOENT')
+                throw err;
+        }
+        if (currentText !== baseText) {
+            throw new Error(`Config conflict: ${path} changed since it was read. Reload the config and retry your changes.`);
+        }
+        chmodSync(tmp, mode);
         renameSync(tmp, path);
     }
     catch (err) {
-        try {
-            rmSync(tmp, { force: true });
+        if (created) {
+            try {
+                rmSync(tmp, { force: true });
+            }
+            catch { /* best effort */ }
         }
-        catch { /* best effort */ }
         throw err;
     }
 }

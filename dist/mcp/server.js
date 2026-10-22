@@ -16,6 +16,50 @@
 import { killAllCliChildren } from '../providers/cli/base.js';
 const PROTOCOL_VERSION = '2024-11-05';
 const SHUTDOWN_GRACE_MS = 8000;
+// Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
+export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
+/** Incremental newline framing; discard an oversized frame through its delimiter. */
+export class InputFrameParser {
+    onFrame;
+    onError;
+    buffer = '';
+    bytes = 0;
+    discarding = false;
+    get bufferedBytes() { return this.bytes; }
+    constructor(onFrame, onError) {
+        this.onFrame = onFrame;
+        this.onError = onError;
+    }
+    push(chunk) {
+        let start = 0;
+        while (start < chunk.length) {
+            const newline = chunk.indexOf('\n', start);
+            const end = newline < 0 ? chunk.length : newline;
+            const part = chunk.slice(start, end);
+            if (!this.discarding) {
+                const size = Buffer.byteLength(part, 'utf8');
+                if (this.bytes + size > MAX_INPUT_FRAME_BYTES) {
+                    this.buffer = '';
+                    this.bytes = 0;
+                    this.discarding = true;
+                    this.onError({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Input frame exceeds ${MAX_INPUT_FRAME_BYTES} bytes` } });
+                }
+                else {
+                    this.buffer += part;
+                    this.bytes += size;
+                }
+            }
+            if (newline < 0)
+                break;
+            if (!this.discarding)
+                this.onFrame(this.buffer.trim());
+            this.buffer = '';
+            this.bytes = 0;
+            this.discarding = false;
+            start = newline + 1;
+        }
+    }
+}
 /** Validate a parsed JSON value as a JSON-RPC request/notification (R04). Exported for testing. */
 export function asRequest(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -150,44 +194,39 @@ export async function runMcpServer(opts) {
                 replyError(req.id, -32601, `Method not found: ${req.method}`);
         }
     }
-    let buffer = '';
+    const parser = new InputFrameParser((line) => {
+        if (!line)
+            return;
+        let parsed;
+        try {
+            parsed = JSON.parse(line);
+        }
+        catch {
+            // -32700 Parse error, no id to reply to.
+            send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+            return;
+        }
+        const checked = asRequest(parsed);
+        if (!checked.ok) {
+            // -32600 Invalid Request. No usable id → null.
+            const rawId = parsed?.id;
+            const id = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId)) ? rawId : null;
+            replyError(id, -32600, `Invalid request: ${checked.error}`);
+            return;
+        }
+        const req = checked.req;
+        void handleRequest(req).catch((err) => {
+            log(`handler error: ${err.message}`);
+            // req is validated here, so req.id access is safe (R04).
+            if (req.id !== undefined && req.id !== null) {
+                replyError(req.id, -32603, `Internal error: ${err.message}`);
+            }
+        });
+    }, send);
     process.stdin.setEncoding('utf-8');
     const onData = (chunk) => {
-        if (shuttingDown)
-            return;
-        buffer += chunk;
-        let idx;
-        while ((idx = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, idx).trim();
-            buffer = buffer.slice(idx + 1);
-            if (!line)
-                continue;
-            let parsed;
-            try {
-                parsed = JSON.parse(line);
-            }
-            catch {
-                // -32700 Parse error, no id to reply to.
-                send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-                continue;
-            }
-            const checked = asRequest(parsed);
-            if (!checked.ok) {
-                // -32600 Invalid Request. No usable id → null.
-                const rawId = parsed?.id;
-                const id = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId)) ? rawId : null;
-                replyError(id, -32600, `Invalid request: ${checked.error}`);
-                continue;
-            }
-            const req = checked.req;
-            void handleRequest(req).catch((err) => {
-                log(`handler error: ${err.message}`);
-                // req is validated here, so req.id access is safe (R04).
-                if (req.id !== undefined && req.id !== null) {
-                    replyError(req.id, -32603, `Internal error: ${err.message}`);
-                }
-            });
-        }
+        if (!shuttingDown)
+            parser.push(chunk);
     };
     const onEnd = () => { void shutdown('stdin EOF'); };
     const onSigint = () => { void shutdown('SIGINT'); };

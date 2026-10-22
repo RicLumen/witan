@@ -58,6 +58,17 @@ ${blocks}
 }
 只输出 JSON 代码块，不要其他解释。`;
 }
+function ADVOCATE_OUTPUT_FORMAT(direction) {
+    return `要求：输出 JSON（放在 \`\`\`json 代码块中）——
+{
+  "direction": "${direction}",
+  "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"]}],
+  "risk_handling": [{"risk_id": "风险ID", "handling": "如何处理/缓解", "linked_actions": ["a-01"]}],
+  "new_risks": [{"text": "你在细化中发现的新风险", "severity": "blocker|major|minor"}]
+}
+行动 ID 在本方向内唯一（a-01, a-02…）。risk_handling 必须覆盖上方"已知风险"中的每一条
+阻断风险；new_risks 没有发现时给空数组（合法）。只输出 JSON 代码块。`;
+}
 /** Phase 4 主张者：产出行动草案。 */
 export function ADVOCATE_PROMPT(topic, direction, proposalText, risks) {
     return `[witan-v2:phase-4-advocate]
@@ -71,15 +82,7 @@ ${proposalText}
 已知风险（必须逐项给出处理意见）：
 ${risks}
 
-要求：输出 JSON（放在 \`\`\`json 代码块中）——
-{
-  "direction": "${direction}",
-  "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"]}],
-  "risk_handling": [{"risk_id": "风险ID", "handling": "如何处理/缓解", "linked_actions": ["a-01"]}],
-  "new_risks": [{"text": "你在细化中发现的新风险", "severity": "blocker|major|minor"}]
-}
-行动 ID 在本方向内唯一（a-01, a-02…）。risk_handling 必须覆盖上方"已知风险"中的每一条
-阻断风险；new_risks 没有发现时给空数组（合法）。只输出 JSON 代码块。`;
+${ADVOCATE_OUTPUT_FORMAT(direction)}`;
 }
 /** Phase 4 批评者：独立审查。 */
 export function CRITIC_PROMPT(topic, direction, draftActions, riskLedger, independent) {
@@ -107,17 +110,20 @@ ${riskLedger}
 只输出 JSON 代码块。`;
 }
 /** Phase 4 修正：主张者修订。 */
-export function FIX_PROMPT(topic, direction, criticVerdict) {
+export function FIX_PROMPT(topic, direction, criticVerdict, draftContent = '') {
     return `[witan-v2:phase-4-fix]
-你是某合议方向的主张者。批评者提出了以下未解决问题（这是唯一一次修正机会）：
+你是某合议方向的主张者。批评者提出了以下未解决问题（本轮修正机会）：
 
 议题：${topic}
 方向：${direction}
 批评意见：
 ${criticVerdict}
 
-要求：输出修订后的完整行动草案 JSON（同 advocate 格式，放在 \`\`\`json 代码块中）。
-只输出 JSON 代码块。`;
+当前方案与行动草案：
+${draftContent}
+
+请输出修订后的完整行动草案。
+${ADVOCATE_OUTPUT_FORMAT(direction)}`;
 }
 /** 有界风险处置：完整风险文本、共享约束与当前行动均为待评估材料。 */
 export function RISK_DISPOSITION_PROMPT(topic, material, risks, mayAccept) {
@@ -264,12 +270,18 @@ ${risks}
 只输出 JSON 代码块。`;
 }
 /** Phase 6 decider 授权（低于阈值时，整场最多 1 次）。 */
-export function AUTHORIZE_PROMPT(topic, packageHash, stats, dissent) {
+export function AUTHORIZE_PROMPT(topic, packageHash, stats, dissent, packageText = '', openRisks = '') {
     return `[witan-v2:phase-6-authorize]
 你是合议的判定人。最终确认未达到超级多数门槛，需要你明确表态。
 
 议题：${topic}
 最终行动包哈希：${packageHash}（授权绑定该哈希；授权后不得修改行动，任何修改都会使授权作废）
+最终行动包：
+${packageText}
+
+开放风险台账：
+${openRisks}
+
 确认统计：${stats}
 异议摘要：${dissent}
 

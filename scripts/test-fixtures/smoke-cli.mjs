@@ -58,7 +58,49 @@ if (isVersion) {
       process.stdout.write(reply(id, { tools: [
         { name: 'deliberate', inputSchema: { properties, required: ['question'] } },
         { name: 'deliberation_status', inputSchema: { properties: { job_id: {} } } },
+        { name: 'create_handoff', inputSchema: { properties: { job_id: {} } } },
+        { name: 'add_host_action', inputSchema: { properties: { handoff_id: {}, source_action_id: {}, source: {}, host: {} } } },
+        { name: 'report_disposition', inputSchema: { properties: { handoff_id: {} } } },
+        { name: 'report_receipt', inputSchema: { properties: { handoff_id: {} } } },
+        { name: 'handoff_status', inputSchema: { properties: { handoff_id: {} } } },
       ] }));
+    } else if (request.params?.name === 'create_handoff') {
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        handoff_id: 'h_fixture', digest: 'fixture-digest',
+        snapshot: { digest_version: 1, protocol: 'v1', native_status: 'partial', actions: [] }, actions: [],
+      }) }] }));
+    } else if (request.params?.name === 'add_host_action') {
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        action_key: 'h_fixture:host:smoke-action', source_action_id: 'smoke-action', host_added: true, source: { text: 'Smoke action' },
+      }) }] }));
+    } else if (request.params?.name === 'report_disposition') {
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({ seq: 2 }) }] }));
+    } else if (request.params?.name === 'report_receipt') {
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({ seq: 3 }) }] }));
+    } else if (request.params?.name === 'handoff_status') {
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        rollup: {
+          counts: { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1 },
+          per_action: [{ action_key: 'h_fixture:host:smoke-action', host_added: true, current_disposition: 'accepted', latest_outcome: 'succeeded', receipt_count: 1, reported: true }],
+        },
+      }) }] }));
+      // final-tail: the unterminated suffix must ride on the LAST
+      // response the smoke script reads, or later replies would
+      // terminate the line and mask the EOF fault.
+      if (mode === 'final-tail') process.stdout.write('UNTERMINATED TAIL');
+      // final-next-chunk: the delayed invalid line must likewise
+      // arrive only after the LAST response, so the scenario tests
+      // rejection of late output during final draining — a mid-flow
+      // injection could be masked or surfaced by later valid calls.
+      if (mode === 'final-next-chunk') {
+        tailPending = true;
+        setTimeout(() => {
+          process.stdout.write('INVALID AFTER FINAL\n', () => {
+            tailPending = false;
+            if (ended) process.exit(0);
+          });
+        }, 40);
+      }
     } else if (args?.job_id === 'nope' || !args?.question && !args?.job_id) {
       process.stdout.write(reply(id, { isError: true, content: [{ type: 'text', text: 'Unknown job_id / missing question' }] }));
     } else if (args?.question) {
@@ -70,18 +112,9 @@ if (isVersion) {
         parse_errors: ['ordinary mock output'], verification_status: 'failed' };
       const line = reply(id, { content: [{ type: 'text', text: JSON.stringify(final) }] });
       if (mode === 'final-same-chunk') process.stdout.write(line + 'INVALID AFTER FINAL\n');
-      else if (mode === 'final-tail') process.stdout.write(line + 'UNTERMINATED TAIL');
+      else if (mode === 'final-tail') process.stdout.write(line); // tail moved to the handoff_status reply (see above)
       else if (mode === 'final-unmatched') process.stdout.write(line + reply(999, {}));
-      else if (mode === 'final-next-chunk') {
-        tailPending = true;
-        process.stdout.write(line);
-        setTimeout(() => {
-          process.stdout.write('INVALID AFTER FINAL\n', () => {
-            tailPending = false;
-            if (ended) process.exit(0);
-          });
-        }, 40);
-      } else process.stdout.write(line);
+      else process.stdout.write(line); // final-next-chunk: delayed injection moved to the handoff_status reply (see above)
     }
   });
 }

@@ -3,7 +3,6 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -33,12 +32,13 @@ jobs:
         run: npm test -- --maxWorkers=2
       - name: Types
         run: npx tsc --noEmit
+      - name: Test types
+        run: npm run test:types
       - name: Build
         run: npm run build
-      - name: Verify tracked and new dist
-        run: |
-          git diff --exit-code -- dist/
-          test -z "$(git ls-files --others --exclude-standard -- dist/)"
+      - name: Verify complete dist tree
+        # A clean temporary build exposes stale tracked artifacts that tsc leaves behind.
+        run: bash scripts/check-dist.sh
       - name: CLI help
         run: |
           node dist/cli.js --help

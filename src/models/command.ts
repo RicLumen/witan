@@ -61,7 +61,11 @@ export function parseSelections(spec: string): Selection[] {
   for (const part of spec.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const [head, effort] = trimmed.split('@');
+    const segments = trimmed.split('@');
+    if (segments.length > 2 || (segments.length === 2 && !segments[1].trim())) {
+      throw new Error(`Invalid selection "${trimmed}": expected <source>/<model>[@<effort>]`);
+    }
+    const [head, effort] = segments;
     const slash = head.indexOf('/');
     if (slash <= 0 || slash === head.length - 1) {
       throw new Error(`Invalid selection "${trimmed}": expected <source>/<model>[@<effort>]`);
@@ -242,7 +246,7 @@ export async function runModelsCommand(
     validateConfig(rawFile.raw as unknown as WitanConfig);
     const plan = planInstantiation(rawFile, opts.preset, opts.as);
     const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
-    writeConfigAtomic(rawFile.path, newText);
+    writeConfigAtomic(rawFile.path, newText, rawFile.text);
     if (opts.json) {
       console.log(JSON.stringify({ created: plan.id, preset: plan.preset.id, participant: plan.entry }, null, 2));
     } else {
@@ -289,7 +293,7 @@ export async function runModelsCommand(
       patchParticipants: plan.patchParticipants,
       roles: plan.roles,
     });
-    writeConfigAtomic(rawFile.path, newText);
+    writeConfigAtomic(rawFile.path, newText, rawFile.text);
   }
 
   if (opts.json) {

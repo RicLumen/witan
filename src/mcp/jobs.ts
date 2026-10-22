@@ -171,7 +171,7 @@ export class JobManager {
     }
 
     const job: Job = {
-      id: `witan-${randomUUID().slice(0, 8)}`,
+      id: `witan-${randomUUID()}`,
       status: 'running',
       startedAt: new Date().toISOString(),
       progress: ['job created'],

@@ -16,14 +16,21 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const providerScopes = new AsyncLocalStorage<Set<AIProvider>>();
 
-/** Own resources even when a caller (including frozen v2) returns early. */
-export async function withProviderScope<T>(fn: () => Promise<T>): Promise<T> {
+/** Own resources across every exit. A nonthrowing cleanup reporter preserves the run's outcome. */
+export async function withProviderScope<T>(
+  fn: () => Promise<T>,
+  onDisposeError?: (error: AggregateError) => void,
+): Promise<T> {
   const providers = new Set<AIProvider>();
   return providerScopes.run(providers, async () => {
     try { return await fn(); } finally {
-      const cleanup = await Promise.allSettled([...providers].map((provider) => provider.dispose?.()));
+      const cleanup = await Promise.allSettled([...providers].map(async (provider) => provider.dispose?.()));
       const failed = cleanup.filter((entry) => entry.status === 'rejected');
-      if (failed.length) throw new AggregateError(failed.map((entry) => entry.reason), 'Provider resource cleanup failed');
+      if (failed.length) {
+        const error = new AggregateError(failed.map((entry) => entry.reason), 'Provider resource cleanup failed');
+        if (onDisposeError) onDisposeError(error);
+        else throw error;
+      }
     }
   });
 }

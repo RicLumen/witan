@@ -31,11 +31,14 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 原生 API/CLI 适配器与本地网关预设是不同工作。当前 OpenAI-compatible 支持自定义兼容端点，不等于已经提供网关发现或订阅中转的成套集成。v2 Spec 中旧的建议制/触发清单描述与当前产品方向的差异见其头部状态说明。
 
+## 已实现的产品工作（PR #6–#12）
+
+1. `witan models` 模型发现和多选参与者（PR #8，[使用指南](docs/guides/witan-models.md)）。
+2. Provider preset 目录，减少手写 endpoint/key/model 配置。
+3. **Host 行动交接与执行回执协议**：已实现决策包交接与 host 逐项处置/回执对账（[协议](docs/protocols/handoff-receipts.md)）。Witan 不执行；进程执行若未来需要，作为独立 opt-in 扩展另行立项。
+
 ## 尚未实现的产品工作
 
-1. ~~`witan models` 模型发现和多选参与者。~~ ✅ 已实现（PR #8，spec 见 [witan-models](docs/guides/witan-models.md)）。
-2. Provider preset 目录，减少手写 endpoint/key/model 配置。
-3. **Host 行动交接与执行回执协议**（2026-10-21 重定范围，原「Executor 进程运行器」）：witan 不执行——闭环 = 决策包交接 + host 逐项处置/回执对账（spec：[handoff-receipts](docs/protocols/handoff-receipts.md)）。进程执行若未来需要，作为独立 opt-in 扩展另行立项。
 4. 阶段状态机持久化和重启恢复。
 5. HIL 交接流程，处理 Host 到不了的软件或实体环境。
 6. 网关专用适配预设；在原生路径完善后再考虑。

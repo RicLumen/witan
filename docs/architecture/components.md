@@ -2,20 +2,20 @@
 type: architecture
 status: draft
 owner: RicLumen
-last_verified_at: 2026-10-19
-applies_to: P3-R2 based on main b85664e
+last_verified_at: 2026-10-22
+applies_to: implementation through PRs 6–12 and deep-review fixes
 ---
 
 # 组件与实现入口
 
 | 路径 | 当前职责 | 主要关系 |
 | --- | --- | --- |
-| [src/cli.ts](../../src/cli.ts) | `init`、`doctor`、`deliberate`、`mcp` 命令；协议选择和报告输出 | 加载配置，调用 v1/v2 或启动 MCP |
+| [src/cli.ts](../../src/cli.ts) | `init`、`doctor`、`models`、`deliberate`、`mcp` 命令；协议选择和报告输出 | 加载配置，调用 v1/v2 或启动 MCP |
 | [src/config/](../../src/config/) | YAML 加载、环境变量展开、角色与运行时参数校验 | v1 与 MCP 校验入口共享；v2 配置另由 consensus 类型模块校验 |
 | [src/providers/factory.ts](../../src/providers/factory.ts) | transport 构造、可用性解析、Provider 资源作用域 | 接受角色指定的 participant ID，不指定决策模型品牌 |
 | [src/providers/api/](../../src/providers/api/) | OpenAI chat-completions 兼容 API 与 Gemini 官方 SDK | 预检与生成分开；不向模型传 tools |
 | [src/providers/cli/](../../src/providers/cli/) | CLI 参数、输出解析、期限、进程树与自建目录释放 | 可用于诊断或适配器测试；当前不能通过无工具审议准入 |
-| [src/deliberation/](../../src/deliberation/) | 冻结维护的 Protocol v1：轮次、总结、核验、决策与解析 | 内含共享 QuotaScheduler/QuotaLedger，被 MCP 与 v2 可选调用 |
+| [src/deliberation/](../../src/deliberation/) | 冻结维护的 Protocol v1：轮次、总结、核验、决策与解析 | 内含共享 QuotaScheduler/QuotaLedger，MCP 注入共享账本；v2 未注入时由引擎自建调度器 |
 | [src/consensus/](../../src/consensus/) | Protocol v2 六阶段、计票、风险、确认、预算与审计 | `protocol.ts` 编排，`host.ts` 计算，`prompts.ts` 构造材料，`types.ts` 定义结构 |
 | [src/consensus/embedding.ts](../../src/consensus/embedding.ts) | 可插拔 embedding 接口和测试替身 | 默认 `NullEmbeddingProvider` 返回 null，保守不合并 |
 | [src/mcp/server.ts](../../src/mcp/server.ts) | 换行 JSON-RPC、MCP 工具分发和关闭 | 当前为手写 tools-only stdio 实现，不是 HTTP 服务 |
@@ -27,6 +27,6 @@ applies_to: P3-R2 based on main b85664e
 
 `src/**/*.test.ts` 与根目录隐藏的 `.review-slice12-r2.test.ts` 都参与当前 Vitest 收集；隐藏文件没有在本轮搬迁。现有测试与历史探针的证据层级见[测试指南](../development/testing.md)。
 
-当前没有实现模型发现、多选参与者 UI、Provider preset 目录、Executor、阶段持久化、HIL 流程或网关专用预设。不能根据接口注释、依赖包存在或 ROADMAP 条目推断它们已完成。
+Provider preset 目录、`witan models` 模型发现/多选参与者和 Host 行动交接与执行回执对账已实现（PR #6–#12；入口为 `src/models/`、`src/handoff/`）。当前没有实现通用 Executor、阶段持久化、HIL 流程或网关专用预设。不能根据接口注释、依赖包存在或 ROADMAP 条目推断它们已完成。
 
 返回[架构总览](overview.md)或[文档导航](../README.md)。

@@ -31,5 +31,9 @@ export interface ConfigEdits {
 export declare function editConfigText(text: string, edits: ConfigEdits): string;
 /** Parse edited text the way loadConfig would and run full validation. */
 export declare function validateEditedText(text: string): void;
-/** Validate-then-atomically-write. On any failure the original is untouched. */
-export declare function writeConfigAtomic(path: string, newText: string): void;
+/**
+ * Validate and check the base text before atomic replacement.
+ * baseText is null only when the file did not exist at the base read.
+ * On any failure the destination is untouched.
+ */
+export declare function writeConfigAtomic(path: string, newText: string, baseText: string | null): void;

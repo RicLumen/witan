@@ -10,6 +10,21 @@ import OpenAI from 'openai';
 import { createProvider } from '../providers/factory.js';
 import { catalogModelsForTransport, lookupCatalog } from './catalog.js';
 const TIMEOUT_MS = 15000;
+/** Redact before truncating so a key crossing the length limit cannot leak. */
+function safeDetail(detail, profile) {
+    if (detail === undefined)
+        return undefined;
+    let redacted = detail;
+    if (profile.apiKey) {
+        for (const credential of [profile.apiKey, encodeURIComponent(profile.apiKey)]) {
+            redacted = redacted.split(credential).join('[REDACTED]');
+        }
+    }
+    return redacted
+        .replace(/(\bBearer\s+)[^\s"'<>;,]+/gi, '$1[REDACTED]')
+        .replace(/(\b(?:api[_-]?key|key|access_token|token)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,}"']+)/gi, '$1[REDACTED]')
+        .slice(0, 200);
+}
 export const defaultListers = {
     async openaiCompatible(profile) {
         if (!profile.apiKey)
@@ -22,7 +37,7 @@ export const defaultListers = {
         }
         catch (err) {
             const status = err.status;
-            const msg = (err.message ?? '').slice(0, 200);
+            const msg = safeDetail(err.message ?? '', profile);
             if (status === 401)
                 return { status: 'no_auth', detail: msg };
             if (status === 403 || status === 404 || status === 405) {
@@ -85,7 +100,7 @@ export const defaultListers = {
             };
         }
         catch (err) {
-            return { status: 'error', detail: err.message?.slice(0, 200) };
+            return { status: 'error', detail: safeDetail(err.message, profile) };
         }
     },
     async cliStatus(profile) {
@@ -146,7 +161,7 @@ export async function discoverSource(profile, listers = defaultListers) {
         case 'openai-compatible': {
             const r = await listers.openaiCompatible(profile);
             if (r.status === 'ok') {
-                return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+                return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
             }
             if (r.status === 'enumeration_unavailable') {
                 // Fall back to catalog-known models, clearly marked unverified.
@@ -154,27 +169,27 @@ export async function discoverSource(profile, listers = defaultListers) {
                 return {
                     ...base,
                     status: 'enumeration_unavailable',
-                    detail: r.detail,
+                    detail: safeDetail(r.detail, profile),
                     models: annotate(profile.id, profile.transport, known, false),
                 };
             }
-            return { ...base, status: r.status, detail: r.detail, models: [] };
+            return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
         }
         case 'gemini-api': {
             const r = await listers.gemini(profile);
             if (r.status === 'ok') {
-                return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+                return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
             }
             if (r.status === 'enumeration_unavailable') {
                 const known = catalogModelsForTransport(profile.transport);
                 return {
                     ...base,
                     status: 'enumeration_unavailable',
-                    detail: r.detail,
+                    detail: safeDetail(r.detail, profile),
                     models: annotate(profile.id, profile.transport, known, false),
                 };
             }
-            return { ...base, status: r.status, detail: r.detail, models: [] };
+            return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
         }
         case 'codex-cli':
         case 'claude-code': {
@@ -187,12 +202,12 @@ export async function discoverSource(profile, listers = defaultListers) {
                 const s = await listers.cliStatus(profile);
                 if (!s.available) {
                     status = 'error';
-                    detail = s.detail ?? s.reason ?? 'CLI unavailable';
+                    detail = safeDetail(s.detail ?? s.reason ?? 'CLI unavailable', profile);
                 }
             }
             catch (err) {
                 status = 'error';
-                detail = err.message?.slice(0, 200);
+                detail = safeDetail(err.message, profile);
             }
             return { ...base, status, detail, models: annotate(profile.id, profile.transport, known, false) };
         }
@@ -205,8 +220,15 @@ export async function discoverSource(profile, listers = defaultListers) {
 /** Discover all sources; per-source failures never abort the whole run. */
 export async function discoverAll(config, listers = defaultListers) {
     const results = [];
-    for (const profile of deriveSources(config)) {
+    for (const [id, participant] of Object.entries(config.participants)) {
+        // Derivation belongs inside the isolation boundary too: YAML may contain nulls.
+        let profile = { id, transport: 'unknown', freeTier: 'unknown' };
         try {
+            if (!participant || typeof participant !== 'object' || Array.isArray(participant) ||
+                typeof participant.transport !== 'string') {
+                throw new Error(`Invalid participant "${id}": expected an object with a transport string`);
+            }
+            [profile] = deriveSources({ ...config, participants: { [id]: participant } });
             results.push(await discoverSource(profile, listers));
         }
         catch (err) {
@@ -214,7 +236,7 @@ export async function discoverAll(config, listers = defaultListers) {
                 source: profile.id,
                 transport: profile.transport,
                 status: 'error',
-                detail: err.message?.slice(0, 200),
+                detail: safeDetail(err.message, profile),
                 admitted: false,
                 freeTier: profile.freeTier,
                 models: [],
