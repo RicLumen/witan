@@ -52,8 +52,9 @@ function launch(mode?: string) {
     process.execPath, '--import', 'tsx', ...args], {
     // WITAN_STATE_DIR: the real CLI (mcp mode) does durable startup and
     // persists jobs/quota — never let a test child loose on the user's
-    // default state dir.
-    env: { ...process.env, TMPDIR: directory, WITAN_STATE_DIR: join(directory, 'state'), WITAN_CLI_TEST_MODE: mode ?? 'reply', WITAN_CLI_TEST_LOG: logFile, WITAN_MCP_TEST_PID: pidFile },
+    // default state dir. WITAN_STATE_VOLATILE is pinned off so an ambient
+    // opt-in cannot silently bypass the durable path under test.
+    env: { ...process.env, TMPDIR: directory, WITAN_STATE_DIR: join(directory, 'state'), WITAN_STATE_VOLATILE: '0', WITAN_CLI_TEST_MODE: mode ?? 'reply', WITAN_CLI_TEST_LOG: logFile, WITAN_MCP_TEST_PID: pidFile },
     stdio: ['pipe', 'ignore', 'pipe'],
   });
   child.stderr!.resume(); child.stdin!.on('error', () => {});
@@ -169,8 +170,10 @@ it('R15 CLI rejects numeric prefixes and enforces the round boundary', async () 
       const child = spawn(process.execPath, ['--import', 'tsx', resolve('src/cli.ts'), 'deliberate', 'q', '-c', file, '--rounds', rounds, '-o', output],
         // The deliberate CLI holds the state lock and charges the durable
         // quota ledger: point it at the per-test state dir, never the
-        // user's default one.
-        { stdio: ['ignore', fd, fd], env: { ...process.env, WITAN_STATE_DIR: join(directory, 'state') } });
+        // user's default one, and pin the volatile opt-in off so the
+        // durable path (and the quota.json assertion below) cannot be
+        // silently bypassed by the ambient environment.
+        { stdio: ['ignore', fd, fd], env: { ...process.env, WITAN_STATE_DIR: join(directory, 'state'), WITAN_STATE_VOLATILE: '0' } });
       const code = await bounded(new Promise<number | null>((resolve, reject) => { child.on('error', reject); child.on('close', resolve); }));
       if (rounds === '2') {
         expect(code).toBe(0); expect(JSON.parse(read(output)).rounds).toHaveLength(2);
