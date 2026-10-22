@@ -353,32 +353,48 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
     await expect(ledger.acquire('k', { rpd: 1 })).rejects.toBeInstanceOf(QuotaExceededError);
   });
 
-  it('round-3 P2: only the outer teardown dispose fails — the post-settlement transition is persisted', async () => {
+  it('round-4: only the outer teardown dispose fails — the post-settlement transition is persisted', async () => {
     const path = join(dir, 'jobs.json');
     // Isolate the exact regression path: the protocol-internal dispose
-    // (first call) succeeds so run() settles completed and persists;
-    // the outer withProviderScope() teardown dispose (second call)
-    // throws afterwards. The failed transition must be persisted too,
-    // or memory and disk disagree after a restart. (An
-    // all-disposes-throw mock fails inside run() instead and cannot
-    // isolate this path — round-3 P2.)
+    // (first call per instance) succeeds so run() settles to its normal
+    // terminal state and persists; the outer withProviderScope() teardown
+    // dispose (second call per instance) throws afterwards. The failed
+    // transition must be persisted too, or memory and disk disagree
+    // after a restart. (An all-disposes-throw mock fails inside run()
+    // instead and cannot isolate this path — round-3 P2.)
     const proto = MockProvider.prototype as unknown as { dispose?: () => Promise<void> };
     const orig = proto.dispose;
-    let calls = 0;
-    proto.dispose = async () => {
-      calls += 1;
-      if (calls >= 2) throw new Error('cleanup boom (injected)');
+    const disposeCounts = new Map<unknown, number>();
+    proto.dispose = async function (this: unknown): Promise<void> {
+      const n = (disposeCounts.get(this) ?? 0) + 1;
+      disposeCounts.set(this, n);
+      if (n >= 2) throw new Error('cleanup boom (injected)');
     };
     try {
-      const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path) });
+      const jobStore = new FileJobStore(path);
+      // Spy the durable write order: settlement must hit disk with the
+      // normal terminal state BEFORE the outer catch overwrites it.
+      const written: string[] = [];
+      const origSave = jobStore.save.bind(jobStore);
+      jobStore.save = (jobs: Job[]) => {
+        written.push(...jobs.map((j) => j.status));
+        origSave(jobs);
+      };
+      const manager = new JobManager(mockConfig, { jobStore });
       const started = manager.start({ question: 'dispose fails' });
-      // run() settles completed first; the outer teardown then flips the
-      // job to failed — wait for that transition explicitly rather than
-      // for the first terminal state.
+      // run() settles to its normal terminal state first (partial for
+      // this mock config); the outer teardown then flips the job to
+      // failed — wait for that transition explicitly rather than for the
+      // first terminal state.
       const failed = await waitForStatus(manager, started.id, 'failed');
-      expect(calls).toBe(2);
+      expect(disposeCounts.size).toBe(1);
+      expect([...disposeCounts.values()]).toEqual([2]);
       expect(failed.error).toMatch(/cleanup failed/i);
-      // …and it is on disk: no sleep, the outer catch persists synchronously.
+      // The settlement persist wrote the normal terminal state, then the
+      // outer catch persisted the failed transition — in that order.
+      expect(written).toEqual(['partial', 'failed']);
+      // …and the failed transition is on disk: no sleep, the outer catch
+      // persists synchronously.
       const onDisk = new FileJobStore(path).load();
       expect(onDisk.map((j) => j.id)).toContain(started.id);
       expect(onDisk.find((j) => j.id === started.id)?.status).toBe('failed');
@@ -704,6 +720,23 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
       },
     } as unknown as HandoffEvent;
     expect(() => HandoffStore.fromEvents([created, noSource])).toThrow(/source must be an object/);
+
+    // Round-4 P2: a source that parses from JSON but is not a JSON value
+    // ({"n":1e400} -> Infinity) is rejected by the live path and must be
+    // rejected by replay too — otherwise the restored state holds a value
+    // the live store could never have written.
+    const nonJsonSource = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'host_action_added',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        action: {
+          action_key: `${handoff.handoff_id}:host:extra`, source_action_id: 'extra',
+          host_added: true, source: { n: Infinity }, added_by: 'codex', added_seq: 1,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([created, nonJsonSource]))
+      .toThrow(/non-finite numbers are not JSON values/);
 
     // Dispositions: blank host/at, empty disposition_id, and a
     // disposition whose own handoff_id disagrees with the envelope.

@@ -203,8 +203,13 @@ function validateReplayHostAction(action: Record<string, unknown>): void {
   reqString(tool, action, 'action_key');
   reqString(tool, action, 'source_action_id');
   reqString(tool, action, 'added_by');
-  // The live path always stores the host action's content object.
+  // The live path always stores the host action's content object, and
+  // rejects non-JSON content recursively (assertJsonValue) — e.g. a
+  // {"n":1e400} parsed to Infinity. Replay enforces the same, otherwise
+  // a tampered history could smuggle in values the live store could
+  // never have written (round-4 P2).
   if (!isPlainObject(action.source)) throw new Error(`${tool}: source must be an object`);
+  assertJsonValue(action.source, 'source');
 }
 
 function validateReplayDisposition(d: Record<string, unknown>): void {
