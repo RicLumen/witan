@@ -421,10 +421,12 @@ export class HandoffStore {
   private replay(events: HandoffEvent[]): void {
     const invalid = (ev: HandoffEvent, why: string): Error =>
       new Error(`handoffs.jsonl: invalid history at seq_global ${ev.seq_global}: ${why}; refusing to start — the file was not modified`);
+    const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v);
+    const isNonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
     let lastGlobal = 0;
     for (const ev of events) {
-      if (typeof ev.seq_global !== 'number' || ev.seq_global <= lastGlobal) {
-        throw invalid(ev, 'seq_global is not strictly increasing');
+      if (!isInt(ev.seq_global) || ev.seq_global <= lastGlobal) {
+        throw invalid(ev, 'seq_global is not a strictly increasing integer');
       }
       lastGlobal = ev.seq_global;
       switch (ev.kind) {
@@ -466,6 +468,20 @@ export class HandoffStore {
               throw invalid(ev, `handoff_created native action ${a.action_key} differs from the frozen snapshot`);
             }
           }
+          // P2-1 (re-review): the native action set must cover the
+          // frozen snapshot exactly — deleting every native action
+          // while keeping the snapshot/digest was previously accepted.
+          const snapIds = h.snapshot.actions
+            .filter((s) => isPlainObject(s) && typeof (s as Record<string, unknown>).id === 'string')
+            .map((s) => (s as Record<string, unknown>).id as string)
+            .sort();
+          const nativeIds = h.actions
+            .filter((a) => a.host_added === false)
+            .map((a) => a.source_action_id)
+            .sort();
+          if (snapIds.length !== nativeIds.length || !snapIds.every((id, i) => id === nativeIds[i])) {
+            throw invalid(ev, 'handoff_created native actions do not exactly cover the frozen snapshot actions');
+          }
           const restored = clone(h);
           this.byId.set(restored.handoff_id, restored);
           this.byJob.set(restored.job_id, restored.handoff_id);
@@ -489,8 +505,8 @@ export class HandoffStore {
           if (h.actions.some((a) => a.action_key === action.action_key)) {
             throw invalid(ev, `duplicate action_key ${action.action_key}`);
           }
-          if (typeof action.added_seq !== 'number' || action.added_seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
-            throw invalid(ev, 'host action added_seq is not increasing');
+          if (!isInt(action.added_seq) || (action.added_seq as number) <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+            throw invalid(ev, 'host action added_seq is not an increasing integer');
           }
           h.actions.push(clone(action) as HandoffAction);
           this.lastSeq.set(h.handoff_id, action.added_seq);
@@ -515,8 +531,8 @@ export class HandoffStore {
           if (h.dispositions.some((d) => d.disposition_id === disposition.disposition_id)) {
             throw invalid(ev, `duplicate disposition_id ${disposition.disposition_id}`);
           }
-          if (typeof disposition.seq !== 'number' || disposition.seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
-            throw invalid(ev, 'disposition seq is not increasing');
+          if (!isInt(disposition.seq) || (disposition.seq as number) <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+            throw invalid(ev, 'disposition seq is not an increasing integer');
           }
           h.dispositions.push(clone(disposition) as StoredDisposition);
           this.lastSeq.set(h.handoff_id, disposition.seq);
@@ -537,9 +553,15 @@ export class HandoffStore {
               typeof receipt.at !== 'string' || !receipt.at) {
             throw invalid(ev, 'receipt_recorded payload is missing attempt_id/host/at');
           }
+          // P2-1 (re-review): the receipt's own handoff_id must match the
+          // event payload's — a receipt filed under the wrong handoff
+          // was previously accepted.
+          if (receipt.handoff_id !== handoff_id) {
+            throw invalid(ev, 'receipt_recorded receipt handoff_id does not match the event payload');
+          }
           if (!Array.isArray(receipt.evidence) || !receipt.evidence.every(
-            (e) => isPlainObject(e) && typeof (e as Record<string, unknown>).kind === 'string' &&
-              typeof (e as Record<string, unknown>).ref === 'string')) {
+            (e) => isPlainObject(e) && isNonBlank((e as Record<string, unknown>).kind) &&
+              isNonBlank((e as Record<string, unknown>).ref))) {
             throw invalid(ev, 'receipt_recorded payload has a malformed evidence array');
           }
           if (!h.actions.some((a) => a.action_key === receipt.action_key)) {
@@ -554,8 +576,8 @@ export class HandoffStore {
           if (receipt.package_digest !== undefined && receipt.package_digest !== h.digest) {
             throw invalid(ev, 'receipt package_digest does not match the handoff digest');
           }
-          if (typeof receipt.seq !== 'number' || receipt.seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
-            throw invalid(ev, 'receipt seq is not increasing');
+          if (!isInt(receipt.seq) || (receipt.seq as number) <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+            throw invalid(ev, 'receipt seq is not an increasing integer');
           }
           h.receipts.push(clone(receipt) as StoredReceipt);
           this.lastSeq.set(h.handoff_id, receipt.seq);

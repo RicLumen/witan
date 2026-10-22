@@ -273,6 +273,13 @@ export class JobManager {
       job.status = 'failed';
       job.error = (err as Error).message;
       job.finishedAt = new Date().toISOString();
+      // New P1 (re-review): the outer layer (e.g. provider-scope
+      // cleanup throwing after run() settled) can still flip the
+      // terminal state AFTER run()'s settlement persist. Persist the
+      // outer transition too — otherwise memory and disk disagree
+      // after a restart. persistFinished() honors the shutdown
+      // write-disable flag, so the P1-2 guarantee still holds.
+      if (TERMINAL.has(job.status)) this.persistFinished();
     }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
     return job;
   }

@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JobManager, jobToResult, type Job } from '../mcp/jobs.js';
+import { toolErrorPayload } from '../mcp/server.js';
 import { MockProvider } from '../providers/mock.js';
 import { buildHandoffTools } from '../handoff/tools.js';
 import { QuotaLedger, QuotaExceededError, type QuotaPersistence } from '../deliberation/scheduler.js';
@@ -116,6 +117,45 @@ describe('state lock', () => {
     const again = StateLock.acquire(dir);
     again.release();
   });
+
+  it('P2-6: a lock held by another OS process blocks acquire; it is usable after that process dies', async () => {
+    // Genuine cross-process competition: a child acquires the lock and
+    // holds it; this process must be refused with the holder's pid.
+    const { spawn } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+    const script = join(dir, 'lock-holder.mts');
+    writeFileSync(script, `
+      import { StateLock } from ${JSON.stringify(join(repoRoot, 'src/persistence/state-dir.ts'))};
+      StateLock.acquire(${JSON.stringify(dir)});
+      console.log('holding ' + process.pid);
+      setInterval(() => {}, 1000);
+    `);
+    const child = spawn(process.execPath, ['--import', 'tsx', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      let out = '';
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('lock holder never started')), 15000);
+        child.stdout!.on('data', (d) => {
+          out += String(d);
+          if (out.includes('holding')) { clearTimeout(timer); resolve(); }
+        });
+        child.on('error', reject);
+      });
+      expect(() => StateLock.acquire(dir)).toThrow(/locked by pid \d+/);
+    } finally {
+      // The holder dies without releasing: the operator removes the
+      // stale lock after confirming the process is gone (the
+      // documented recovery path), then the lock is usable here.
+      child.kill('SIGKILL');
+      await new Promise((r) => child.on('close', r));
+      rmSync(join(dir, 'lock'), { force: true });
+    }
+    // After stale-lock removal the lock is usable here.
+    const lock = StateLock.acquire(dir);
+    lock.release();
+    expect(existsSync(join(dir, 'lock'))).toBe(false);
+  }, 30000);
 });
 
 describe('quota persistence (acceptance 3)', () => {
@@ -302,6 +342,34 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
     expect(existsSync(qpath)).toBe(false);
     await expect(ledger.acquire('k', { rpd: 1 })).rejects.toBeInstanceOf(QuotaExceededError);
   });
+
+  it('new P1 (re-review): a provider-scope cleanup failure after settlement is persisted as failed', async () => {
+    const path = join(dir, 'jobs.json');
+    // The outer withProviderScope() teardown throws AFTER run() has
+    // settled and persisted — the failed transition must be persisted
+    // too, or memory and disk disagree after a restart.
+    const proto = MockProvider.prototype as unknown as { dispose?: () => Promise<void> };
+    const orig = proto.dispose;
+    proto.dispose = async () => { throw new Error('cleanup boom (injected)'); };
+    try {
+      const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path) });
+      const started = manager.start({ question: 'dispose fails' });
+      const finished = await waitTerminal(manager, started.id);
+      // The outer transition flips the settled state to failed…
+      expect(finished.status).toBe('failed');
+      expect(finished.error).toMatch(/cleanup failed/i);
+      // …and it is on disk: no sleep, the outer catch persists synchronously.
+      const onDisk = new FileJobStore(path).load();
+      expect(onDisk.map((j) => j.id)).toContain(started.id);
+      expect(onDisk.find((j) => j.id === started.id)?.status).toBe('failed');
+      // A restart observes the same failed result.
+      const second = new JobManager(mockConfig, { jobStore: new FileJobStore(path) });
+      expect(jobToResult(second.get(started.id)!)).toEqual(jobToResult(finished));
+    } finally {
+      if (orig === undefined) delete proto.dispose;
+      else proto.dispose = orig;
+    }
+  });
 });
 
 function wiredHandoffStore(path: string, health = new PersistenceHealth('durable')) {
@@ -429,7 +497,7 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
 
     // seq_global not increasing.
     const dupeSeq = structuredClone(created) as HandoffEvent;
-    expect(() => HandoffStore.fromEvents([created, dupeSeq])).toThrow(/not strictly increasing/);
+    expect(() => HandoffStore.fromEvents([created, dupeSeq])).toThrow(/strictly increasing integer/);
 
     // Tampered snapshot: digest no longer matches.
     const tampered = structuredClone(created) as HandoffEvent;
@@ -523,6 +591,44 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
     expect(() => HandoffStore.fromEvents([created, thinHost])).toThrow(/missing source_action_id\/added_by/);
   });
 
+  it('re-review P2-1: replay rejects cross-handoff refs, non-integer seqs, blank evidence, and dropped native actions', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const { committed } = HandoffLog.open(path);
+    const created = committed.events[0];
+    const key = handoff.actions[0].action_key;
+    const goodReceipt = (over: Record<string, unknown>) => ({
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'r1', action_key: key,
+          attempt_id: 'a1', host: 'codex', at: '2026-10-22T02:00:00.000Z',
+          outcome: 'succeeded', evidence: [{ kind: 'log', ref: 'x' }], seq: 1,
+          ...over,
+        },
+      },
+    } as unknown as HandoffEvent);
+
+    // Receipt filed under the wrong handoff.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ handoff_id: 'h_other' })]))
+      .toThrow(/does not match the event payload/);
+    // Non-integer seq.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ seq: 1.5 })]))
+      .toThrow(/not an increasing integer/);
+    // Blank evidence kind/ref.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ evidence: [{ kind: ' ', ref: 'x' }] })]))
+      .toThrow(/malformed evidence/);
+    // All native actions deleted while the snapshot/digest is intact.
+    const dropped = structuredClone(created) as HandoffEvent;
+    if (dropped.kind === 'handoff_created') {
+      (dropped.payload.handoff as unknown as Record<string, unknown>).actions = [];
+    }
+    expect(() => HandoffStore.fromEvents([dropped])).toThrow(/do not exactly cover/);
+  });
+
   it('the cap blocks only genuinely new handoffs; existing ones stay usable', () => {
     const path = join(dir, 'handoffs.jsonl');
     const { log, committed } = HandoffLog.open(path);
@@ -595,22 +701,40 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
     expect(() => durable.assertWritable('anything')).toThrow(/restart to reconcile/);
   });
 
-  it('P2-4: handoff tool errors carry the persistence annotation', async () => {
+  it('P2-4: MCP error responses carry the persistence annotation at the unified layer', async () => {
     const path = join(dir, 'handoffs.jsonl');
     const health = new PersistenceHealth('durable');
     const { store } = wiredHandoffStore(path, health);
     const tools = buildHandoffTools(store, () => undefined, { persistenceAnnotation: () => health.annotation() });
     const byName = new Map(tools.map((t) => [t.definition.name, t.handler]));
-    // Validation failure in durable mode: no annotation (healthy is silent).
-    await expect(byName.get('handoff_status')!({ handoff_id: '' })).rejects.toThrow();
-    // Failed mode: the error carries persistence:"failed".
+    // A failing handoff handler throws; the unified response layer
+    // (toolErrorPayload, wired with the server's health) annotates it.
+    // Healthy durable mode stays silent.
+    try {
+      await byName.get('handoff_status')!({ handoff_id: '' });
+      expect.unreachable();
+    } catch (err) {
+      expect(toolErrorPayload(err, () => health.annotation())).toEqual({
+        error: expect.any(String),
+      });
+    }
+    // Failed mode: every tool error carries persistence:"failed" —
+    // including the deliberate/deliberation_status handlers that never
+    // touch the error object themselves.
     health.fail('test', new Error('disk gone'));
     try {
       await byName.get('handoff_status')!({ handoff_id: 'h_x' });
       expect.unreachable();
     } catch (err) {
-      expect((err as { persistence?: string }).persistence).toBe('failed');
+      expect(toolErrorPayload(err, () => health.annotation())).toEqual({
+        error: expect.any(String),
+        persistence: 'failed',
+      });
     }
+    expect(toolErrorPayload(new Error('x'), () => 'volatile' as const)).toEqual({
+      error: 'x',
+      persistence: 'volatile',
+    });
   });
 
   it('P2-5: state dirs are created 0700 and pre-existing loose dirs are tightened or refused', () => {
@@ -653,27 +777,40 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
     expect(existsSync(join(dir, 'never-created'))).toBe(false);
   });
 
-  it('a failed handoff append halts mutations; the committed prefix still replays cleanly', () => {
-    // Fault injection without mocks: the append itself throws (as a
-    // torn write / EISDIR would), so emit() marks health failed.
+  it('a torn append followed by a failed write halts; restart truncates the torn tail', () => {
+    // Fault injection with a real torn half-line: the append writes
+    // partial bytes (no newline, as a crash mid-append would) and then
+    // fails. The mutation must halt, and a restart must truncate the
+    // torn tail so the failed event never exists in half form.
+    const path = join(dir, 'handoffs.jsonl');
     const health = new PersistenceHealth('durable');
     const store = new HandoffStore({
       health,
-      appendEvent: () => { throw new Error('EISDIR: illegal operation on a directory (injected)'); },
+      appendEvent: (ev) => {
+        appendFileSync(path, JSON.stringify(ev).slice(0, 10)); // torn, unterminated
+        throw new Error('disk full mid-append (injected)');
+      },
     });
     const jobs = new Map([['job-v1', v1Job('job-v1')]]);
     expect(() => store.createHandoff((id) => jobs.get(id), 'job-v1')).toThrow(PersistenceError);
     expect(health.mode).toBe('failed');
     expect(store.handoffCount).toBe(0); // memory untouched by the failed mutation
     expect(() => store.createHandoff((id) => jobs.get(id), 'job-v1')).toThrow(/restart to reconcile/);
-    // The committed prefix (empty here) still replays cleanly.
-    expect(HandoffStore.fromEvents([]).handoffCount).toBe(0);
+    // Restart: the torn tail is repaired, and the failed event is not
+    // half-present — zero committed events, torn bytes were truncated.
+    const { committed } = HandoffLog.open(path);
+    expect(committed.events).toHaveLength(0);
+    expect(committed.tornBytes).toBeGreaterThan(0);
+    expect(HandoffStore.fromEvents(committed.events).handoffCount).toBe(0);
+    expect(readFileSync(path, 'utf8')).toBe('');
   });
 
   it('P2-6: kill -9 mid-run never corrupts state; restart recovers after stale-lock removal', async () => {
-    // Genuine crash test: a child holds the lock and runs a job; we
-    // SIGKILL it, then restart. jobs.json must be valid-or-absent and
-    // openDurableState() must succeed — no torn state is servable.
+    // Genuine crash test with a deterministic kill window: the child
+    // freezes its event loop right after start(), so the job can never
+    // settle — SIGKILL is guaranteed to land while it is running.
+    // After restart the job must be absent (never persisted) and the
+    // state must open cleanly.
     const { spawn } = await import('node:child_process');
     const { fileURLToPath } = await import('node:url');
     const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
@@ -690,35 +827,39 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
       }), { jobStore: state.jobStore, health: state.health });
       const job = manager.start({ question: 'crash me' });
       console.log('ready ' + job.id);
-      setInterval(() => {}, 1000);
+      // Freeze: the job stays running, nothing can settle or persist.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
     `);
     const child = spawn(process.execPath, ['--import', 'tsx', script], {
       env: { ...process.env, WITAN_STATE_DIR: dir },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let out = '';
+    let jobId = '';
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('crash child never became ready')), 15000);
+      const timer = setTimeout(() => reject(new Error('crash child never became ready')), 20000);
+      let out = '';
       child.stdout!.on('data', (d) => {
         out += String(d);
-        if (out.includes('ready')) { clearTimeout(timer); resolve(); }
+        const m = out.match(/ready (\S+)/);
+        if (m) { jobId = m[1]; clearTimeout(timer); resolve(); }
       });
       child.on('error', reject);
     });
+    expect(jobId).toMatch(/^witan-/);
     child.kill('SIGKILL');
     await new Promise((r) => child.on('close', r));
     // The dead child left a stale lock: the operator removes it after
-    // confirming the process is gone, then restart must succeed.
+    // confirming the process is gone, then restart must succeed with
+    // the never-settled job absent.
     rmSync(join(dir, 'lock'), { force: true });
     const state = openDurableState();
     try {
       expect(state.health.mode).toBe('durable');
-      // Whatever survived is a valid terminal set (possibly empty).
-      for (const j of state.jobStore.load()) {
-        expect(['completed', 'partial', 'blocked', 'failed']).toContain(j.status);
-      }
+      expect(state.jobStore.load().find((j) => j.id === jobId)).toBeUndefined();
+      const manager = new JobManager(mockConfig, { jobStore: state.jobStore, health: state.health });
+      expect(manager.get(jobId)).toBeUndefined();
     } finally {
       state.lock.release();
     }
-  });
+  }, 60000);
 });
