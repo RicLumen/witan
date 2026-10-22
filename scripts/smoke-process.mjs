@@ -35,7 +35,7 @@ function groupAlive(pid) {
 }
 
 export function launchManaged(command, args, { label, onFailure, onExit = () => {},
-  onStdout = () => {}, onStderr = () => {}, maxOutputBytes = 64 * 1024, env }) {
+  onStdout = () => {}, onStderr = () => {}, maxOutputBytes = 64 * 1024, env = undefined }) {
   if (process.platform !== 'linux') throw new Error('Smoke process-group supervision currently requires Linux');
   const child = spawn(command, args, { detached: true, stdio: ['pipe', 'pipe', 'pipe'], ...(env ? { env } : {}) });
   let exited = false, closed = false, finish;
