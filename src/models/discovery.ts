@@ -59,6 +59,21 @@ export interface TransportListers {
 
 const TIMEOUT_MS = 15000;
 
+/** Redact before truncating so a key crossing the length limit cannot leak. */
+function safeDetail(detail: string | undefined, profile: SourceProfile): string | undefined {
+  if (detail === undefined) return undefined;
+  let redacted = detail;
+  if (profile.apiKey) {
+    for (const credential of [profile.apiKey, encodeURIComponent(profile.apiKey)]) {
+      redacted = redacted.split(credential).join('[REDACTED]');
+    }
+  }
+  return redacted
+    .replace(/(\bBearer\s+)[^\s"'<>;,]+/gi, '$1[REDACTED]')
+    .replace(/(\b(?:api[_-]?key|key|access_token|token)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,}"']+)/gi, '$1[REDACTED]')
+    .slice(0, 200);
+}
+
 export const defaultListers: TransportListers = {
   async openaiCompatible(profile) {
     if (!profile.apiKey) return { status: 'no_auth', detail: 'API key not configured' };
@@ -69,7 +84,7 @@ export const defaultListers: TransportListers = {
       return { status: 'ok', models };
     } catch (err) {
       const status = (err as { status?: number }).status;
-      const msg = ((err as Error).message ?? '').slice(0, 200);
+      const msg = safeDetail((err as Error).message ?? '', profile);
       if (status === 401) return { status: 'no_auth', detail: msg };
       if (status === 403 || status === 404 || status === 405) {
         return { status: 'enumeration_unavailable', detail: `model enumeration unavailable (HTTP ${status})` };
@@ -120,7 +135,7 @@ export const defaultListers: TransportListers = {
         ...(truncated ? { detail: 'model list may be incomplete (pagination limit reached)' } : {}),
       };
     } catch (err) {
-      return { status: 'error', detail: (err as Error).message?.slice(0, 200) };
+      return { status: 'error', detail: safeDetail((err as Error).message, profile) };
     }
   },
 
@@ -187,7 +202,7 @@ export async function discoverSource(
     case 'openai-compatible': {
       const r = await listers.openaiCompatible(profile);
       if (r.status === 'ok') {
-        return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+        return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
       }
       if (r.status === 'enumeration_unavailable') {
         // Fall back to catalog-known models, clearly marked unverified.
@@ -195,27 +210,27 @@ export async function discoverSource(
         return {
           ...base,
           status: 'enumeration_unavailable',
-          detail: r.detail,
+          detail: safeDetail(r.detail, profile),
           models: annotate(profile.id, profile.transport, known, false),
         };
       }
-      return { ...base, status: r.status, detail: r.detail, models: [] };
+      return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
     }
     case 'gemini-api': {
       const r = await listers.gemini(profile);
       if (r.status === 'ok') {
-        return { ...base, status: 'ok', detail: r.detail, models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+        return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
       }
       if (r.status === 'enumeration_unavailable') {
         const known = catalogModelsForTransport(profile.transport);
         return {
           ...base,
           status: 'enumeration_unavailable',
-          detail: r.detail,
+          detail: safeDetail(r.detail, profile),
           models: annotate(profile.id, profile.transport, known, false),
         };
       }
-      return { ...base, status: r.status, detail: r.detail, models: [] };
+      return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
     }
     case 'codex-cli':
     case 'claude-code': {
@@ -228,11 +243,11 @@ export async function discoverSource(
         const s = await listers.cliStatus(profile);
         if (!s.available) {
           status = 'error';
-          detail = s.detail ?? s.reason ?? 'CLI unavailable';
+          detail = safeDetail(s.detail ?? s.reason ?? 'CLI unavailable', profile);
         }
       } catch (err) {
         status = 'error';
-        detail = (err as Error).message?.slice(0, 200);
+        detail = safeDetail((err as Error).message, profile);
       }
       return { ...base, status, detail, models: annotate(profile.id, profile.transport, known, false) };
     }
@@ -257,7 +272,7 @@ export async function discoverAll(
         source: profile.id,
         transport: profile.transport,
         status: 'error',
-        detail: (err as Error).message?.slice(0, 200),
+        detail: safeDetail((err as Error).message, profile),
         admitted: false,
         freeTier: profile.freeTier,
         models: [],

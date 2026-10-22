@@ -13,7 +13,7 @@
  *   written; writes go through a temp file + atomic rename, so a failure
  *   or cancellation leaves the original file byte-identical.
  */
-import { readFileSync, writeFileSync, renameSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, rmSync, statSync, chmodSync, openSync, closeSync } from 'node:fs';
 import { parse, parseDocument, stringify, isMap } from 'yaml';
 import { DEFAULT_CONFIG } from './types.js';
 import { expandEnv, validateConfig, defaultConfigPath } from './loader.js';
@@ -319,19 +319,47 @@ export function validateEditedText(text) {
     const merged = { ...structuredClone(DEFAULT_CONFIG), ...expanded };
     validateConfig(merged);
 }
-/** Validate-then-atomically-write. On any failure the original is untouched. */
-export function writeConfigAtomic(path, newText) {
+/**
+ * Validate and check the base text before atomic replacement.
+ * baseText is null only when the file did not exist at the base read.
+ * On any failure the destination is untouched.
+ */
+export function writeConfigAtomic(path, newText, baseText) {
     validateEditedText(newText);
     const tmp = `${path}.tmp-${process.pid}`;
+    let created = false;
     try {
-        writeFileSync(tmp, newText, 'utf-8');
+        const fd = openSync(tmp, 'wx', 0o600);
+        created = true;
+        try {
+            writeFileSync(fd, newText, 'utf-8');
+        }
+        finally {
+            closeSync(fd);
+        }
+        let currentText = null;
+        let mode = 0o600;
+        try {
+            currentText = readFileSync(path, 'utf-8');
+            mode = statSync(path).mode & 0o7777;
+        }
+        catch (err) {
+            if (err.code !== 'ENOENT')
+                throw err;
+        }
+        if (currentText !== baseText) {
+            throw new Error(`Config conflict: ${path} changed since it was read. Reload the config and retry your changes.`);
+        }
+        chmodSync(tmp, mode);
         renameSync(tmp, path);
     }
     catch (err) {
-        try {
-            rmSync(tmp, { force: true });
+        if (created) {
+            try {
+                rmSync(tmp, { force: true });
+            }
+            catch { /* best effort */ }
         }
-        catch { /* best effort */ }
         throw err;
     }
 }

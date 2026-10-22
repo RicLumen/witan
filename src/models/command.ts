@@ -242,7 +242,7 @@ export async function runModelsCommand(
     validateConfig(rawFile.raw as unknown as WitanConfig);
     const plan = planInstantiation(rawFile, opts.preset, opts.as);
     const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
-    writeConfigAtomic(rawFile.path, newText);
+    writeConfigAtomic(rawFile.path, newText, rawFile.text);
     if (opts.json) {
       console.log(JSON.stringify({ created: plan.id, preset: plan.preset.id, participant: plan.entry }, null, 2));
     } else {
@@ -289,7 +289,7 @@ export async function runModelsCommand(
       patchParticipants: plan.patchParticipants,
       roles: plan.roles,
     });
-    writeConfigAtomic(rawFile.path, newText);
+    writeConfigAtomic(rawFile.path, newText, rawFile.text);
   }
 
   if (opts.json) {
