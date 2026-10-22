@@ -1,0 +1,141 @@
+/**
+ * Versioned JSON snapshot stores for jobs and quota
+ * (spec: docs/architecture/persistence.md).
+ *
+ * Every file carries schema_version 1. A newer version is a hard
+ * startup failure (an old binary must never rewrite a newer format);
+ * a corrupt file is likewise fatal — never silently replaced by an
+ * empty state, because that would erase facts and reset quota.
+ */
+import type { Job } from '../mcp/jobs.js';
+import type { PersistenceHealth } from './health.js';
+import { readFileIfExists, writeFileAtomicSync } from './durable-fs.js';
+
+export const SCHEMA_VERSION = 1;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function parseVersioned(text: string, label: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${label}: corrupt state file (invalid JSON: ${(err as Error).message}); refusing to start from empty state`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`${label}: corrupt state file (top level is not an object); refusing to start from empty state`);
+  }
+  const v = parsed.schema_version;
+  if (v !== SCHEMA_VERSION) {
+    throw new Error(
+      `${label}: unsupported schema_version ${JSON.stringify(v)} (this build supports ${SCHEMA_VERSION}); refusing to modify the file`
+    );
+  }
+  return parsed;
+}
+
+// ---------------------------------------------------------------- jobs
+
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'partial', 'blocked', 'failed']);
+
+export class FileJobStore {
+  constructor(
+    private readonly path: string,
+    private readonly health?: PersistenceHealth
+  ) {}
+
+  /** Load persisted terminal jobs in file (insertion) order. Throws on corruption/version. */
+  load(): Job[] {
+    const text = readFileIfExists(this.path);
+    if (text === undefined) return [];
+    const parsed = parseVersioned(text, 'jobs.json');
+    if (!Array.isArray(parsed.jobs)) {
+      throw new Error('jobs.json: corrupt state file ("jobs" is not an array); refusing to start from empty state');
+    }
+    const jobs: Job[] = [];
+    for (const [i, raw] of parsed.jobs.entries()) {
+      if (!isPlainObject(raw) || typeof raw.id !== 'string' || typeof raw.status !== 'string' ||
+          !TERMINAL_STATUSES.has(raw.status) || typeof raw.startedAt !== 'string' ||
+          !Array.isArray(raw.progress)) {
+        throw new Error(`jobs.json: corrupt state file (jobs[${i}] is not a terminal job record); refusing to start from empty state`);
+      }
+      jobs.push(raw as unknown as Job);
+    }
+    return jobs;
+  }
+
+  /** Persist the full terminal-job set (array order = insertion order). */
+  save(jobs: Job[]): void {
+    this.health?.assertWritable('jobs save');
+    try {
+      writeFileAtomicSync(this.path, JSON.stringify({ schema_version: SCHEMA_VERSION, jobs }));
+    } catch (err) {
+      throw this.health ? this.health.fail('jobs save', err) : err;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- quota
+
+export interface QuotaSnapshot {
+  schema_version: typeof SCHEMA_VERSION;
+  day_counts: Record<string, { day: string; count: number }>;
+  limits: Record<string, { rpm?: number; rpd?: number }>;
+  last_call_at: Record<string, number>;
+  cooldown_until: Record<string, number>;
+}
+
+export function emptyQuotaSnapshot(): QuotaSnapshot {
+  return { schema_version: SCHEMA_VERSION, day_counts: {}, limits: {}, last_call_at: {}, cooldown_until: {} };
+}
+
+function isCountEntry(v: unknown): v is { day: string; count: number } {
+  return isPlainObject(v) && typeof v.day === 'string' && typeof v.count === 'number';
+}
+
+function isLimitEntry(v: unknown): v is { rpm?: number; rpd?: number } {
+  return isPlainObject(v) &&
+    (v.rpm === undefined || typeof v.rpm === 'number') &&
+    (v.rpd === undefined || typeof v.rpd === 'number');
+}
+
+function isNumberRecord(v: unknown): v is Record<string, number> {
+  return isPlainObject(v) && Object.values(v).every((x) => typeof x === 'number');
+}
+
+export class FileQuotaStore {
+  constructor(
+    private readonly path: string,
+    private readonly health?: PersistenceHealth
+  ) {}
+
+  load(): QuotaSnapshot | undefined {
+    const text = readFileIfExists(this.path);
+    if (text === undefined) return undefined;
+    const parsed = parseVersioned(text, 'quota.json');
+    const snap: QuotaSnapshot = {
+      schema_version: SCHEMA_VERSION,
+      day_counts: parsed.day_counts as QuotaSnapshot['day_counts'],
+      limits: parsed.limits as QuotaSnapshot['limits'],
+      last_call_at: parsed.last_call_at as QuotaSnapshot['last_call_at'],
+      cooldown_until: parsed.cooldown_until as QuotaSnapshot['cooldown_until'],
+    };
+    if (!isPlainObject(parsed.day_counts) || !Object.values(parsed.day_counts).every(isCountEntry) ||
+        !isPlainObject(parsed.limits) || !Object.values(parsed.limits).every(isLimitEntry) ||
+        !isNumberRecord(parsed.last_call_at) || !isNumberRecord(parsed.cooldown_until)) {
+      throw new Error('quota.json: corrupt state file (snapshot fields have unexpected shapes); refusing to start from empty state');
+    }
+    return snap;
+  }
+
+  save(snapshot: QuotaSnapshot): void {
+    this.health?.assertWritable('quota save');
+    try {
+      writeFileAtomicSync(this.path, JSON.stringify(snapshot));
+    } catch (err) {
+      throw this.health ? this.health.fail('quota save', err) : err;
+    }
+  }
+}

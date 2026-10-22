@@ -55,14 +55,46 @@ program
     }
     validateConfig(config);
 
+    // Persistence (spec: docs/architecture/persistence.md): a
+    // quota-consuming CLI run holds the same state lock as the MCP
+    // server and charges the same durable ledger — the two entry
+    // points share account quota, so they must never keep separate
+    // books. Volatile opt-in skips both.
+    const { isVolatileOptIn, resolveStateDir, StateLock } = await import('./persistence/state-dir.js');
+    const { ensureStateDir } = await import('./persistence/durable-fs.js');
+    const { PersistenceHealth } = await import('./persistence/health.js');
+    const { FileQuotaStore } = await import('./persistence/stores.js');
+    const { QuotaLedger, QuotaScheduler } = await import('./deliberation/scheduler.js');
+    let lock: { release(): void } | undefined;
+    let scheduler: InstanceType<typeof QuotaScheduler> | undefined;
+    // P2-3: lock acquisition and quota setup live INSIDE the
+    // try/finally — a failure between acquire() and the old try block
+    // (e.g. a corrupt quota.json) used to leak the lock.
+    try {
+    if (!isVolatileOptIn()) {
+      const dir = resolveStateDir();
+      ensureStateDir(dir);
+      lock = StateLock.acquire(dir);
+      const health = new PersistenceHealth('durable');
+      const ledger = new QuotaLedger({
+        persistence: new FileQuotaStore(join(dir, 'quota.json'), health),
+        health,
+      });
+      const quotaGroups = Object.fromEntries(Object.entries(config.participants)
+        .filter(([, participant]) => participant.quota_group !== undefined)
+        .map(([id, participant]) => [id, participant.quota_group!]));
+      scheduler = new QuotaScheduler(200, ledger, { quotaGroups });
+    }
+
     if (protocol === 'v2') {
-      await runDeliberateV2(topic, config, opts);
+      await runDeliberateV2(topic, config, opts, scheduler);
       return;
     }
 
     console.log(`Deliberating: ${topic}`);
     const result = await deliberate(topic, config, {
       onEvent: (e) => console.log(`  [${e}]`),
+      scheduler,
     });
 
     console.log(`\nStatus: ${result.status}`);
@@ -97,6 +129,9 @@ program
     if (opts.report) {
       writeFileSync(opts.report, renderReport(result));
       console.log(`Report saved to ${opts.report}`);
+    }
+    } finally {
+      lock?.release();
     }
   });
 
@@ -144,6 +179,26 @@ program
     await runModelsCommand(opts);
   });
 
+const stateCommand = program
+  .command('state')
+  .description('Work with persisted state (terminal jobs / handoffs / quota)');
+
+stateCommand
+  .command('export')
+  .description('Export persisted jobs and handoffs as one versioned JSON snapshot (read-only, lock-free)')
+  .option('--out <file>', 'write to file instead of stdout')
+  .action(async (opts) => {
+    const { buildStateExport } = await import('./persistence/export.js');
+    const snapshot = buildStateExport();
+    const text = JSON.stringify(snapshot, null, 2);
+    if (opts.out) {
+      writeFileSync(opts.out, text + '\n');
+      console.log(`State exported to ${opts.out}`);
+    } else {
+      console.log(text);
+    }
+  });
+
 program
   .command('mcp')
   .description('Start the MCP server over stdio (deliberate / deliberation_status / handoff tools)')
@@ -153,20 +208,57 @@ program
     const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
     const { HandoffStore } = await import('./handoff/store.js');
     const { buildHandoffTools } = await import('./handoff/tools.js');
+    const { PersistenceHealth } = await import('./persistence/health.js');
+    const { isVolatileOptIn } = await import('./persistence/state-dir.js');
+    const { openDurableState } = await import('./persistence/bootstrap.js');
+    const { QuotaLedger } = await import('./deliberation/scheduler.js');
     const configPath = opts.config as string | undefined;
-    const manager = new JobManager(() => loadConfig(configPath));
-    const handoffStore = new HandoffStore();
     // Validate early so a broken config fails fast instead of per-job.
     validateConfig(loadConfig(configPath));
+    // State startup (spec: docs/architecture/persistence.md): durable
+    // by default; volatile only via explicit WITAN_STATE_VOLATILE=1.
+    // Any state failure aborts startup — never serve from empty state.
+    let manager: InstanceType<typeof JobManager>;
+    let handoffStore: InstanceType<typeof HandoffStore>;
+    let health: InstanceType<typeof PersistenceHealth>;
+    let lock: { release(): void } | undefined;
+    try {
+      if (isVolatileOptIn()) {
+        health = new PersistenceHealth('volatile');
+        manager = new JobManager(() => loadConfig(configPath), { health });
+        handoffStore = new HandoffStore({ health });
+      } else {
+        const state = openDurableState((msg) => process.stderr.write(`[witan-mcp] ${msg}\n`));
+        health = state.health;
+        lock = state.lock;
+        const ledger = new QuotaLedger({ persistence: state.quotaStore, health });
+        manager = new JobManager(() => loadConfig(configPath), { jobStore: state.jobStore, health, ledger });
+        handoffStore = HandoffStore.fromEvents(state.handoffEvents, {
+          health,
+          appendEvent: (ev) => state.handoffLog.append(ev),
+        });
+      }
+    } catch (err) {
+      process.stderr.write(`[witan-mcp] state startup failed: ${(err as Error).message}\n`);
+      process.exit(1);
+    }
     await runMcpServer({
       name: 'witan',
       version,
+      // P2-4: the unified response layer reads this for error
+      // responses, so every tool error carries the persistence mode.
+      persistenceAnnotation: () => health.annotation(),
       tools: [
         {
           definition: DELIBERATE_TOOL,
           handler: async (args) => {
             const job = manager.start(args);
-            return { job_id: job.id, status: job.status, hint: 'poll deliberation_status with this job_id' };
+            const ann = manager.persistenceAnnotation();
+            return {
+              job_id: job.id, status: job.status,
+              hint: 'poll deliberation_status with this job_id',
+              ...(ann ? { persistence: ann } : {}),
+            };
           },
         },
         {
@@ -174,13 +266,21 @@ program
           handler: async (args) => {
             const job = manager.get(JobManager.validateStatusArgs(args));
             if (!job) throw new Error(`Unknown job_id: ${args.job_id}`);
-            return jobToResult(job);
+            return jobToResult(job, manager.persistenceAnnotation());
           },
         },
-        ...buildHandoffTools(handoffStore, (id) => manager.get(id)),
+        ...buildHandoffTools(handoffStore, (id) => manager.get(id), {
+          persistenceAnnotation: () => health.annotation(),
+        }),
       ],
       onLog: (msg) => process.stderr.write(`[witan-mcp] ${msg}\n`),
-      onShutdown: () => manager.shutdown(),
+      onShutdown: async () => {
+        try {
+          await manager.shutdown();
+        } finally {
+          lock?.release();
+        }
+      },
     });
   });
 
@@ -188,13 +288,15 @@ program
 async function runDeliberateV2(
   topic: string,
   config: import('./config/types.js').WitanConfig,
-  opts: { output?: string; report?: string }
+  opts: { output?: string; report?: string },
+  scheduler?: import('./deliberation/scheduler.js').QuotaScheduler
 ): Promise<void> {
   const { deliberateV2 } = await import('./consensus/protocol.js');
   const { withProviderScope } = await import('./providers/factory.js');
   console.log(`Deliberating (protocol v2): ${topic}`);
   const result = await withProviderScope(() => deliberateV2(topic, config, {
     onEvent: (e) => console.log(`  [${e}]`),
+    scheduler,
   }));
 
   console.log(`\nStatus: ${result.status}`);

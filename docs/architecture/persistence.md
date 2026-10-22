@@ -1,12 +1,14 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: Riclumen
 last_verified_at: 2026-10-22
 applies_to: release/v0.4
 ---
 
 # Spec：状态持久化与重启恢复（persistence & restart recovery）
+
+> 实现注记（2026-10-22）：已按本 spec 落地——`src/persistence/`（durable-fs/health/state-dir/stores/handoff-log/bootstrap/export)+ JobManager/HandoffStore/QuotaLedger 接线 + CLI `state export` 与 deliberate 持锁。验收测试 `src/persistence/persistence.test.ts`（35 个，真实临时目录；含 kill -9 崩溃重启、shutdown 超时禁写、dispose 失败外层转换落盘、append 故障注入、重放防篡改、权限收紧、跨进程锁竞争）覆盖验收 1–8、10。验收 9 体量实测（本机）：典型 v2 结果（30 审计事件）×100 条终态 → jobs.json 2.3MB、整表 fsync 写约 20–26ms；极端体量（300 审计事件）×100 → 15.8MB、约 80–200ms。整表写只发生在 job 终态结算点（审议本身以分钟计），均摊可忽略——结论：维持整表快照，不转增量；若未来出现高频小 job 场景再议。
 
 > 本 spec 对应 [ROADMAP](../../ROADMAP.md) 第 4 项「阶段状态机持久化和重启恢复」。
 > 现状：MCP server 的全部状态都在进程内存——`JobManager`（job 与结果）、handoff store（交接单/处置/回执）、`QuotaLedger`（RPM/RPD 计数）。server 重启即全失：查不到昨天的审议结果、交接单蒸发、**RPD 计数清零等于每日限额被重启绕过**。handoff spec 的「存储边界」一节已明确把落盘与保留政策留给本项。

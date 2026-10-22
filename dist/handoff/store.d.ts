@@ -1,5 +1,15 @@
 import type { Job } from '../mcp/jobs.js';
 import { type DecisionSnapshot, type DispositionInput, type Handoff, type HandoffAction, type HandoffStatus, type ReceiptInput, type StoredDisposition, type StoredReceipt } from './types.js';
+import type { HandoffEvent } from '../persistence/handoff-log.js';
+import type { PersistenceHealth } from '../persistence/health.js';
+/** Retention cap (spec: docs/architecture/persistence.md) — checked only for genuinely new handoffs, after the existing-handoff lookup. */
+export declare const MAX_HANDOFFS = 10000;
+export interface HandoffStoreOptions {
+    /** Append one committed event BEFORE the in-memory mutation is applied. Must throw on failure. */
+    appendEvent?: (event: HandoffEvent) => void;
+    health?: PersistenceHealth;
+    maxHandoffs?: number;
+}
 export declare function validateCreateHandoffArgs(raw: unknown): {
     job_id: string;
 };
@@ -18,10 +28,25 @@ export declare function validateReceiptArgs(raw: unknown): ReceiptInput;
 /** Build the frozen decision snapshot from a job's materialized result. Throws when no result exists yet. */
 export declare function snapshotFromJob(job: Job): DecisionSnapshot;
 export declare class HandoffStore {
+    private readonly opts;
     private byId;
     private byJob;
     private lastSeq;
-    private nextSeq;
+    private seqGlobal;
+    constructor(opts?: HandoffStoreOptions);
+    /** Next per-handoff sequence number, without allocating it. */
+    private peekSeq;
+    /**
+     * Durably append the event for a mutation BEFORE applying it in
+     * memory (commit boundary = the append). Idempotent retries never
+     * reach this point — they append nothing. A failed append aborts
+     * the mutation with memory untouched and marks health failed.
+     */
+    private emit;
+    /** All handoffs in creation order (deep clones). */
+    listHandoffs(): Handoff[];
+    get handoffCount(): number;
+    get seqGlobalHighWater(): number;
     private requireHandoff;
     private requireAction;
     /** One handoff per job; repeat calls return the existing handoff — checked BEFORE the job lookup, so eviction is safe. */
@@ -30,4 +55,13 @@ export declare class HandoffStore {
     reportDisposition(input: DispositionInput): StoredDisposition;
     reportReceipt(input: ReceiptInput): StoredReceipt;
     status(handoffId: string): HandoffStatus;
+    /**
+     * Rebuild a store from a committed event history (startup replay /
+     * state export). Uses a dedicated restore path: no job lookups, no
+     * new ids or timestamps, no event emission. The validation set is
+     * the in-memory invariant set — a history the live store would have
+     * rejected is rejected here too, and the file is never modified.
+     */
+    static fromEvents(events: HandoffEvent[], opts?: HandoffStoreOptions): HandoffStore;
+    private replay;
 }

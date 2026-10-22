@@ -115,6 +115,9 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     ].join('\n'));
     check();
     server = launchManaged(process.execPath, [cliPath, 'mcp', '-c', config], {
+      // Hermetic state: the durable-by-default server must not touch
+      // the developer's real ~/.witan/state during smoke.
+      env: { ...process.env, WITAN_STATE_DIR: join(directory, 'state') },
       label: 'MCP', onFailure: fail, onStdout: consume, onStderr: chunk => process.stderr.write(chunk),
       onExit: (code, signal) => {
         if (phase !== 'draining' || code !== 0) fail(new Error('MCP exited: code=' + code + ', signal=' + signal));

@@ -10,6 +10,8 @@
 import { randomUUID } from 'node:crypto';
 import { assertJsonValue, canonicalEqual, snapshotDigest } from './digest.js';
 import { DIGEST_VERSION, } from './types.js';
+/** Retention cap (spec: docs/architecture/persistence.md) — checked only for genuinely new handoffs, after the existing-handoff lookup. */
+export const MAX_HANDOFFS = 10_000;
 const DISPOSITIONS = ['accepted', 'declined', 'deferred', 'needs_human'];
 const OUTCOMES = ['succeeded', 'failed', 'partial', 'unknown'];
 function clone(value) {
@@ -177,13 +179,53 @@ export function snapshotFromJob(job) {
     return snapshot;
 }
 export class HandoffStore {
+    opts;
     byId = new Map();
     byJob = new Map();
     lastSeq = new Map();
-    nextSeq(handoffId) {
-        const next = (this.lastSeq.get(handoffId) ?? 0) + 1;
-        this.lastSeq.set(handoffId, next);
-        return next;
+    seqGlobal = 0;
+    constructor(opts = {}) {
+        this.opts = opts;
+    }
+    /** Next per-handoff sequence number, without allocating it. */
+    peekSeq(handoffId) {
+        return (this.lastSeq.get(handoffId) ?? 0) + 1;
+    }
+    /**
+     * Durably append the event for a mutation BEFORE applying it in
+     * memory (commit boundary = the append). Idempotent retries never
+     * reach this point — they append nothing. A failed append aborts
+     * the mutation with memory untouched and marks health failed.
+     */
+    emit(kind, payload) {
+        const append = this.opts.appendEvent;
+        if (!append)
+            return;
+        this.opts.health?.assertWritable('handoff mutation');
+        const event = {
+            v: 1,
+            seq_global: this.seqGlobal + 1,
+            at: new Date().toISOString(),
+            kind,
+            payload,
+        };
+        try {
+            append(event);
+        }
+        catch (err) {
+            throw this.opts.health ? this.opts.health.fail('handoff mutation', err) : err;
+        }
+        this.seqGlobal = event.seq_global;
+    }
+    /** All handoffs in creation order (deep clones). */
+    listHandoffs() {
+        return [...this.byId.values()].map((h) => clone(h));
+    }
+    get handoffCount() {
+        return this.byId.size;
+    }
+    get seqGlobalHighWater() {
+        return this.seqGlobal;
     }
     requireHandoff(tool, handoffId) {
         const h = this.byId.get(handoffId);
@@ -202,6 +244,13 @@ export class HandoffStore {
         const existing = this.byJob.get(jobId);
         if (existing)
             return clone(this.byId.get(existing));
+        // Retention cap applies only here: after the existing-handoff
+        // lookup, for genuinely new creations. Existing handoffs stay
+        // fully usable at the cap, and nothing is ever auto-deleted.
+        const max = this.opts.maxHandoffs ?? MAX_HANDOFFS;
+        if (this.byId.size >= max) {
+            throw new Error(`create_handoff: handoff limit reached (${max}); export and rotate the state log before creating new handoffs (no record is deleted automatically)`);
+        }
         const job = getJob(jobId);
         if (!job)
             throw new Error(`create_handoff: unknown job_id: ${jobId}`);
@@ -229,6 +278,7 @@ export class HandoffStore {
             dispositions: [],
             receipts: [],
         };
+        this.emit('handoff_created', { handoff: clone(handoff) });
         this.byId.set(handoffId, handoff);
         this.byJob.set(jobId, handoffId);
         return clone(handoff);
@@ -259,8 +309,10 @@ export class HandoffStore {
             host_added: true,
             source: clone(input.source),
             added_by: input.host,
-            added_seq: this.nextSeq(h.handoff_id),
+            added_seq: this.peekSeq(h.handoff_id),
         };
+        this.emit('host_action_added', { handoff_id: h.handoff_id, action: clone(action) });
+        this.lastSeq.set(h.handoff_id, action.added_seq);
         h.actions.push(action);
         return clone(action);
     }
@@ -275,7 +327,9 @@ export class HandoffStore {
                 return clone(existing);
             throw new Error(`${tool}: disposition_id "${input.disposition_id}" already recorded with a different payload`);
         }
-        const stored = { ...clone(input), seq: this.nextSeq(h.handoff_id) };
+        const stored = { ...clone(input), seq: this.peekSeq(h.handoff_id) };
+        this.emit('disposition_recorded', { handoff_id: h.handoff_id, disposition: clone(stored) });
+        this.lastSeq.set(h.handoff_id, stored.seq);
         h.dispositions.push(stored);
         return clone(stored);
     }
@@ -297,7 +351,9 @@ export class HandoffStore {
         if (attemptClash) {
             throw new Error(`${tool}: attempt_id "${input.attempt_id}" already has a receipt for this action`);
         }
-        const stored = { ...clone(input), seq: this.nextSeq(h.handoff_id) };
+        const stored = { ...clone(input), seq: this.peekSeq(h.handoff_id) };
+        this.emit('receipt_recorded', { handoff_id: h.handoff_id, receipt: clone(stored) });
+        this.lastSeq.set(h.handoff_id, stored.seq);
         h.receipts.push(stored);
         return clone(stored);
     }
@@ -327,5 +383,192 @@ export class HandoffStore {
                 },
             },
         };
+    }
+    // ------------------------------------------------------------ replay
+    /**
+     * Rebuild a store from a committed event history (startup replay /
+     * state export). Uses a dedicated restore path: no job lookups, no
+     * new ids or timestamps, no event emission. The validation set is
+     * the in-memory invariant set — a history the live store would have
+     * rejected is rejected here too, and the file is never modified.
+     */
+    static fromEvents(events, opts = {}) {
+        const store = new HandoffStore(opts);
+        store.replay(events);
+        return store;
+    }
+    replay(events) {
+        const invalid = (ev, why) => new Error(`handoffs.jsonl: invalid history at seq_global ${ev.seq_global}: ${why}; refusing to start — the file was not modified`);
+        const isInt = (v) => typeof v === 'number' && Number.isInteger(v);
+        const isNonBlank = (v) => typeof v === 'string' && v.trim() !== '';
+        let lastGlobal = 0;
+        for (const ev of events) {
+            if (!isInt(ev.seq_global) || ev.seq_global <= lastGlobal) {
+                throw invalid(ev, 'seq_global is not a strictly increasing integer');
+            }
+            lastGlobal = ev.seq_global;
+            switch (ev.kind) {
+                case 'handoff_created': {
+                    const h = ev.payload?.handoff;
+                    if (!h || typeof h !== 'object' || typeof h.handoff_id !== 'string' || !h.handoff_id ||
+                        typeof h.job_id !== 'string' || typeof h.digest !== 'string' ||
+                        typeof h.created_at !== 'string' || !isPlainObject(h.snapshot) || !Array.isArray(h.actions)) {
+                        throw invalid(ev, 'handoff_created payload is not a complete handoff record');
+                    }
+                    if (this.byId.has(h.handoff_id))
+                        throw invalid(ev, `duplicate create for handoff ${h.handoff_id}`);
+                    if (this.byJob.has(h.job_id))
+                        throw invalid(ev, `second handoff for job ${h.job_id} (one handoff per job)`);
+                    if (!Array.isArray(h.dispositions) || h.dispositions.length > 0 ||
+                        !Array.isArray(h.receipts) || h.receipts.length > 0) {
+                        throw invalid(ev, 'handoff_created payload must start with empty dispositions/receipts');
+                    }
+                    if (snapshotDigest(h.snapshot) !== h.digest)
+                        throw invalid(ev, 'digest does not match the frozen snapshot');
+                    const keys = new Set();
+                    for (const a of h.actions) {
+                        if (!isPlainObject(a) || typeof a.action_key !== 'string' || a.host_added !== false) {
+                            throw invalid(ev, 'handoff_created actions must be native actions with string keys');
+                        }
+                        if (keys.has(a.action_key))
+                            throw invalid(ev, `duplicate action_key ${a.action_key}`);
+                        keys.add(a.action_key);
+                        // P2-1: a native action's payload is bound to the frozen
+                        // snapshot — the digest covers the snapshot, so the action
+                        // must be byte-identical to its snapshot entry. Tampering
+                        // with `source` while keeping the digest is rejected.
+                        if (typeof a.source_action_id !== 'string' || !a.source_action_id) {
+                            throw invalid(ev, 'handoff_created native action is missing source_action_id');
+                        }
+                        if (a.action_key !== `${h.handoff_id}:native:${a.source_action_id}`) {
+                            throw invalid(ev, `handoff_created native action_key ${a.action_key} does not match its source_action_id`);
+                        }
+                        const snapAction = h.snapshot.actions.find((s) => isPlainObject(s) && s.id === a.source_action_id);
+                        if (!snapAction || !canonicalEqual(a.source, snapAction)) {
+                            throw invalid(ev, `handoff_created native action ${a.action_key} differs from the frozen snapshot`);
+                        }
+                    }
+                    // P2-1 (re-review): the native action set must cover the
+                    // frozen snapshot exactly — deleting every native action
+                    // while keeping the snapshot/digest was previously accepted.
+                    const snapIds = h.snapshot.actions
+                        .filter((s) => isPlainObject(s) && typeof s.id === 'string')
+                        .map((s) => s.id)
+                        .sort();
+                    const nativeIds = h.actions
+                        .filter((a) => a.host_added === false)
+                        .map((a) => a.source_action_id)
+                        .sort();
+                    if (snapIds.length !== nativeIds.length || !snapIds.every((id, i) => id === nativeIds[i])) {
+                        throw invalid(ev, 'handoff_created native actions do not exactly cover the frozen snapshot actions');
+                    }
+                    const restored = clone(h);
+                    this.byId.set(restored.handoff_id, restored);
+                    this.byJob.set(restored.job_id, restored.handoff_id);
+                    this.lastSeq.set(restored.handoff_id, 0);
+                    break;
+                }
+                case 'host_action_added': {
+                    const { handoff_id, action } = ev.payload ?? {};
+                    const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
+                    if (!h)
+                        throw invalid(ev, `host_action_added references unknown handoff ${String(handoff_id)}`);
+                    if (!isPlainObject(action) || action.host_added !== true ||
+                        action.action_key !== `${h.handoff_id}:host:${action.source_action_id}`) {
+                        throw invalid(ev, 'host_action_added payload is not a well-formed host action');
+                    }
+                    // P2-1: the live path requires source_action_id and host —
+                    // replay must not accept records the live store would reject.
+                    if (typeof action.source_action_id !== 'string' || !action.source_action_id ||
+                        typeof action.added_by !== 'string' || !action.added_by) {
+                        throw invalid(ev, 'host_action_added payload is missing source_action_id/added_by');
+                    }
+                    if (h.actions.some((a) => a.action_key === action.action_key)) {
+                        throw invalid(ev, `duplicate action_key ${action.action_key}`);
+                    }
+                    if (!isInt(action.added_seq) || action.added_seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+                        throw invalid(ev, 'host action added_seq is not an increasing integer');
+                    }
+                    h.actions.push(clone(action));
+                    this.lastSeq.set(h.handoff_id, action.added_seq);
+                    break;
+                }
+                case 'disposition_recorded': {
+                    const { handoff_id, disposition } = ev.payload ?? {};
+                    const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
+                    if (!h)
+                        throw invalid(ev, `disposition_recorded references unknown handoff ${String(handoff_id)}`);
+                    if (!isPlainObject(disposition) || typeof disposition.disposition_id !== 'string' ||
+                        !DISPOSITIONS.includes(disposition.disposition)) {
+                        throw invalid(ev, 'disposition_recorded payload is not a well-formed disposition');
+                    }
+                    // P2-1: host/at are required by the live validator.
+                    if (typeof disposition.host !== 'string' || !disposition.host ||
+                        typeof disposition.at !== 'string' || !disposition.at) {
+                        throw invalid(ev, 'disposition_recorded payload is missing host/at');
+                    }
+                    if (!h.actions.some((a) => a.action_key === disposition.action_key)) {
+                        throw invalid(ev, `disposition references unknown action_key ${String(disposition.action_key)}`);
+                    }
+                    if (h.dispositions.some((d) => d.disposition_id === disposition.disposition_id)) {
+                        throw invalid(ev, `duplicate disposition_id ${disposition.disposition_id}`);
+                    }
+                    if (!isInt(disposition.seq) || disposition.seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+                        throw invalid(ev, 'disposition seq is not an increasing integer');
+                    }
+                    h.dispositions.push(clone(disposition));
+                    this.lastSeq.set(h.handoff_id, disposition.seq);
+                    break;
+                }
+                case 'receipt_recorded': {
+                    const { handoff_id, receipt } = ev.payload ?? {};
+                    const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
+                    if (!h)
+                        throw invalid(ev, `receipt_recorded references unknown handoff ${String(handoff_id)}`);
+                    if (!isPlainObject(receipt) || typeof receipt.receipt_id !== 'string' ||
+                        !OUTCOMES.includes(receipt.outcome)) {
+                        throw invalid(ev, 'receipt_recorded payload is not a well-formed receipt');
+                    }
+                    // P2-1: the live validator requires attempt_id, host, at and
+                    // an evidence array — replay must enforce the same set.
+                    if (typeof receipt.attempt_id !== 'string' || !receipt.attempt_id ||
+                        typeof receipt.host !== 'string' || !receipt.host ||
+                        typeof receipt.at !== 'string' || !receipt.at) {
+                        throw invalid(ev, 'receipt_recorded payload is missing attempt_id/host/at');
+                    }
+                    // P2-1 (re-review): the receipt's own handoff_id must match the
+                    // event payload's — a receipt filed under the wrong handoff
+                    // was previously accepted.
+                    if (receipt.handoff_id !== handoff_id) {
+                        throw invalid(ev, 'receipt_recorded receipt handoff_id does not match the event payload');
+                    }
+                    if (!Array.isArray(receipt.evidence) || !receipt.evidence.every((e) => isPlainObject(e) && isNonBlank(e.kind) &&
+                        isNonBlank(e.ref))) {
+                        throw invalid(ev, 'receipt_recorded payload has a malformed evidence array');
+                    }
+                    if (!h.actions.some((a) => a.action_key === receipt.action_key)) {
+                        throw invalid(ev, `receipt references unknown action_key ${String(receipt.action_key)}`);
+                    }
+                    if (h.receipts.some((r) => r.receipt_id === receipt.receipt_id)) {
+                        throw invalid(ev, `duplicate receipt_id ${receipt.receipt_id}`);
+                    }
+                    if (h.receipts.some((r) => r.action_key === receipt.action_key && r.attempt_id === receipt.attempt_id)) {
+                        throw invalid(ev, `duplicate attempt_id ${String(receipt.attempt_id)} for the action`);
+                    }
+                    if (receipt.package_digest !== undefined && receipt.package_digest !== h.digest) {
+                        throw invalid(ev, 'receipt package_digest does not match the handoff digest');
+                    }
+                    if (!isInt(receipt.seq) || receipt.seq <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
+                        throw invalid(ev, 'receipt seq is not an increasing integer');
+                    }
+                    h.receipts.push(clone(receipt));
+                    this.lastSeq.set(h.handoff_id, receipt.seq);
+                    break;
+                }
+                default:
+                    throw invalid(ev, `unknown event kind ${String(ev.kind)}`);
+            }
+        }
+        this.seqGlobal = lastGlobal;
     }
 }

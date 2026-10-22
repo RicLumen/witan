@@ -1,6 +1,19 @@
 import type { WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { type DeliberationResult } from '../deliberation/protocol.js';
+import { QuotaLedger } from '../deliberation/scheduler.js';
+import type { PersistenceHealth } from '../persistence/health.js';
+/** Durable job backing (spec: docs/architecture/persistence.md). */
+export interface JobStore {
+    load(): Job[];
+    save(jobs: Job[]): void;
+}
+export interface JobManagerOptions {
+    jobStore?: JobStore;
+    health?: PersistenceHealth;
+    /** Inject the shared quota ledger (e.g. a persistence-backed one). */
+    ledger?: QuotaLedger;
+}
 export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
 export interface Job {
     id: string;
@@ -38,10 +51,39 @@ export declare class JobManager {
     private readonly ledger;
     private closing;
     private shutdownTask?;
+    /**
+     * P1-2: set when shutdown() times out. A manager that timed out can
+     * never write again — the lock is released to a successor, and any
+     * late-settling task must not overwrite that successor's snapshot.
+     */
+    private writesDisabled;
     private readonly controllers;
     private readonly tasks;
-    constructor(getConfig: () => WitanConfig);
+    private readonly jobStore?;
+    private readonly health?;
+    constructor(getConfig: () => WitanConfig, opts?: JobManagerOptions);
+    /** Value for the `persistence` response field; undefined in healthy durable mode. */
+    persistenceAnnotation(): 'volatile' | 'failed' | undefined;
+    /**
+     * Persist the settled terminal set (post-eviction, insertion order).
+     * Terminal settlement is a system observation, not a caller
+     * mutation: it stands in memory even if this write fails — the
+     * store marks health failed (halting further mutations) and a
+     * restart decides from disk. After a timed-out shutdown this
+     * manager is permanently write-disabled (P1-2): the lock belongs
+     * to its successor now.
+     */
+    private persistFinished;
+    /** Permanently stop this manager (and its quota ledger) from writing. */
+    private disableWrites;
     static validateStatusArgs(raw: unknown): string;
+    /**
+     * Wait for in-flight jobs and child processes. P1-2: if the deadline
+     * hits, this manager is permanently write-disabled BEFORE the
+     * caller releases the state lock — a late-settling task can then
+     * never overwrite the lock successor's snapshot. Resolves (never
+     * rejects on timeout) once no further disk write is possible.
+     */
     shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
     static validateArgs(raw: unknown): DeliberateArgs;
@@ -52,7 +94,7 @@ export declare class JobManager {
     private run;
 }
 /** Fixed return shape — hosts parse this, not our internals. */
-export declare function jobToResult(job: Job): Record<string, unknown>;
+export declare function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Record<string, unknown>;
 export declare const DELIBERATE_TOOL: {
     name: string;
     description: string;

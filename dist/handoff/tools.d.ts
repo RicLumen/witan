@@ -10,7 +10,9 @@ interface ToolDefinition {
     inputSchema: Record<string, unknown>;
 }
 export declare const HANDOFF_TOOL_DEFINITIONS: ToolDefinition[];
-export declare function buildHandoffTools(store: HandoffStore, getJob: (id: string) => Job | undefined): {
+export declare function buildHandoffTools(store: HandoffStore, getJob: (id: string) => Job | undefined, opts?: {
+    persistenceAnnotation?: () => 'volatile' | 'failed' | undefined;
+}): {
     definition: ToolDefinition;
     handler: (args: Record<string, unknown>) => Promise<unknown>;
 }[];

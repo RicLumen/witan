@@ -119,12 +119,20 @@ export const HANDOFF_TOOL_DEFINITIONS: ToolDefinition[] = [
 
 export function buildHandoffTools(
   store: HandoffStore,
-  getJob: (id: string) => Job | undefined
+  getJob: (id: string) => Job | undefined,
+  opts: { persistenceAnnotation?: () => 'volatile' | 'failed' | undefined } = {}
 ): { definition: ToolDefinition; handler: (args: Record<string, unknown>) => Promise<unknown> }[] {
   const byName = new Map(HANDOFF_TOOL_DEFINITIONS.map((d) => [d.name, d]));
+  const annotate = (result: unknown): unknown => {
+    const ann = opts.persistenceAnnotation?.();
+    if (ann && typeof result === 'object' && result !== null && !Array.isArray(result)) {
+      return { ...(result as Record<string, unknown>), persistence: ann };
+    }
+    return result;
+  };
   const tool = (name: string, handler: (args: Record<string, unknown>) => unknown) => ({
     definition: byName.get(name)!,
-    handler: async (args: Record<string, unknown>) => handler(args),
+    handler: async (args: Record<string, unknown>) => annotate(handler(args)),
   });
   return [
     tool('create_handoff', (args) => {

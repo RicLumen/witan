@@ -39,10 +39,33 @@ export interface McpServerOptions {
   onLog?: (msg: string) => void;
   /** Called during shutdown; use to cancel/reap work the server doesn't own. */
   onShutdown?: () => void | Promise<void>;
+  /**
+   * P2-4: current persistence mode, read at the unified response
+   * layer so EVERY tool error (validation, unknown job, failed-state
+   * refusal) carries it — no handler needs to mutate its error.
+   */
+  persistenceAnnotation?: () => 'volatile' | 'failed' | undefined;
 }
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SHUTDOWN_GRACE_MS = 8000;
+
+/**
+ * P2-4: build the tools/call error payload. The persistence mode is
+ * read at the unified response layer so EVERY tool error (validation,
+ * unknown job, failed-state refusal) carries it; a stale per-error
+ * attachment is only a fallback.
+ */
+export function toolErrorPayload(
+  err: unknown,
+  persistenceAnnotation?: () => 'volatile' | 'failed' | undefined,
+): Record<string, unknown> {
+  const ann = persistenceAnnotation?.() ?? (err as { persistence?: unknown }).persistence;
+  return {
+    error: (err as Error).message,
+    ...(typeof ann === 'string' ? { persistence: ann } : {}),
+  };
+}
 
 // Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
 export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
@@ -209,7 +232,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
           });
         } catch (err) {
           reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify({ error: (err as Error).message }) }],
+            content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
             isError: true,
           });
         }
