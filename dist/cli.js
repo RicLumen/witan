@@ -238,6 +238,9 @@ program
     await runMcpServer({
         name: 'witan',
         version,
+        // P2-4: the unified response layer reads this for error
+        // responses, so every tool error carries the persistence mode.
+        persistenceAnnotation: () => health.annotation(),
         tools: [
             {
                 definition: DELIBERATE_TOOL,

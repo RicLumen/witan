@@ -16,6 +16,19 @@
 import { killAllCliChildren } from '../providers/cli/base.js';
 const PROTOCOL_VERSION = '2024-11-05';
 const SHUTDOWN_GRACE_MS = 8000;
+/**
+ * P2-4: build the tools/call error payload. The persistence mode is
+ * read at the unified response layer so EVERY tool error (validation,
+ * unknown job, failed-state refusal) carries it; a stale per-error
+ * attachment is only a fallback.
+ */
+export function toolErrorPayload(err, persistenceAnnotation) {
+    const ann = persistenceAnnotation?.() ?? err.persistence;
+    return {
+        error: err.message,
+        ...(typeof ann === 'string' ? { persistence: ann } : {}),
+    };
+}
 // Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
 export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
 /** Incremental newline framing; discard an oversized frame through its delimiter. */
@@ -183,15 +196,8 @@ export async function runMcpServer(opts) {
                     });
                 }
                 catch (err) {
-                    // P2-4: a handler may attach the persistence mode to its
-                    // error (see handoff tools) — surface it so a failed or
-                    // volatile-mode call never reports a bare { error }.
-                    const ann = err.persistence;
                     reply(req.id, {
-                        content: [{ type: 'text', text: JSON.stringify({
-                                    error: err.message,
-                                    ...(typeof ann === 'string' ? { persistence: ann } : {}),
-                                }) }],
+                        content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
                         isError: true,
                     });
                 }
