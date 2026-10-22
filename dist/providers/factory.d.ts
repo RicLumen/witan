@@ -6,8 +6,8 @@
  */
 import type { ParticipantConfig } from '../config/types.js';
 import type { AIProvider, ProviderStatus } from './types.js';
-/** Own resources even when a caller (including frozen v2) returns early. */
-export declare function withProviderScope<T>(fn: () => Promise<T>): Promise<T>;
+/** Own resources across every exit. A nonthrowing cleanup reporter preserves the run's outcome. */
+export declare function withProviderScope<T>(fn: () => Promise<T>, onDisposeError?: (error: AggregateError) => void): Promise<T>;
 export declare function createProvider(id: string, cfg: ParticipantConfig): AIProvider;
 export interface ResolvedParticipant {
     id: string;

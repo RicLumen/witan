@@ -23,6 +23,25 @@ export interface McpServerOptions {
     /** Called during shutdown; use to cancel/reap work the server doesn't own. */
     onShutdown?: () => void | Promise<void>;
 }
+export declare const MAX_INPUT_FRAME_BYTES: number;
+/** Incremental newline framing; discard an oversized frame through its delimiter. */
+export declare class InputFrameParser {
+    private readonly onFrame;
+    private readonly onError;
+    private buffer;
+    private bytes;
+    private discarding;
+    get bufferedBytes(): number;
+    constructor(onFrame: (line: string) => void, onError: (response: {
+        jsonrpc: '2.0';
+        id: null;
+        error: {
+            code: number;
+            message: string;
+        };
+    }) => void);
+    push(chunk: string): void;
+}
 /** Validate a parsed JSON value as a JSON-RPC request/notification (R04). Exported for testing. */
 export declare function asRequest(value: unknown): {
     ok: true;

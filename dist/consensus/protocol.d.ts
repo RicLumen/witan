@@ -10,7 +10,6 @@
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
-import { type DeliberationResult } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { type ConsensusActionItem, type ConsensusResultV2, type RiskDecisionInput, type RiskRecord, type ValidBallot } from './types.js';
 import { EmbeddingProvider } from './embedding.js';
@@ -19,7 +18,7 @@ export interface ConsensusOptions {
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
     embedding?: EmbeddingProvider;
     runId?: string;
-    /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；CLI 缺省自建。 */
+    /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
     scheduler?: QuotaScheduler;
     /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
     requestRiskDecisions?: (request: {
@@ -53,10 +52,4 @@ export declare function selectCritic(d: Direction, E: string[], available: Map<s
     independent: boolean;
 };
 export declare function deliberateV2(topic: string, config: WitanConfig, opts?: ConsensusOptions): Promise<ConsensusResultV2>;
-/**
- * 把 v2 结果投影为 v1 DeliberationResult 形状（MCP 兼容视图）。
- * 这只是**适配视图**：protocol_version 明确标注，dissent 压平为字符串；
- * 消费者如需原生契约（共识等级/哈希/确认/审计），应读 job 的 v2 原生结果。
- */
-export declare function consensusToDeliberationResult(r: ConsensusResultV2, topic: string, deciderId?: string): DeliberationResult;
 export type { ChatMessage };

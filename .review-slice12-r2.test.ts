@@ -136,7 +136,7 @@ describe('slice12 R2 regression coverage',()=>{
     const src=readFileSync('src/cli.ts','utf8');expect(src).toContain(".option('-r, --rounds <n>', 'debate rounds (overrides config)')");expect(readFileSync('src/config/types.ts','utf8')).not.toContain('converge_early');
   });
   it('S1 R17: Gemini availability lists models with no generation and declares unverified generation quota',async()=>{
-    const fetcher=vi.fn(async()=>new Response(JSON.stringify({models:[{name:'models/test'}]}),{status:200}));vi.stubGlobal('fetch',fetcher);
+    const fetcher=vi.fn(async(_input: string | URL | Request)=>new Response(JSON.stringify({models:[{name:'models/test'}]}),{status:200}));vi.stubGlobal('fetch',fetcher);
     const p=createProvider('g',{transport:'gemini-api',model:'test',api_key:'fake'});const s=await p.checkAvailability();expect(s.available).toBe(true);expect(s.detail).toMatch(/quota not verified/);expect(fetcher).toHaveBeenCalledTimes(1);expect(String(fetcher.mock.calls[0][0])).toMatch(/v1beta\/models\?key=/);
   });
   it('S1 R18: 403 and 404 model discovery are optional for chat',async()=>{
@@ -160,7 +160,7 @@ describe('slice12 R2 regression coverage',()=>{
 describe('MCP first review exact lifecycle and multi-job scenarios',()=>{
   it('S2 R01/R05: timeout survives >100 finished jobs, later finishes, cap is restored; 11th active job rejected',async()=>{
     let release!:()=>void;const gate=new Promise<void>(r=>release=r);const original=MockProvider.prototype.chat;
-    vi.spyOn(MockProvider.prototype,'chat').mockImplementation(async function(messages,system){if(messages[0]?.content.includes('HOLD'))await gate;return original.call(this,messages,system);});
+    vi.spyOn(MockProvider.prototype,'chat').mockImplementation(async function(this: MockProvider,messages,system){if(messages[0]?.content.includes('HOLD'))await gate;return original.call(this,messages,system);});
     const manager=new JobManager(cfg);const slow=manager.start({question:'HOLD',effort:'quick',max_duration_ms:1});
     await new Promise(r=>setTimeout(r,15));expect(slow.status).toBe('timeout');
     for(let i=0;i<105;i++){const job=manager.start({question:'fast '+i,effort:'quick'});await done(job);expect(manager.get(slow.id)).toBe(slow);}
@@ -170,7 +170,7 @@ describe('MCP first review exact lifecycle and multi-job scenarios',()=>{
   });
   it('S2 R02: same participant quota persists across concurrent and subsequent jobs; calls_made stays per-job',async()=>{
     vi.useFakeTimers();vi.setSystemTime(new Date('2026-10-19T12:00:00Z'));const times:number[]=[];
-    const original=MockProvider.prototype.chat;vi.spyOn(MockProvider.prototype,'chat').mockImplementation(async function(messages,system){if(this.name==='a')times.push(Date.now());return original.call(this,messages,system);});
+    const original=MockProvider.prototype.chat;vi.spyOn(MockProvider.prototype,'chat').mockImplementation(async function(this: MockProvider,messages,system){if(this.name==='a')times.push(Date.now());return original.call(this,messages,system);});
     const make=()=>{const c=cfg();c.roles.deliberators=['a'];c.participants.a.quota={rpm:60,rpd:2};return c;};const manager=new JobManager(make);
     const a=manager.start({question:'1',effort:'quick'}),b=manager.start({question:'2',effort:'quick'});await flush();await vi.advanceTimersByTimeAsync(1100);await done(a);await done(b);
     const c=manager.start({question:'3',effort:'quick'});await done(c);expect(times).toHaveLength(2);expect(times[1]-times[0]).toBeGreaterThanOrEqual(1000);expect(c.status).toBe('blocked');expect(a.result?.callsMade).toBe(4);expect(b.result?.callsMade).toBe(4);expect(c.result?.callsMade).toBe(0);expect(jobToResult(a).protocol).toBe('v1');

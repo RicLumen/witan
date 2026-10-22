@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, chmodSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lookupCatalog, resolveReasoningEffort, catalogModelsForTransport } from './catalog.js';
-import { discoverAll, type TransportListers } from './discovery.js';
+import { discoverAll, defaultListers, type TransportListers } from './discovery.js';
 import { parseSelections, participantIdFor, buildSave, runModelsCommand, type Selection } from './command.js';
 import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig, rawParticipant, type RawConfigFile } from '../config/edit.js';
 import { loadConfig, validateConfig } from '../config/loader.js';
@@ -148,6 +148,71 @@ describe('discovery', () => {
   });
 });
 
+describe('discovery credential redaction', () => {
+  const apiKey = 'synthetic-secret-123';
+  const profile = { id: 'relay', transport: 'openai-compatible', apiKey, freeTier: 'unknown' as const };
+  const message = `Invalid credential ${apiKey}; repeated ${apiKey}; Bearer echoed-token; api_key=echoed-key&other=value`;
+
+  function expectRedacted(detail: string | undefined) {
+    expect(detail).toContain('[REDACTED]');
+    for (const secret of [apiKey, 'echoed-token', 'echoed-key']) {
+      expect(detail).not.toContain(secret);
+    }
+  }
+
+  it.each([401, 400, 500])('redacts SDK HTTP %i errors while preserving the status', async (status) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+      JSON.stringify({ error: { message } }),
+      { status, headers: { 'content-type': 'application/json' } }
+    ));
+    const result = await defaultListers.openaiCompatible(profile);
+    expect(result.status).toBe(status === 401 ? 'no_auth' : 'error');
+    expect(result.detail).toContain(String(status));
+    expect(result.detail).toContain('Invalid credential');
+    expectRedacted(result.detail);
+  });
+
+  it('redacts Gemini network errors, including URL credentials', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error(`Network failure: ${message}; ?key=echoed-key`));
+    const result = await defaultListers.gemini(profile);
+    expect(result.status).toBe('error');
+    expect(result.detail).toContain('Network failure');
+    expectRedacted(result.detail);
+  });
+
+  it('keeps SDK network failures informative without leaking credentials', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error(message));
+    const result = await defaultListers.openaiCompatible(profile);
+    expect(result.status).toBe('error');
+    expect(result.detail).toContain('Connection error');
+    expect(result.detail).not.toContain(apiKey);
+  });
+
+  it('redacts full credentials before truncating long messages', async () => {
+    const longKey = 'secret-'.repeat(40);
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error(`Network failure: ${longKey}`));
+    const result = await defaultListers.gemini({ ...profile, apiKey: longKey });
+    expect(result.detail).toBe('Network failure: [REDACTED]');
+  });
+
+  it.each(['openai-compatible', 'gemini-api', 'codex-cli'])('redacts returned and thrown %s diagnostics', async (transport) => {
+    const cfg = twoSourceConfig();
+    cfg.participants = { relay: { transport, api_key: apiKey } };
+    for (const throws of [false, true]) {
+      const fail = () => { throw new Error(message); };
+      const listers = stubListers({
+        openaiCompatible: async () => throws ? fail() : { status: 'error', detail: message },
+        gemini: async () => throws ? fail() : { status: 'error', detail: message },
+        cliStatus: async () => throws ? fail() : { available: false, detail: message },
+      });
+      const [result] = await discoverAll(cfg, listers);
+      expect(result.status).toBe('error');
+      expect(result.detail).toContain('Invalid credential');
+      expectRedacted(result.detail);
+    }
+  });
+});
+
 describe('selections and participant ids', () => {
   it('parses source/model@effort and deduplicates identical selections', () => {
     expect(parseSelections('relay/gpt-6.1-sol@xhigh, gem/gemini-3.8-flash, relay/gpt-6.1-sol@xhigh')).toEqual([
@@ -254,7 +319,7 @@ describe('source-level config editing (splice-based)', () => {
     const out = editConfigText(SAMPLE, {
       roles: { deliberators: ['relay', 'm1'], decider: 'relay', summarizer: 'm1', verifier: 'm1' },
     });
-    writeConfigAtomic(p, out);
+    writeConfigAtomic(p, out, SAMPLE);
     const loaded = loadConfig(p);
     expect(loaded.roles.deliberators).toEqual(['relay', 'm1']);
     expect(() => validateConfig(loaded)).not.toThrow();
@@ -262,9 +327,64 @@ describe('source-level config editing (splice-based)', () => {
     const bad = editConfigText(SAMPLE, {
       roles: { deliberators: ['ghost'], decider: 'ghost', summarizer: 'ghost', verifier: 'ghost' },
     });
-    expect(() => writeConfigAtomic(p, bad)).toThrow();
+    expect(() => writeConfigAtomic(p, bad, out)).toThrow();
     expect(readFileSync(p, 'utf-8')).toBe(out);
     expect(existsSync(`${p}.tmp-${process.pid}`)).toBe(false);
+  });
+
+  it.each([0o600, 0o640, 0o4600])('preserves original permission bits %i on save', (mode) => {
+    const rawFile = rawFileOf(SAMPLE);
+    chmodSync(rawFile.path, mode);
+    const out = editConfigText(rawFile.text, { patchParticipants: { m1: { model: 'mock' } } });
+    writeConfigAtomic(rawFile.path, out, rawFile.text);
+    expect(statSync(rawFile.path).mode & 0o7777).toBe(mode);
+    expect(readFileSync(rawFile.path, 'utf-8')).toBe(out);
+    expect(loadConfig(rawFile.path).participants.m1.model).toBe('mock');
+  });
+
+  it('creates new config files with mode 0600', () => {
+    const p = join(mkdtempSync(join(tmpdir(), 'witan-edit-')), 'config.yaml');
+    writeConfigAtomic(p, SAMPLE, null);
+    expect(statSync(p).mode & 0o7777).toBe(0o600);
+    expect(readFileSync(p, 'utf-8')).toBe(SAMPLE);
+  });
+
+  it('refuses a stale save and leaves concurrent changes untouched', () => {
+    const rawFile = rawFileOf(SAMPLE);
+    const out = editConfigText(rawFile.text, { patchParticipants: { m1: { model: 'mock' } } });
+    const concurrent = `${SAMPLE}# concurrent edit\n`;
+    writeFileSync(rawFile.path, concurrent);
+    expect(() => writeConfigAtomic(rawFile.path, out, rawFile.text)).toThrow(/Config conflict:.*Reload.*retry/);
+    expect(readFileSync(rawFile.path, 'utf-8')).toBe(concurrent);
+    expect(existsSync(`${rawFile.path}.tmp-${process.pid}`)).toBe(false);
+  });
+
+  it('refuses to recreate a config deleted since the base read', () => {
+    const rawFile = rawFileOf(SAMPLE);
+    rmSync(rawFile.path);
+    expect(() => writeConfigAtomic(rawFile.path, SAMPLE, rawFile.text)).toThrow(/Config conflict/);
+    expect(existsSync(rawFile.path)).toBe(false);
+    expect(existsSync(`${rawFile.path}.tmp-${process.pid}`)).toBe(false);
+  });
+
+  it('refuses to overwrite a config created since the base read', () => {
+    const rawFile = rawFileOf(SAMPLE);
+    expect(() => writeConfigAtomic(rawFile.path, SAMPLE, null)).toThrow(/Config conflict/);
+    expect(readFileSync(rawFile.path, 'utf-8')).toBe(SAMPLE);
+  });
+
+  it('detects edits made while the models command awaits discovery', async () => {
+    const rawFile = rawFileOf(SAMPLE);
+    const concurrent = `${SAMPLE}# credentials rotated during discovery\n`;
+    const listers = stubListers({
+      openaiCompatible: async () => {
+        writeFileSync(rawFile.path, concurrent);
+        return { status: 'ok', models: ['other-model'] };
+      },
+    });
+    await expect(runModelsCommand({ config: rawFile.path, models: 'relay/other-model' }, { listers }))
+      .rejects.toThrow(/Config conflict/);
+    expect(readFileSync(rawFile.path, 'utf-8')).toBe(concurrent);
   });
 
   it('readRawConfig returns unexpanded participants', () => {
