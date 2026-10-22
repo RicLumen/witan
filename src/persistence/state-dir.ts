@@ -44,14 +44,25 @@ export class StateLock {
       }
       throw err;
     }
+    // P2-3: if anything after the exclusive create fails, remove the
+    // lock file we just created — acquire() must never leave a stale
+    // lock behind on its own failure path.
     try {
       const payload = JSON.stringify({ pid: process.pid, started_at: new Date().toISOString() }) + '\n';
       writeFileSync(fd, payload, 'utf8');
       fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+    } catch (err) {
+      try { closeSync(fd); } catch { /* already failing */ }
+      try { unlinkSync(lockPath); } catch { /* best effort cleanup */ }
+      throw err;
     }
-    fsyncDir(dir);
+    closeSync(fd);
+    try {
+      fsyncDir(dir);
+    } catch (err) {
+      try { unlinkSync(lockPath); } catch { /* best effort cleanup */ }
+      throw err;
+    }
     return new StateLock(lockPath, process.pid);
   }
 

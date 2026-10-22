@@ -3,18 +3,21 @@
  * (docs/architecture/persistence.md). All file-backed tests run
  * against real temporary directories — no mocked filesystem.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JobManager, jobToResult, type Job } from '../mcp/jobs.js';
+import { MockProvider } from '../providers/mock.js';
+import { buildHandoffTools } from '../handoff/tools.js';
 import { QuotaLedger, QuotaExceededError, type QuotaPersistence } from '../deliberation/scheduler.js';
 import { HandoffStore } from '../handoff/store.js';
 import type { WitanConfig } from '../config/types.js';
-import { PersistenceHealth } from './health.js';
+import { PersistenceError, PersistenceHealth } from './health.js';
 import { FileJobStore, FileQuotaStore, type QuotaSnapshot } from './stores.js';
+import { ensureStateDir } from './durable-fs.js';
 import { HandoffLog, readCommittedLog, type HandoffEvent } from './handoff-log.js';
 import { StateLock } from './state-dir.js';
 import { openDurableState } from './bootstrap.js';
@@ -206,9 +209,11 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
     const started = first.start({ question: 'persist me' });
     const finished = await waitTerminal(first, started.id);
     expect(finished.result).toBeDefined(); // terminal with a materialized result
-    // Persistence lands when the task settles; give the hook a beat.
-    await new Promise((r) => setTimeout(r, 20));
+    // P1-1 regression: persistence shares the settlement boundary —
+    // the moment a poll can observe the terminal status, the snapshot
+    // is already durable. No sleep: any gap here is the bug.
     expect(existsSync(join(dir, 'jobs.json'))).toBe(true);
+    expect(new FileJobStore(join(dir, 'jobs.json')).load().map((j) => j.id)).toContain(started.id);
 
     const second = new JobManager(mockConfig, { jobStore: store });
     const restored = second.get(started.id);
@@ -250,11 +255,52 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
     const manager = new JobManager(mockConfig, { jobStore: failingStore, health });
     const started = manager.start({ question: 'will complete anyway' });
     const finished = await waitTerminal(manager, started.id);
-    await new Promise((r) => setTimeout(r, 20));
+    // The save attempt happens inside run()'s finally, synchronously
+    // after the terminal status is set — no sleep needed to observe it.
     expect(finished.result).toBeDefined(); // the observation stands in memory
     expect(health.mode).toBe('failed');
     expect(manager.persistenceAnnotation()).toBe('failed');
     expect(() => manager.start({ question: 'nope' })).toThrow(/persistence failed/);
+  });
+
+  it('a timed-out shutdown permanently disables writes; a late-settling task cannot overwrite a successor', async () => {
+    const path = join(dir, 'jobs.json');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    // Hang the first provider call; shutdown() must time out while the task is in flight.
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementationOnce(() => gate.then(() => 'late reply'));
+    try {
+      const health = new PersistenceHealth('durable');
+      const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path), health });
+      const started = manager.start({ question: 'hang' });
+      for (let i = 0; i < 200 && spy.mock.calls.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(spy.mock.calls.length).toBeGreaterThan(0);
+      // Times out instead of rejecting; after this the lock may move on.
+      await manager.shutdown(50);
+      expect(existsSync(path)).toBe(false);
+      // The old task settles late (its provider call finally returns).
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(['completed', 'failed', 'partial', 'blocked']).toContain(finished.status);
+      // P1-2: the late settlement must not have written anything.
+      expect(existsSync(path)).toBe(false);
+      expect(health.mode).toBe('durable'); // no failed write was even attempted
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a write-disabled ledger keeps accounting in memory but stops touching disk', async () => {
+    const qpath = join(dir, 'quota.json');
+    const ledger = new QuotaLedger({ persistence: new FileQuotaStore(qpath) });
+    ledger.disableWrites();
+    let dispatched = 0;
+    await ledger.acquire('k', { rpd: 5 }, undefined, () => { dispatched++; });
+    expect(dispatched).toBe(1);
+    expect(existsSync(qpath)).toBe(false);
+    await expect(ledger.acquire('k', { rpd: 1 })).rejects.toBeInstanceOf(QuotaExceededError);
   });
 });
 
@@ -338,6 +384,33 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
     expect(readFileSync(path)).toEqual(before);
   });
 
+  it('P2-2: a semantically corrupt history fails startup with the file byte-identical, torn tail included', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    // Semantically corrupt the committed history (second handoff for
+    // the same job) AND leave a torn tail behind it.
+    const corrupt = {
+      v: 1, seq_global: 2, at: '2026-10-22T00:00:00.000Z', kind: 'handoff_created',
+      payload: {
+        handoff: {
+          handoff_id: 'h_other', created_at: '2026-10-22T00:00:00.000Z', job_id: 'job-v1',
+          digest: handoff.digest, snapshot: handoff.snapshot,
+          actions: handoff.actions.map((a) => ({ ...a, action_key: a.action_key.replace(handoff.handoff_id, 'h_other') })),
+          dispositions: [], receipts: [],
+        },
+      },
+    };
+    appendFileSync(path, JSON.stringify(corrupt) + '\n' + '{"v":1,"seq_glo'); // torn tail
+    const before = readFileSync(path);
+    // Full bootstrap must refuse without modifying the file — the torn
+    // tail is only repaired after the history validates.
+    process.env.WITAN_STATE_DIR = dir;
+    expect(() => openDurableState()).toThrow(/second handoff for job/);
+    expect(readFileSync(path)).toEqual(before);
+  });
+
   it('replay rejects histories the live store would reject', () => {
     const path = join(dir, 'handoffs.jsonl');
     const jobs = new Map([['job-v1', v1Job('job-v1')]]);
@@ -377,6 +450,77 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
       },
     };
     expect(() => HandoffStore.fromEvents([created, badRef])).toThrow(/unknown action_key/);
+  });
+
+  it('replay rejects records the live validators would reject', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const { committed } = HandoffLog.open(path);
+    const created = committed.events[0];
+    const key = handoff.actions[0].action_key;
+
+    // Tampered native action source with the snapshot/digest untouched.
+    const tamperedSource = structuredClone(created) as HandoffEvent;
+    if (tamperedSource.kind === 'handoff_created') {
+      (tamperedSource.payload.handoff.actions[0] as unknown as Record<string, unknown>).source = { id: 'action-1', title: 'Forged' };
+    }
+    expect(() => HandoffStore.fromEvents([tamperedSource])).toThrow(/differs from the frozen snapshot/);
+
+    // Receipt missing attempt_id/host/at/evidence (intentionally
+    // malformed — cast through unknown, replay must reject it).
+    const thinReceipt = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'r1', action_key: key,
+          outcome: 'succeeded', seq: 1,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([created, thinReceipt])).toThrow(/missing attempt_id\/host\/at/);
+
+    // Receipt with a malformed evidence array.
+    const badEvidence = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'r1', action_key: key,
+          attempt_id: 'a1', host: 'codex', at: '2026-10-22T02:00:00.000Z',
+          outcome: 'succeeded', evidence: [{ kind: 'log' }], seq: 1,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([created, badEvidence])).toThrow(/malformed evidence/);
+
+    // Disposition missing host/at.
+    const thinDisp = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'disposition_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        disposition: {
+          handoff_id: handoff.handoff_id, disposition_id: 'd1', action_key: key,
+          disposition: 'accepted', seq: 1,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([created, thinDisp])).toThrow(/missing host\/at/);
+
+    // Host action missing added_by.
+    const thinHost: HandoffEvent = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'host_action_added',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        action: {
+          action_key: `${handoff.handoff_id}:host:extra`, source_action_id: 'extra',
+          host_added: true, source: { text: 'x' }, added_seq: 1,
+        },
+      },
+    };
+    expect(() => HandoffStore.fromEvents([created, thinHost])).toThrow(/missing source_action_id\/added_by/);
   });
 
   it('the cap blocks only genuinely new handoffs; existing ones stay usable', () => {
@@ -449,5 +593,132 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
     durable.fail('test', new Error('boom'));
     expect(durable.annotation()).toBe('failed');
     expect(() => durable.assertWritable('anything')).toThrow(/restart to reconcile/);
+  });
+
+  it('P2-4: handoff tool errors carry the persistence annotation', async () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const health = new PersistenceHealth('durable');
+    const { store } = wiredHandoffStore(path, health);
+    const tools = buildHandoffTools(store, () => undefined, { persistenceAnnotation: () => health.annotation() });
+    const byName = new Map(tools.map((t) => [t.definition.name, t.handler]));
+    // Validation failure in durable mode: no annotation (healthy is silent).
+    await expect(byName.get('handoff_status')!({ handoff_id: '' })).rejects.toThrow();
+    // Failed mode: the error carries persistence:"failed".
+    health.fail('test', new Error('disk gone'));
+    try {
+      await byName.get('handoff_status')!({ handoff_id: 'h_x' });
+      expect.unreachable();
+    } catch (err) {
+      expect((err as { persistence?: string }).persistence).toBe('failed');
+    }
+  });
+
+  it('P2-5: state dirs are created 0700 and pre-existing loose dirs are tightened or refused', () => {
+    const nested = join(dir, 'a', 'b', 'state');
+    ensureStateDir(nested);
+    for (const d of [join(dir, 'a'), join(dir, 'a', 'b'), nested]) {
+      expect(statSync(d).mode & 0o777).toBe(0o700);
+    }
+    // A pre-existing loose dir is tightened, not silently kept.
+    const loose = join(dir, 'loose');
+    mkdirSync(loose, { recursive: true });
+    chmodSync(loose, 0o755);
+    ensureStateDir(loose);
+    expect(statSync(loose).mode & 0o777).toBe(0o700);
+  });
+
+  it('P2-5: pre-existing state files are tightened to 0600 at startup', () => {
+    process.env.WITAN_STATE_DIR = dir;
+    const qpath = join(dir, 'quota.json');
+    writeFileSync(qpath, JSON.stringify({
+      schema_version: 1, day_counts: {}, limits: {}, last_call_at: {}, cooldown_until: {},
+    }));
+    chmodSync(qpath, 0o644);
+    const state = openDurableState();
+    try {
+      expect(statSync(qpath).mode & 0o777).toBe(0o600);
+    } finally {
+      state.lock.release();
+    }
+  });
+
+  it('volatile mode runs a full job without touching disk', async () => {
+    process.env.WITAN_STATE_DIR = join(dir, 'never-created');
+    const health = new PersistenceHealth('volatile');
+    const manager = new JobManager(mockConfig, { health });
+    expect(manager.persistenceAnnotation()).toBe('volatile');
+    const started = manager.start({ question: 'volatile run' });
+    const finished = await waitTerminal(manager, started.id);
+    expect(finished.result).toBeDefined();
+    expect(existsSync(join(dir, 'never-created'))).toBe(false);
+  });
+
+  it('a failed handoff append halts mutations; the committed prefix still replays cleanly', () => {
+    // Fault injection without mocks: the append itself throws (as a
+    // torn write / EISDIR would), so emit() marks health failed.
+    const health = new PersistenceHealth('durable');
+    const store = new HandoffStore({
+      health,
+      appendEvent: () => { throw new Error('EISDIR: illegal operation on a directory (injected)'); },
+    });
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    expect(() => store.createHandoff((id) => jobs.get(id), 'job-v1')).toThrow(PersistenceError);
+    expect(health.mode).toBe('failed');
+    expect(store.handoffCount).toBe(0); // memory untouched by the failed mutation
+    expect(() => store.createHandoff((id) => jobs.get(id), 'job-v1')).toThrow(/restart to reconcile/);
+    // The committed prefix (empty here) still replays cleanly.
+    expect(HandoffStore.fromEvents([]).handoffCount).toBe(0);
+  });
+
+  it('P2-6: kill -9 mid-run never corrupts state; restart recovers after stale-lock removal', async () => {
+    // Genuine crash test: a child holds the lock and runs a job; we
+    // SIGKILL it, then restart. jobs.json must be valid-or-absent and
+    // openDurableState() must succeed — no torn state is servable.
+    const { spawn } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+    const script = join(dir, 'crash-child.mts');
+    writeFileSync(script, `
+      import { openDurableState } from ${JSON.stringify(join(repoRoot, 'src/persistence/bootstrap.ts'))};
+      import { JobManager } from ${JSON.stringify(join(repoRoot, 'src/mcp/jobs.ts'))};
+      const state = openDurableState(() => {});
+      const manager = new JobManager(() => ({
+        version: 1,
+        participants: { a: { transport: 'mock' } },
+        roles: { deliberators: ['a'], summarizer: 'a', verifier: 'a', decider: 'a' },
+        deliberation: { max_rounds: 1 },
+      }), { jobStore: state.jobStore, health: state.health });
+      const job = manager.start({ question: 'crash me' });
+      console.log('ready ' + job.id);
+      setInterval(() => {}, 1000);
+    `);
+    const child = spawn(process.execPath, ['--import', 'tsx', script], {
+      env: { ...process.env, WITAN_STATE_DIR: dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('crash child never became ready')), 15000);
+      child.stdout!.on('data', (d) => {
+        out += String(d);
+        if (out.includes('ready')) { clearTimeout(timer); resolve(); }
+      });
+      child.on('error', reject);
+    });
+    child.kill('SIGKILL');
+    await new Promise((r) => child.on('close', r));
+    // The dead child left a stale lock: the operator removes it after
+    // confirming the process is gone, then restart must succeed.
+    rmSync(join(dir, 'lock'), { force: true });
+    const state = openDurableState();
+    try {
+      expect(state.health.mode).toBe('durable');
+      // Whatever survived is a valid terminal set (possibly empty).
+      for (const j of state.jobStore.load()) {
+        expect(['completed', 'partial', 'blocked', 'failed']).toContain(j.status);
+      }
+    } finally {
+      state.lock.release();
+    }
   });
 });

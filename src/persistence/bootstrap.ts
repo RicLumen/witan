@@ -7,8 +7,8 @@
  */
 import { join } from 'node:path';
 import { HandoffStore } from '../handoff/store.js';
-import { ensureStateDir } from './durable-fs.js';
-import { HandoffLog, type HandoffEvent } from './handoff-log.js';
+import { ensureStateDir, tightenFileMode } from './durable-fs.js';
+import { HandoffLog, readCommittedLog, type HandoffEvent } from './handoff-log.js';
 import { PersistenceHealth } from './health.js';
 import { StateLock, resolveStateDir } from './state-dir.js';
 import { FileJobStore, FileQuotaStore } from './stores.js';
@@ -31,12 +31,20 @@ export function openDurableState(onDiagnostic: (msg: string) => void = () => {})
     const health = new PersistenceHealth('durable');
     const quotaStore = new FileQuotaStore(join(dir, 'quota.json'), health);
     const jobStore = new FileJobStore(join(dir, 'jobs.json'), health);
+    // P2-5: tighten pre-existing state files before serving; a file we
+    // did not create may carry loose permissions.
+    for (const f of ['quota.json', 'jobs.json', 'handoffs.jsonl']) tightenFileMode(join(dir, f));
     // Validate everything before serving: quota + jobs parse/version,
-    // handoff log framing (with torn-tail repair), then the full
-    // semantic replay of the handoff history.
+    // then the full semantic replay of the handoff history.
     quotaStore.load();
     jobStore.load();
-    const { log, committed } = HandoffLog.open(join(dir, 'handoffs.jsonl'), onDiagnostic);
+    const handoffPath = join(dir, 'handoffs.jsonl');
+    // P2-2: the complete history (framing AND semantics) is validated
+    // read-only BEFORE HandoffLog.open truncates a torn tail — a
+    // semantically corrupt history must fail startup with the file
+    // byte-identical, even when a torn tail is present.
+    HandoffStore.fromEvents(readCommittedLog(handoffPath).events);
+    const { log, committed } = HandoffLog.open(handoffPath, onDiagnostic);
     HandoffStore.fromEvents(committed.events);
     return { dir, health, lock, quotaStore, jobStore, handoffLog: log, handoffEvents: committed.events };
   } catch (err) {

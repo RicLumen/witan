@@ -8,21 +8,65 @@
  */
 import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync,
-  readFileSync, renameSync, truncateSync, unlinkSync, writeFileSync,
+  readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 export const STATE_FILE_MODE = 0o600;
+export const STATE_DIR_MODE = 0o700;
 
 let tmpCounter = 0;
 
-export function ensureStateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Best effort: a pre-existing dir with other perms is the user's call.
+function checkMode(path: string, want: number, what: string): void {
+  const got = statSync(path).mode & 0o777;
+  if (got !== want) {
+    throw new Error(
+      `witan state: cannot secure ${what} ${path} (mode ${got.toString(8)}, need ${want.toString(8)}); ` +
+      'refusing to write sensitive state into a loosely-permissioned path'
+    );
   }
+}
+
+/**
+ * Create the state directory (and any missing ancestors) with tight
+ * permissions. P1-3: every newly created directory's PARENT is
+ * fsynced, so the new directory entry itself is durable — without
+ * this, a power loss on first run could lose the whole confirmed
+ * state tree. P2-5: permissions are enforced, not best-effort: a
+ * chmod failure or a mode that cannot be tightened is a hard error.
+ */
+export function ensureStateDir(dir: string): void {
+  const abs = resolve(dir);
+  const missing: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    missing.unshift(cur);
+    const parent = dirname(cur);
+    if (parent === cur) break; // filesystem root — cannot happen for a usable path
+    cur = parent;
+  }
+  mkdirSync(abs, { recursive: true, mode: STATE_DIR_MODE });
+  for (const d of missing) {
+    chmodSync(d, STATE_DIR_MODE);
+    checkMode(d, STATE_DIR_MODE, 'state directory');
+  }
+  // The state dir itself must be tight even when it pre-existed.
+  chmodSync(abs, STATE_DIR_MODE);
+  checkMode(abs, STATE_DIR_MODE, 'state directory');
+  // Fsync every parent that gained a new child entry (top-down).
+  for (const d of missing) fsyncDir(dirname(d));
+}
+
+/**
+ * P2-5: tighten an existing state file to 0600; throw clearly when it
+ * cannot be done. Called at startup for every state file that
+ * already exists — `open(..., 'a', 0600)` only sets the mode for
+ * files it creates, it never tightens a pre-existing one.
+ */
+export function tightenFileMode(path: string): void {
+  if (!existsSync(path)) return;
+  chmodSync(path, STATE_FILE_MODE);
+  checkMode(path, STATE_FILE_MODE, 'state file');
 }
 
 export function fsyncDir(dir: string): void {

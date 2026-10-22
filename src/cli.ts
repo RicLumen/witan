@@ -67,6 +67,10 @@ program
     const { QuotaLedger, QuotaScheduler } = await import('./deliberation/scheduler.js');
     let lock: { release(): void } | undefined;
     let scheduler: InstanceType<typeof QuotaScheduler> | undefined;
+    // P2-3: lock acquisition and quota setup live INSIDE the
+    // try/finally — a failure between acquire() and the old try block
+    // (e.g. a corrupt quota.json) used to leak the lock.
+    try {
     if (!isVolatileOptIn()) {
       const dir = resolveStateDir();
       ensureStateDir(dir);
@@ -82,7 +86,6 @@ program
       scheduler = new QuotaScheduler(200, ledger, { quotaGroups });
     }
 
-    try {
     if (protocol === 'v2') {
       await runDeliberateV2(topic, config, opts, scheduler);
       return;

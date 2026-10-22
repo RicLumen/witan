@@ -208,8 +208,15 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
             content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
           });
         } catch (err) {
+          // P2-4: a handler may attach the persistence mode to its
+          // error (see handoff tools) — surface it so a failed or
+          // volatile-mode call never reports a bare { error }.
+          const ann = (err as { persistence?: unknown }).persistence;
           reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify({ error: (err as Error).message }) }],
+            content: [{ type: 'text', text: JSON.stringify({
+              error: (err as Error).message,
+              ...(typeof ann === 'string' ? { persistence: ann } : {}),
+            }) }],
             isError: true,
           });
         }
