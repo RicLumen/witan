@@ -23,6 +23,20 @@ import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
+import type { PersistenceHealth } from '../persistence/health.js';
+
+/** Durable job backing (spec: docs/architecture/persistence.md). */
+export interface JobStore {
+  load(): Job[];
+  save(jobs: Job[]): void;
+}
+
+export interface JobManagerOptions {
+  jobStore?: JobStore;
+  health?: PersistenceHealth;
+  /** Inject the shared quota ledger (e.g. a persistence-backed one). */
+  ledger?: QuotaLedger;
+}
 
 export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
 
@@ -65,13 +79,48 @@ const TERMINAL: ReadonlySet<JobStatus> = new Set(['completed', 'partial', 'block
 export class JobManager {
   private jobs = new Map<string, Job>();
   /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
-  private readonly ledger = new QuotaLedger();
+  private readonly ledger: QuotaLedger;
   private closing = false;
   private shutdownTask?: Promise<void>;
   private readonly controllers = new Map<string, AbortController>();
   private readonly tasks = new Map<string, Promise<void>>();
+  private readonly jobStore?: JobStore;
+  private readonly health?: PersistenceHealth;
 
-  constructor(private readonly getConfig: () => WitanConfig) {}
+  constructor(private readonly getConfig: () => WitanConfig, opts: JobManagerOptions = {}) {
+    this.ledger = opts.ledger ?? new QuotaLedger();
+    this.jobStore = opts.jobStore;
+    this.health = opts.health;
+    if (this.jobStore) {
+      // Restore terminal jobs (array order = insertion order, which is
+      // also the eviction tie-break). Running jobs are never persisted:
+      // after a restart they honestly do not exist.
+      const restored = this.jobStore.load().filter((j) => TERMINAL.has(j.status));
+      for (const job of restored.slice(-MAX_FINISHED_JOBS)) this.jobs.set(job.id, job);
+    }
+  }
+
+  /** Value for the `persistence` response field; undefined in healthy durable mode. */
+  persistenceAnnotation(): 'volatile' | 'failed' | undefined {
+    return this.health?.annotation();
+  }
+
+  /**
+   * Persist the settled terminal set (post-eviction, insertion order).
+   * Terminal settlement is a system observation, not a caller
+   * mutation: it stands in memory even if this write fails — the
+   * store marks health failed (halting further mutations) and a
+   * restart decides from disk.
+   */
+  private persistFinished(): void {
+    if (!this.jobStore) return;
+    const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
+    try {
+      this.jobStore.save(finished);
+    } catch {
+      // Already recorded by health.fail inside the store.
+    }
+  }
 
   static validateStatusArgs(raw: unknown): string {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
@@ -161,6 +210,7 @@ export class JobManager {
 
   start(rawArgs: unknown): Job {
     if (this.closing) throw new Error('deliberate: server is shutting down; new jobs are rejected');
+    this.health?.assertWritable('deliberate');
     const args = JobManager.validateArgs(rawArgs);
 
     const running = [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status)).length;
@@ -195,7 +245,11 @@ export class JobManager {
       job.status = 'failed';
       job.error = (err as Error).message;
       job.finishedAt = new Date().toISOString();
-    }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
+    }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); })
+      // Single persistence hook covering every terminal path (the
+      // run() body, its failure transition, and the outer catch above):
+      // by the time the task settles, settlement + eviction are done.
+      .finally(() => { if (TERMINAL.has(job.status)) this.persistFinished(); });
     return job;
   }
 
@@ -292,13 +346,14 @@ function buildTopic(args: DeliberateArgs): string {
 }
 
 /** Fixed return shape — hosts parse this, not our internals. */
-export function jobToResult(job: Job): Record<string, unknown> {
+export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Record<string, unknown> {
   const base = {
     job_id: job.id,
     status: job.status,
     progress: job.progress,
     started_at: job.startedAt,
     finished_at: job.finishedAt ?? null,
+    ...(persistence ? { persistence } : {}),
   };
   if (job.error) return { ...base, error: job.error };
   // R-20：v2 返回原生 result-v2（带 protocol_version 判别）；v1 形状保持原样
