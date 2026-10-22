@@ -1,9 +1,10 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
     // scratch/ holds untracked review transcripts and reviewer experiments;
-    // never let a stray *.test.ts there break the suite.
-    exclude: ['**/node_modules/**', '**/dist/**', 'scratch/**'],
+    // never let a stray *.test.ts there break the suite. Spread the defaults
+    // first: an explicit exclude replaces them wholesale (incl. **/.git/**).
+    exclude: [...configDefaults.exclude, 'scratch/**'],
   },
 });

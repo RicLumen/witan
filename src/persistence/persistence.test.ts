@@ -25,8 +25,15 @@ import { openDurableState } from './bootstrap.js';
 import { buildStateExport } from './export.js';
 
 let dir: string;
+// Several groups point WITAN_STATE_DIR at the per-test temp dir; restore
+// the ambient value after every test so no group leaks it into the next.
+const savedEnv = process.env.WITAN_STATE_DIR;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'witan-persist-')); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  if (savedEnv === undefined) delete process.env.WITAN_STATE_DIR;
+  else process.env.WITAN_STATE_DIR = savedEnv;
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const mockConfig = (): WitanConfig => ({
   version: 1,
@@ -846,12 +853,6 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
 });
 
 describe('bootstrap and export (acceptance 5, 8, 10)', () => {
-  const savedEnv = process.env.WITAN_STATE_DIR;
-  afterEach(() => {
-    if (savedEnv === undefined) delete process.env.WITAN_STATE_DIR;
-    else process.env.WITAN_STATE_DIR = savedEnv;
-  });
-
   it('durable startup holds the lock, validates files, and fails closed on a bad version', () => {
     process.env.WITAN_STATE_DIR = dir;
     const first = openDurableState();
