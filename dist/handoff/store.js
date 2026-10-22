@@ -97,6 +97,37 @@ export function validateDispositionArgs(raw) {
         out.note = note;
     return out;
 }
+/**
+ * Round-3 P2: field-shape validators shared by the live arg validators
+ * and the replay path, so a history the live store would have rejected
+ * is rejected at startup too. `tool` is the error prefix: the live
+ * validators pass their tool name, replay passes a `replay:<kind>` tag
+ * whose errors are re-wrapped by replay()'s startup-refusal message.
+ */
+export function validateEvidenceItems(tool, evidence) {
+    if (!Array.isArray(evidence))
+        throw new Error(`${tool}: evidence must be an array (possibly empty)`);
+    return evidence.map((e, i) => {
+        if (!isPlainObject(e))
+            throw new Error(`${tool}: evidence[${i}] must be an object`);
+        rejectUnknownKeys(tool, e, ['kind', 'ref', 'note']);
+        const kind = reqString(tool, e, 'kind');
+        const ref = reqString(tool, e, 'ref');
+        const note = optString(tool, e, 'note');
+        return note === undefined ? { kind, ref } : { kind, ref, note };
+    });
+}
+export function validateVerificationField(tool, raw) {
+    if (raw.verification === undefined)
+        return undefined;
+    if (!isPlainObject(raw.verification))
+        throw new Error(`${tool}: verification must be an object when provided`);
+    rejectUnknownKeys(tool, raw.verification, ['method', 'by']);
+    return {
+        method: reqString(tool, raw.verification, 'method'),
+        by: reqString(tool, raw.verification, 'by'),
+    };
+}
 export function validateReceiptArgs(raw) {
     const tool = 'report_receipt';
     if (!isPlainObject(raw))
@@ -109,21 +140,7 @@ export function validateReceiptArgs(raw) {
     if (!OUTCOMES.includes(outcome)) {
         throw new Error(`${tool}: outcome must be one of ${OUTCOMES.join(' | ')}`);
     }
-    if (!Array.isArray(raw.evidence))
-        throw new Error(`${tool}: evidence must be an array (possibly empty)`);
-    const evidence = raw.evidence.map((e, i) => {
-        if (!isPlainObject(e))
-            throw new Error(`${tool}: evidence[${i}] must be an object`);
-        rejectUnknownKeys(tool, e, ['kind', 'ref', 'note']);
-        const item = {
-            kind: reqString(tool, e, 'kind'),
-            ref: reqString(tool, e, 'ref'),
-        };
-        const note = optString(tool, e, 'note');
-        if (note !== undefined)
-            item.note = note;
-        return item;
-    });
+    const evidence = validateEvidenceItems(tool, raw.evidence);
     const out = {
         handoff_id: reqString(tool, raw, 'handoff_id'),
         receipt_id: reqString(tool, raw, 'receipt_id'),
@@ -140,16 +157,67 @@ export function validateReceiptArgs(raw) {
     const summary = optString(tool, raw, 'summary');
     if (summary !== undefined)
         out.summary = summary;
-    if (raw.verification !== undefined) {
-        if (!isPlainObject(raw.verification))
-            throw new Error(`${tool}: verification must be an object when provided`);
-        rejectUnknownKeys(tool, raw.verification, ['method', 'by']);
-        out.verification = {
-            method: reqString(tool, raw.verification, 'method'),
-            by: reqString(tool, raw.verification, 'by'),
-        };
-    }
+    const verification = validateVerificationField(tool, raw);
+    if (verification !== undefined)
+        out.verification = verification;
     return out;
+}
+/**
+ * Round-3 P2: stored-record shape validators for the replay path. Each
+ * mirrors its live counterpart's field rules exactly (non-blank strings
+ * via reqString, the shared evidence/verification validators, no
+ * unknown keys) — the storage-consistency checks (seq order, refs,
+ * digests, duplicates) stay in replay() itself, which needs the
+ * accumulated state.
+ */
+function validateReplayHostAction(action) {
+    const tool = 'replay:host_action_added';
+    rejectUnknownKeys(tool, action, [
+        'action_key', 'source_action_id', 'host_added', 'source', 'added_by', 'added_seq',
+    ]);
+    if (action.host_added !== true)
+        throw new Error(`${tool}: host_added must be true`);
+    reqString(tool, action, 'action_key');
+    reqString(tool, action, 'source_action_id');
+    reqString(tool, action, 'added_by');
+    // The live path always stores the host action's content object.
+    if (!isPlainObject(action.source))
+        throw new Error(`${tool}: source must be an object`);
+}
+function validateReplayDisposition(d) {
+    const tool = 'replay:disposition_recorded';
+    rejectUnknownKeys(tool, d, [
+        'handoff_id', 'disposition_id', 'action_key', 'disposition', 'host', 'at', 'note', 'seq',
+    ]);
+    reqString(tool, d, 'handoff_id');
+    reqString(tool, d, 'disposition_id');
+    reqString(tool, d, 'action_key');
+    if (!DISPOSITIONS.includes(d.disposition)) {
+        throw new Error(`${tool}: disposition must be one of ${DISPOSITIONS.join(' | ')}`);
+    }
+    reqString(tool, d, 'host');
+    reqString(tool, d, 'at');
+    optString(tool, d, 'note');
+}
+function validateReplayReceipt(r) {
+    const tool = 'replay:receipt_recorded';
+    rejectUnknownKeys(tool, r, [
+        'handoff_id', 'receipt_id', 'package_digest', 'action_key', 'attempt_id',
+        'host', 'at', 'outcome', 'summary', 'evidence', 'verification', 'seq',
+    ]);
+    reqString(tool, r, 'handoff_id');
+    reqString(tool, r, 'receipt_id');
+    reqString(tool, r, 'action_key');
+    reqString(tool, r, 'attempt_id');
+    if (!OUTCOMES.includes(r.outcome)) {
+        throw new Error(`${tool}: outcome must be one of ${OUTCOMES.join(' | ')}`);
+    }
+    reqString(tool, r, 'host');
+    reqString(tool, r, 'at');
+    optString(tool, r, 'package_digest');
+    optString(tool, r, 'summary');
+    validateEvidenceItems(tool, r.evidence);
+    validateVerificationField(tool, r);
 }
 /** Build the frozen decision snapshot from a job's materialized result. Throws when no result exists yet. */
 export function snapshotFromJob(job) {
@@ -400,7 +468,6 @@ export class HandoffStore {
     replay(events) {
         const invalid = (ev, why) => new Error(`handoffs.jsonl: invalid history at seq_global ${ev.seq_global}: ${why}; refusing to start — the file was not modified`);
         const isInt = (v) => typeof v === 'number' && Number.isInteger(v);
-        const isNonBlank = (v) => typeof v === 'string' && v.trim() !== '';
         let lastGlobal = 0;
         for (const ev of events) {
             if (!isInt(ev.seq_global) || ev.seq_global <= lastGlobal) {
@@ -410,10 +477,22 @@ export class HandoffStore {
             switch (ev.kind) {
                 case 'handoff_created': {
                     const h = ev.payload?.handoff;
-                    if (!h || typeof h !== 'object' || typeof h.handoff_id !== 'string' || !h.handoff_id ||
-                        typeof h.job_id !== 'string' || typeof h.digest !== 'string' ||
-                        typeof h.created_at !== 'string' || !isPlainObject(h.snapshot) || !Array.isArray(h.actions)) {
+                    if (!h || typeof h !== 'object' || !isPlainObject(h.snapshot) || !Array.isArray(h.actions)) {
                         throw invalid(ev, 'handoff_created payload is not a complete handoff record');
+                    }
+                    // Round-3 P2: the live path always writes non-blank ids and a
+                    // fixed record shape — replay enforces the same.
+                    try {
+                        rejectUnknownKeys('replay:handoff_created', h, [
+                            'handoff_id', 'created_at', 'job_id', 'digest', 'snapshot', 'actions', 'dispositions', 'receipts',
+                        ]);
+                        reqString('replay:handoff_created', h, 'handoff_id');
+                        reqString('replay:handoff_created', h, 'job_id');
+                        reqString('replay:handoff_created', h, 'digest');
+                        reqString('replay:handoff_created', h, 'created_at');
+                    }
+                    catch (e) {
+                        throw invalid(ev, e.message);
                     }
                     if (this.byId.has(h.handoff_id))
                         throw invalid(ev, `duplicate create for handoff ${h.handoff_id}`);
@@ -427,8 +506,18 @@ export class HandoffStore {
                         throw invalid(ev, 'digest does not match the frozen snapshot');
                     const keys = new Set();
                     for (const a of h.actions) {
-                        if (!isPlainObject(a) || typeof a.action_key !== 'string' || a.host_added !== false) {
-                            throw invalid(ev, 'handoff_created actions must be native actions with string keys');
+                        if (!isPlainObject(a) || a.host_added !== false) {
+                            throw invalid(ev, 'handoff_created actions must be native actions');
+                        }
+                        try {
+                            rejectUnknownKeys('replay:handoff_created', a, [
+                                'action_key', 'source_action_id', 'host_added', 'source',
+                            ]);
+                            reqString('replay:handoff_created', a, 'action_key');
+                            reqString('replay:handoff_created', a, 'source_action_id');
+                        }
+                        catch (e) {
+                            throw invalid(ev, e.message);
                         }
                         if (keys.has(a.action_key))
                             throw invalid(ev, `duplicate action_key ${a.action_key}`);
@@ -473,15 +562,18 @@ export class HandoffStore {
                     const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
                     if (!h)
                         throw invalid(ev, `host_action_added references unknown handoff ${String(handoff_id)}`);
-                    if (!isPlainObject(action) || action.host_added !== true ||
-                        action.action_key !== `${h.handoff_id}:host:${action.source_action_id}`) {
+                    if (!isPlainObject(action))
                         throw invalid(ev, 'host_action_added payload is not a well-formed host action');
+                    // Round-3 P2: field rules mirror the live validators — a record
+                    // the live store would reject is rejected here too.
+                    try {
+                        validateReplayHostAction(action);
                     }
-                    // P2-1: the live path requires source_action_id and host —
-                    // replay must not accept records the live store would reject.
-                    if (typeof action.source_action_id !== 'string' || !action.source_action_id ||
-                        typeof action.added_by !== 'string' || !action.added_by) {
-                        throw invalid(ev, 'host_action_added payload is missing source_action_id/added_by');
+                    catch (e) {
+                        throw invalid(ev, e.message);
+                    }
+                    if (action.action_key !== `${h.handoff_id}:host:${action.source_action_id}`) {
+                        throw invalid(ev, 'host_action_added action_key does not match its source_action_id');
                     }
                     if (h.actions.some((a) => a.action_key === action.action_key)) {
                         throw invalid(ev, `duplicate action_key ${action.action_key}`);
@@ -498,14 +590,21 @@ export class HandoffStore {
                     const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
                     if (!h)
                         throw invalid(ev, `disposition_recorded references unknown handoff ${String(handoff_id)}`);
-                    if (!isPlainObject(disposition) || typeof disposition.disposition_id !== 'string' ||
-                        !DISPOSITIONS.includes(disposition.disposition)) {
+                    if (!isPlainObject(disposition)) {
                         throw invalid(ev, 'disposition_recorded payload is not a well-formed disposition');
                     }
-                    // P2-1: host/at are required by the live validator.
-                    if (typeof disposition.host !== 'string' || !disposition.host ||
-                        typeof disposition.at !== 'string' || !disposition.at) {
-                        throw invalid(ev, 'disposition_recorded payload is missing host/at');
+                    // Round-3 P2: field rules mirror the live validators — a record
+                    // the live store would reject is rejected here too.
+                    try {
+                        validateReplayDisposition(disposition);
+                    }
+                    catch (e) {
+                        throw invalid(ev, e.message);
+                    }
+                    // Round-3 P2: the disposition's own handoff_id must match the
+                    // event payload's, as already enforced for receipts.
+                    if (disposition.handoff_id !== handoff_id) {
+                        throw invalid(ev, 'disposition_recorded disposition handoff_id does not match the event payload');
                     }
                     if (!h.actions.some((a) => a.action_key === disposition.action_key)) {
                         throw invalid(ev, `disposition references unknown action_key ${String(disposition.action_key)}`);
@@ -525,26 +624,22 @@ export class HandoffStore {
                     const h = typeof handoff_id === 'string' ? this.byId.get(handoff_id) : undefined;
                     if (!h)
                         throw invalid(ev, `receipt_recorded references unknown handoff ${String(handoff_id)}`);
-                    if (!isPlainObject(receipt) || typeof receipt.receipt_id !== 'string' ||
-                        !OUTCOMES.includes(receipt.outcome)) {
+                    if (!isPlainObject(receipt)) {
                         throw invalid(ev, 'receipt_recorded payload is not a well-formed receipt');
                     }
-                    // P2-1: the live validator requires attempt_id, host, at and
-                    // an evidence array — replay must enforce the same set.
-                    if (typeof receipt.attempt_id !== 'string' || !receipt.attempt_id ||
-                        typeof receipt.host !== 'string' || !receipt.host ||
-                        typeof receipt.at !== 'string' || !receipt.at) {
-                        throw invalid(ev, 'receipt_recorded payload is missing attempt_id/host/at');
+                    // Round-3 P2: field rules mirror the live validators — a record
+                    // the live store would reject is rejected here too.
+                    try {
+                        validateReplayReceipt(receipt);
+                    }
+                    catch (e) {
+                        throw invalid(ev, e.message);
                     }
                     // P2-1 (re-review): the receipt's own handoff_id must match the
                     // event payload's — a receipt filed under the wrong handoff
                     // was previously accepted.
                     if (receipt.handoff_id !== handoff_id) {
                         throw invalid(ev, 'receipt_recorded receipt handoff_id does not match the event payload');
-                    }
-                    if (!Array.isArray(receipt.evidence) || !receipt.evidence.every((e) => isPlainObject(e) && isNonBlank(e.kind) &&
-                        isNonBlank(e.ref))) {
-                        throw invalid(ev, 'receipt_recorded payload has a malformed evidence array');
                     }
                     if (!h.actions.some((a) => a.action_key === receipt.action_key)) {
                         throw invalid(ev, `receipt references unknown action_key ${String(receipt.action_key)}`);
