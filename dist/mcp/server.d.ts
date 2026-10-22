@@ -36,6 +36,22 @@ export interface McpServerOptions {
  * attachment is only a fallback.
  */
 export declare function toolErrorPayload(err: unknown, persistenceAnnotation?: () => 'volatile' | 'failed' | undefined): Record<string, unknown>;
+/**
+ * Round-3 P2: the tools/call dispatch as a pure, testable unit — the
+ * single place where a tool handler's throw becomes an MCP error
+ * response. Exported so tests can verify the COMPLETE response object
+ * (isError + annotated payload), not just the payload builder.
+ */
+export declare function dispatchToolCall(opts: Pick<McpServerOptions, 'persistenceAnnotation'>, tool: {
+    definition: ToolDefinition;
+    handler: ToolHandler;
+}, args: Record<string, unknown>): Promise<{
+    content: {
+        type: string;
+        text: string;
+    }[];
+    isError?: true;
+}>;
 export declare const MAX_INPUT_FRAME_BYTES: number;
 /** Incremental newline framing; discard an oversized frame through its delimiter. */
 export declare class InputFrameParser {

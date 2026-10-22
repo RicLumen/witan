@@ -29,6 +29,24 @@ export function toolErrorPayload(err, persistenceAnnotation) {
         ...(typeof ann === 'string' ? { persistence: ann } : {}),
     };
 }
+/**
+ * Round-3 P2: the tools/call dispatch as a pure, testable unit — the
+ * single place where a tool handler's throw becomes an MCP error
+ * response. Exported so tests can verify the COMPLETE response object
+ * (isError + annotated payload), not just the payload builder.
+ */
+export async function dispatchToolCall(opts, tool, args) {
+    try {
+        const output = await tool.handler(args);
+        return { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }] };
+    }
+    catch (err) {
+        return {
+            content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
+            isError: true,
+        };
+    }
+}
 // Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
 export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
 /** Incremental newline framing; discard an oversized frame through its delimiter. */
@@ -189,18 +207,8 @@ export async function runMcpServer(opts) {
                     replyError(req.id, -32602, `Unknown tool: ${name}`);
                     return;
                 }
-                try {
-                    const output = await tool.handler((args ?? {}));
-                    reply(req.id, {
-                        content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-                    });
-                }
-                catch (err) {
-                    reply(req.id, {
-                        content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
-                        isError: true,
-                    });
-                }
+                const response = await dispatchToolCall(opts, tool, (args ?? {}));
+                reply(req.id, response);
                 return;
             }
             default:

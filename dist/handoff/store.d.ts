@@ -24,6 +24,22 @@ export interface AddHostActionInput {
 }
 export declare function validateAddHostActionArgs(raw: unknown): AddHostActionInput;
 export declare function validateDispositionArgs(raw: unknown): DispositionInput;
+/**
+ * Round-3 P2: field-shape validators shared by the live arg validators
+ * and the replay path, so a history the live store would have rejected
+ * is rejected at startup too. `tool` is the error prefix: the live
+ * validators pass their tool name, replay passes a `replay:<kind>` tag
+ * whose errors are re-wrapped by replay()'s startup-refusal message.
+ */
+export declare function validateEvidenceItems(tool: string, evidence: unknown): {
+    kind: string;
+    ref: string;
+    note?: string;
+}[];
+export declare function validateVerificationField(tool: string, raw: Record<string, unknown>): {
+    method: string;
+    by: string;
+} | undefined;
 export declare function validateReceiptArgs(raw: unknown): ReceiptInput;
 /** Build the frozen decision snapshot from a job's materialized result. Throws when no result exists yet. */
 export declare function snapshotFromJob(job: Job): DecisionSnapshot;

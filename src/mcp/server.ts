@@ -67,6 +67,28 @@ export function toolErrorPayload(
   };
 }
 
+/**
+ * Round-3 P2: the tools/call dispatch as a pure, testable unit — the
+ * single place where a tool handler's throw becomes an MCP error
+ * response. Exported so tests can verify the COMPLETE response object
+ * (isError + annotated payload), not just the payload builder.
+ */
+export async function dispatchToolCall(
+  opts: Pick<McpServerOptions, 'persistenceAnnotation'>,
+  tool: { definition: ToolDefinition; handler: ToolHandler },
+  args: Record<string, unknown>,
+): Promise<{ content: { type: string; text: string }[]; isError?: true }> {
+  try {
+    const output = await tool.handler(args);
+    return { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }] };
+  } catch (err) {
+    return {
+      content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
+      isError: true,
+    };
+  }
+}
+
 // Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
 export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -225,17 +247,8 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
           replyError(req.id as string | number, -32602, `Unknown tool: ${name}`);
           return;
         }
-        try {
-          const output = await tool.handler((args ?? {}) as Record<string, unknown>);
-          reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-          });
-        } catch (err) {
-          reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
-            isError: true,
-          });
-        }
+        const response = await dispatchToolCall(opts, tool, (args ?? {}) as Record<string, unknown>);
+        reply(req.id as string | number, response);
         return;
       }
       default:
