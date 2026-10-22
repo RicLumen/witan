@@ -1,4 +1,17 @@
 import { type RetryOptions } from '../utils/retry.js';
+import type { PersistenceHealth } from '../persistence/health.js';
+import { type QuotaSnapshot } from '../persistence/stores.js';
+/** Durable quota backing (spec: docs/architecture/persistence.md). */
+export interface QuotaPersistence {
+    load(): QuotaSnapshot | undefined;
+    save(snapshot: QuotaSnapshot): void;
+}
+export interface QuotaLedgerOptions {
+    persistence?: QuotaPersistence;
+    health?: PersistenceHealth;
+    /** Clock injection for tests (midnight-crossing cases). Defaults to real time. */
+    now?: () => Date;
+}
 export interface QuotaConfig {
     rpm?: number;
     rpd?: number;
@@ -14,6 +27,16 @@ export declare class QuotaLedger {
     private queues;
     private cooldownUntil;
     private limits;
+    private readonly persistence?;
+    private readonly health?;
+    private readonly nowFn?;
+    constructor(opts?: QuotaLedgerOptions);
+    private now;
+    private nowMs;
+    private today;
+    private snapshot;
+    /** Synchronous durable write; failures propagate (the store marks health failed). */
+    private persist;
     cooldown(key: string, ms: number): void;
     acquire(key: string, quota: QuotaConfig | undefined, signal?: AbortSignal | undefined, dispatch?: () => void): Promise<void>;
 }

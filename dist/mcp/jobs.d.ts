@@ -1,6 +1,19 @@
 import type { WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { type DeliberationResult } from '../deliberation/protocol.js';
+import { QuotaLedger } from '../deliberation/scheduler.js';
+import type { PersistenceHealth } from '../persistence/health.js';
+/** Durable job backing (spec: docs/architecture/persistence.md). */
+export interface JobStore {
+    load(): Job[];
+    save(jobs: Job[]): void;
+}
+export interface JobManagerOptions {
+    jobStore?: JobStore;
+    health?: PersistenceHealth;
+    /** Inject the shared quota ledger (e.g. a persistence-backed one). */
+    ledger?: QuotaLedger;
+}
 export type JobStatus = 'running' | 'timeout' | 'completed' | 'partial' | 'blocked' | 'failed';
 export interface Job {
     id: string;
@@ -40,7 +53,19 @@ export declare class JobManager {
     private shutdownTask?;
     private readonly controllers;
     private readonly tasks;
-    constructor(getConfig: () => WitanConfig);
+    private readonly jobStore?;
+    private readonly health?;
+    constructor(getConfig: () => WitanConfig, opts?: JobManagerOptions);
+    /** Value for the `persistence` response field; undefined in healthy durable mode. */
+    persistenceAnnotation(): 'volatile' | 'failed' | undefined;
+    /**
+     * Persist the settled terminal set (post-eviction, insertion order).
+     * Terminal settlement is a system observation, not a caller
+     * mutation: it stands in memory even if this write fails — the
+     * store marks health failed (halting further mutations) and a
+     * restart decides from disk.
+     */
+    private persistFinished;
     static validateStatusArgs(raw: unknown): string;
     shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
@@ -52,7 +77,7 @@ export declare class JobManager {
     private run;
 }
 /** Fixed return shape — hosts parse this, not our internals. */
-export declare function jobToResult(job: Job): Record<string, unknown>;
+export declare function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Record<string, unknown>;
 export declare const DELIBERATE_TOOL: {
     name: string;
     description: string;

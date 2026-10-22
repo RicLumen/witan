@@ -1,6 +1,7 @@
 /** Shared account quotas, with a per-deliberation budget for actual attempts. */
 import { abortable, currentSignal, delay, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { retryAfterMs, withRetry } from '../utils/retry.js';
+import { SCHEMA_VERSION } from '../persistence/stores.js';
 export class QuotaExceededError extends Error {
     constructor(message) {
         super(message);
@@ -13,15 +14,83 @@ export class QuotaLedger {
     queues = new Map();
     cooldownUntil = new Map();
     limits = new Map();
+    persistence;
+    health;
+    nowFn;
+    constructor(opts = {}) {
+        this.persistence = opts.persistence;
+        this.health = opts.health;
+        this.nowFn = opts.now;
+        if (this.persistence) {
+            // Restore durable state: today's counts, all learned limits, and
+            // pacing/cooldown timestamps (restart must not reset throttling).
+            const snap = this.persistence.load();
+            if (snap) {
+                const today = this.today();
+                for (const [key, entry] of Object.entries(snap.day_counts)) {
+                    if (entry.day === today)
+                        this.dayCount.set(key, { ...entry });
+                }
+                for (const [key, limit] of Object.entries(snap.limits))
+                    this.limits.set(key, { ...limit });
+                for (const [key, at] of Object.entries(snap.last_call_at))
+                    this.lastCallAt.set(key, at);
+                for (const [key, at] of Object.entries(snap.cooldown_until))
+                    this.cooldownUntil.set(key, at);
+            }
+        }
+    }
+    now() {
+        return this.nowFn ? this.nowFn() : new Date();
+    }
+    nowMs() {
+        return this.now().getTime();
+    }
+    today() {
+        return this.now().toISOString().slice(0, 10);
+    }
+    snapshot() {
+        return {
+            schema_version: SCHEMA_VERSION,
+            day_counts: Object.fromEntries([...this.dayCount.entries()].map(([k, v]) => [k, { ...v }])),
+            limits: Object.fromEntries([...this.limits.entries()].map(([k, v]) => [k, { ...v }])),
+            last_call_at: Object.fromEntries(this.lastCallAt.entries()),
+            cooldown_until: Object.fromEntries(this.cooldownUntil.entries()),
+        };
+    }
+    /** Synchronous durable write; failures propagate (the store marks health failed). */
+    persist() {
+        this.persistence?.save(this.snapshot());
+    }
     cooldown(key, ms) {
-        this.cooldownUntil.set(key, Math.max(this.cooldownUntil.get(key) ?? 0, Date.now() + ms));
+        this.cooldownUntil.set(key, Math.max(this.cooldownUntil.get(key) ?? 0, this.nowMs() + ms));
+        if (this.persistence) {
+            try {
+                this.persist();
+            }
+            catch (err) {
+                // cooldown runs on an error path — never mask the original
+                // failure by throwing here. Marking health failed halts later
+                // acquires, which is the conservative direction.
+                this.health?.fail('quota cooldown', err);
+            }
+        }
     }
     async acquire(key, quota, signal = currentSignal(), dispatch) {
         throwIfAborted(signal);
+        this.health?.assertWritable('quota acquire');
         // An alias with looser/missing hints cannot erase a known account limit.
         const known = this.limits.get(key);
         const min = (a, b) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
-        this.limits.set(key, { rpm: min(known?.rpm, quota?.rpm), rpd: min(known?.rpd, quota?.rpd) });
+        const merged = { rpm: min(known?.rpm, quota?.rpm), rpd: min(known?.rpd, quota?.rpd) };
+        this.limits.set(key, merged);
+        if (this.persistence && (merged.rpm !== known?.rpm || merged.rpd !== known?.rpd)) {
+            // A tightened limit is an account fact: persist it the moment it
+            // is learned, before any dispatch. If this write fails the
+            // acquire fails — a looser alias must never get in first after
+            // a restart and spend against a limit we already knew.
+            this.persist();
+        }
         const previous = this.queues.get(key) ?? Promise.resolve();
         let release;
         const next = new Promise((resolve) => { release = resolve; });
@@ -32,7 +101,7 @@ export class QuotaLedger {
             while (true) {
                 throwIfAborted(signal);
                 const limits = this.limits.get(key);
-                const day = new Date().toISOString().slice(0, 10);
+                const day = this.today();
                 const entry = this.dayCount.get(key);
                 const count = entry?.day === day ? entry.count : 0;
                 if (limits.rpd !== undefined && count >= limits.rpd) {
@@ -40,13 +109,43 @@ export class QuotaLedger {
                 }
                 const last = this.lastCallAt.get(key);
                 const pacedAt = limits.rpm && last !== undefined ? last + 60000 / limits.rpm : 0;
-                const wait = Math.max(pacedAt, this.cooldownUntil.get(key) ?? 0) - Date.now();
+                const wait = Math.max(pacedAt, this.cooldownUntil.get(key) ?? 0) - this.nowMs();
                 if (wait > 0) {
                     await delay(wait, signal);
                     continue;
                 }
+                // Charge first, dispatch second: the count must be durable
+                // before the call is allowed (a crash must not un-charge it).
+                const prevEntry = this.dayCount.get(key);
+                const prevLast = this.lastCallAt.get(key);
                 this.dayCount.set(key, { day, count: count + 1 });
-                this.lastCallAt.set(key, Date.now());
+                this.lastCallAt.set(key, this.nowMs());
+                try {
+                    this.persist();
+                }
+                catch (err) {
+                    // Unrecorded calls never dispatch: roll the charge back.
+                    if (prevEntry)
+                        this.dayCount.set(key, prevEntry);
+                    else
+                        this.dayCount.delete(key);
+                    if (prevLast === undefined)
+                        this.lastCallAt.delete(key);
+                    else
+                        this.lastCallAt.set(key, prevLast);
+                    throw err;
+                }
+                // Even synchronous I/O can cross midnight: re-check the date
+                // after persisting and move the charge to the dispatch day —
+                // yesterday's allowance must never buy today's call. A failure
+                // of this second write leaves the (conservative) charge in
+                // memory and health failed; dispatch still does not happen.
+                const afterDay = this.today();
+                if (afterDay !== day) {
+                    this.dayCount.set(key, { day: afterDay, count: 1 });
+                    this.lastCallAt.set(key, this.nowMs());
+                    this.persist();
+                }
                 dispatch?.();
                 return;
             }

@@ -95,11 +95,18 @@ export const HANDOFF_TOOL_DEFINITIONS = [
         },
     },
 ];
-export function buildHandoffTools(store, getJob) {
+export function buildHandoffTools(store, getJob, opts = {}) {
     const byName = new Map(HANDOFF_TOOL_DEFINITIONS.map((d) => [d.name, d]));
+    const annotate = (result) => {
+        const ann = opts.persistenceAnnotation?.();
+        if (ann && typeof result === 'object' && result !== null && !Array.isArray(result)) {
+            return { ...result, persistence: ann };
+        }
+        return result;
+    };
     const tool = (name, handler) => ({
         definition: byName.get(name),
-        handler: async (args) => handler(args),
+        handler: async (args) => annotate(handler(args)),
     });
     return [
         tool('create_handoff', (args) => {

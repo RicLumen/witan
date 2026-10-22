@@ -31,13 +31,48 @@ export class JobManager {
     getConfig;
     jobs = new Map();
     /** Shared across all jobs: per-participant rpm/rpd ledger (R02). */
-    ledger = new QuotaLedger();
+    ledger;
     closing = false;
     shutdownTask;
     controllers = new Map();
     tasks = new Map();
-    constructor(getConfig) {
+    jobStore;
+    health;
+    constructor(getConfig, opts = {}) {
         this.getConfig = getConfig;
+        this.ledger = opts.ledger ?? new QuotaLedger();
+        this.jobStore = opts.jobStore;
+        this.health = opts.health;
+        if (this.jobStore) {
+            // Restore terminal jobs (array order = insertion order, which is
+            // also the eviction tie-break). Running jobs are never persisted:
+            // after a restart they honestly do not exist.
+            const restored = this.jobStore.load().filter((j) => TERMINAL.has(j.status));
+            for (const job of restored.slice(-MAX_FINISHED_JOBS))
+                this.jobs.set(job.id, job);
+        }
+    }
+    /** Value for the `persistence` response field; undefined in healthy durable mode. */
+    persistenceAnnotation() {
+        return this.health?.annotation();
+    }
+    /**
+     * Persist the settled terminal set (post-eviction, insertion order).
+     * Terminal settlement is a system observation, not a caller
+     * mutation: it stands in memory even if this write fails — the
+     * store marks health failed (halting further mutations) and a
+     * restart decides from disk.
+     */
+    persistFinished() {
+        if (!this.jobStore)
+            return;
+        const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
+        try {
+            this.jobStore.save(finished);
+        }
+        catch {
+            // Already recorded by health.fail inside the store.
+        }
     }
     static validateStatusArgs(raw) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
@@ -128,6 +163,7 @@ export class JobManager {
     start(rawArgs) {
         if (this.closing)
             throw new Error('deliberate: server is shutting down; new jobs are rejected');
+        this.health?.assertWritable('deliberate');
         const args = JobManager.validateArgs(rawArgs);
         const running = [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status)).length;
         if (running >= MAX_RUNNING_JOBS) {
@@ -156,7 +192,12 @@ export class JobManager {
             job.status = 'failed';
             job.error = err.message;
             job.finishedAt = new Date().toISOString();
-        }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
+        }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); })
+            // Single persistence hook covering every terminal path (the
+            // run() body, its failure transition, and the outer catch above):
+            // by the time the task settles, settlement + eviction are done.
+            .finally(() => { if (TERMINAL.has(job.status))
+            this.persistFinished(); });
         return job;
     }
     get(id) {
@@ -246,13 +287,14 @@ function buildTopic(args) {
     return parts.join('\n');
 }
 /** Fixed return shape — hosts parse this, not our internals. */
-export function jobToResult(job) {
+export function jobToResult(job, persistence) {
     const base = {
         job_id: job.id,
         status: job.status,
         progress: job.progress,
         started_at: job.startedAt,
         finished_at: job.finishedAt ?? null,
+        ...(persistence ? { persistence } : {}),
     };
     if (job.error)
         return { ...base, error: job.error };

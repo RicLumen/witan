@@ -1,0 +1,42 @@
+/**
+ * Versioned JSON snapshot stores for jobs and quota
+ * (spec: docs/architecture/persistence.md).
+ *
+ * Every file carries schema_version 1. A newer version is a hard
+ * startup failure (an old binary must never rewrite a newer format);
+ * a corrupt file is likewise fatal — never silently replaced by an
+ * empty state, because that would erase facts and reset quota.
+ */
+import type { Job } from '../mcp/jobs.js';
+import type { PersistenceHealth } from './health.js';
+export declare const SCHEMA_VERSION = 1;
+export declare class FileJobStore {
+    private readonly path;
+    private readonly health?;
+    constructor(path: string, health?: PersistenceHealth | undefined);
+    /** Load persisted terminal jobs in file (insertion) order. Throws on corruption/version. */
+    load(): Job[];
+    /** Persist the full terminal-job set (array order = insertion order). */
+    save(jobs: Job[]): void;
+}
+export interface QuotaSnapshot {
+    schema_version: typeof SCHEMA_VERSION;
+    day_counts: Record<string, {
+        day: string;
+        count: number;
+    }>;
+    limits: Record<string, {
+        rpm?: number;
+        rpd?: number;
+    }>;
+    last_call_at: Record<string, number>;
+    cooldown_until: Record<string, number>;
+}
+export declare function emptyQuotaSnapshot(): QuotaSnapshot;
+export declare class FileQuotaStore {
+    private readonly path;
+    private readonly health?;
+    constructor(path: string, health?: PersistenceHealth | undefined);
+    load(): QuotaSnapshot | undefined;
+    save(snapshot: QuotaSnapshot): void;
+}
