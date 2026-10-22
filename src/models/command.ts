@@ -61,7 +61,11 @@ export function parseSelections(spec: string): Selection[] {
   for (const part of spec.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const [head, effort] = trimmed.split('@');
+    const segments = trimmed.split('@');
+    if (segments.length > 2 || (segments.length === 2 && !segments[1].trim())) {
+      throw new Error(`Invalid selection "${trimmed}": expected <source>/<model>[@<effort>]`);
+    }
+    const [head, effort] = segments;
     const slash = head.indexOf('/');
     if (slash <= 0 || slash === head.length - 1) {
       throw new Error(`Invalid selection "${trimmed}": expected <source>/<model>[@<effort>]`);

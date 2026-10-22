@@ -11,6 +11,7 @@
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { resolveParticipants } from '../providers/factory.js';
+import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, type ActionItem, type DeliberationResult, type StageStatus } from '../deliberation/output.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
@@ -779,6 +780,7 @@ export async function deliberateV2(
   config: WitanConfig,
   opts: ConsensusOptions = {}
 ): Promise<ConsensusResultV2> {
+  return withConsensusProviders(async () => {
   const emit = opts.onEvent ?? (() => {});
   const startedAt = new Date().toISOString();
   const runId = opts.runId ?? `v2-${Date.now().toString(36)}`;
@@ -2330,6 +2332,7 @@ export async function deliberateV2(
       block_reason: 'provider_failure',
     });
   }
+  });
 }
 
 // ============ v2 → v1 结果适配（显式适配视图；原生 v2 结果另存，R-20） ============

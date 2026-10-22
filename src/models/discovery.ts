@@ -264,8 +264,15 @@ export async function discoverAll(
   listers: TransportListers = defaultListers
 ): Promise<SourceDiscovery[]> {
   const results: SourceDiscovery[] = [];
-  for (const profile of deriveSources(config)) {
+  for (const [id, participant] of Object.entries(config.participants)) {
+    // Derivation belongs inside the isolation boundary too: YAML may contain nulls.
+    let profile: SourceProfile = { id, transport: 'unknown', freeTier: 'unknown' };
     try {
+      if (!participant || typeof participant !== 'object' || Array.isArray(participant) ||
+          typeof participant.transport !== 'string') {
+        throw new Error(`Invalid participant "${id}": expected an object with a transport string`);
+      }
+      [profile] = deriveSources({ ...config, participants: { [id]: participant } });
       results.push(await discoverSource(profile, listers));
     } catch (err) {
       results.push({

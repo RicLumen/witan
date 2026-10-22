@@ -134,7 +134,7 @@ export class JobManager {
             throw new Error(`deliberate: server is at capacity (${MAX_RUNNING_JOBS} active jobs). Wait for one to finish and retry.`);
         }
         const job = {
-            id: `witan-${randomUUID().slice(0, 8)}`,
+            id: `witan-${randomUUID()}`,
             status: 'running',
             startedAt: new Date().toISOString(),
             progress: ['job created'],
