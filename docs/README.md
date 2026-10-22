@@ -18,7 +18,7 @@
 
 ## 四种版本
 
-- **产品版本**：当前 package.json 为 0.3.2，CLI/MCP 从它读取；尚未发布。历史 Tag 至 v0.3.1，不能据此冒称存在同名 npm 包或 GitHub Release。
+- **产品版本**：当前 package.json 为 0.4.0，CLI/MCP 从它读取，对应 Tag v0.4.0；尚无同名 npm 包或 GitHub Release，不能据此冒称。
 - **协议版本**：v1/v2 是两种合议行为，可在一个产品版本共存。CLI/MCP 默认 v1，Host 命令默认 v2。
 - **Spec 修订**：由设计文档的 Git 历史追踪，不把“第三版设计稿”当作产品版本。
 - **Review 轮次**：某个 scope 的 round-01、round-02 等；设计与实现评审分别编号。
