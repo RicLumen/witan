@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JobManager, jobToResult, type Job } from '../mcp/jobs.js';
-import { toolErrorPayload } from '../mcp/server.js';
+import { dispatchToolCall, toolErrorPayload } from '../mcp/server.js';
 import { MockProvider } from '../providers/mock.js';
 import { buildHandoffTools } from '../handoff/tools.js';
 import { QuotaLedger, QuotaExceededError, type QuotaPersistence } from '../deliberation/scheduler.js';
@@ -41,6 +41,16 @@ async function waitTerminal(manager: JobManager, id: string): Promise<Job> {
     const job = manager.get(id);
     if (job && ['completed', 'partial', 'blocked', 'failed'].includes(job.status)) return job;
     if (Date.now() > deadline) throw new Error('job did not reach a terminal state');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+async function waitForStatus(manager: JobManager, id: string, status: string): Promise<Job> {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    const job = manager.get(id);
+    if (job && job.status === status) return job;
+    if (Date.now() > deadline) throw new Error(`job did not reach status ${status}`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
@@ -343,28 +353,38 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
     await expect(ledger.acquire('k', { rpd: 1 })).rejects.toBeInstanceOf(QuotaExceededError);
   });
 
-  it('new P1 (re-review): a provider-scope cleanup failure after settlement is persisted as failed', async () => {
+  it('round-3 P2: only the outer teardown dispose fails — the post-settlement transition is persisted', async () => {
     const path = join(dir, 'jobs.json');
-    // The outer withProviderScope() teardown throws AFTER run() has
-    // settled and persisted — the failed transition must be persisted
-    // too, or memory and disk disagree after a restart.
+    // Isolate the exact regression path: the protocol-internal dispose
+    // (first call) succeeds so run() settles completed and persists;
+    // the outer withProviderScope() teardown dispose (second call)
+    // throws afterwards. The failed transition must be persisted too,
+    // or memory and disk disagree after a restart. (An
+    // all-disposes-throw mock fails inside run() instead and cannot
+    // isolate this path — round-3 P2.)
     const proto = MockProvider.prototype as unknown as { dispose?: () => Promise<void> };
     const orig = proto.dispose;
-    proto.dispose = async () => { throw new Error('cleanup boom (injected)'); };
+    let calls = 0;
+    proto.dispose = async () => {
+      calls += 1;
+      if (calls >= 2) throw new Error('cleanup boom (injected)');
+    };
     try {
       const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path) });
       const started = manager.start({ question: 'dispose fails' });
-      const finished = await waitTerminal(manager, started.id);
-      // The outer transition flips the settled state to failed…
-      expect(finished.status).toBe('failed');
-      expect(finished.error).toMatch(/cleanup failed/i);
+      // run() settles completed first; the outer teardown then flips the
+      // job to failed — wait for that transition explicitly rather than
+      // for the first terminal state.
+      const failed = await waitForStatus(manager, started.id, 'failed');
+      expect(calls).toBe(2);
+      expect(failed.error).toMatch(/cleanup failed/i);
       // …and it is on disk: no sleep, the outer catch persists synchronously.
       const onDisk = new FileJobStore(path).load();
       expect(onDisk.map((j) => j.id)).toContain(started.id);
       expect(onDisk.find((j) => j.id === started.id)?.status).toBe('failed');
       // A restart observes the same failed result.
       const second = new JobManager(mockConfig, { jobStore: new FileJobStore(path) });
-      expect(jobToResult(second.get(started.id)!)).toEqual(jobToResult(finished));
+      expect(jobToResult(second.get(started.id)!)).toEqual(jobToResult(failed));
     } finally {
       if (orig === undefined) delete proto.dispose;
       else proto.dispose = orig;
@@ -548,7 +568,7 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
         },
       },
     } as unknown as HandoffEvent;
-    expect(() => HandoffStore.fromEvents([created, thinReceipt])).toThrow(/missing attempt_id\/host\/at/);
+    expect(() => HandoffStore.fromEvents([created, thinReceipt])).toThrow(/attempt_id must be a non-empty string/);
 
     // Receipt with a malformed evidence array.
     const badEvidence = {
@@ -562,7 +582,7 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
         },
       },
     } as unknown as HandoffEvent;
-    expect(() => HandoffStore.fromEvents([created, badEvidence])).toThrow(/malformed evidence/);
+    expect(() => HandoffStore.fromEvents([created, badEvidence])).toThrow(/ref must be a non-empty string/);
 
     // Disposition missing host/at.
     const thinDisp = {
@@ -575,7 +595,7 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
         },
       },
     } as unknown as HandoffEvent;
-    expect(() => HandoffStore.fromEvents([created, thinDisp])).toThrow(/missing host\/at/);
+    expect(() => HandoffStore.fromEvents([created, thinDisp])).toThrow(/host must be a non-empty string/);
 
     // Host action missing added_by.
     const thinHost: HandoffEvent = {
@@ -588,7 +608,7 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
         },
       },
     };
-    expect(() => HandoffStore.fromEvents([created, thinHost])).toThrow(/missing source_action_id\/added_by/);
+    expect(() => HandoffStore.fromEvents([created, thinHost])).toThrow(/added_by must be a non-empty string/);
   });
 
   it('re-review P2-1: replay rejects cross-handoff refs, non-integer seqs, blank evidence, and dropped native actions', () => {
@@ -620,13 +640,104 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
       .toThrow(/not an increasing integer/);
     // Blank evidence kind/ref.
     expect(() => HandoffStore.fromEvents([created, goodReceipt({ evidence: [{ kind: ' ', ref: 'x' }] })]))
-      .toThrow(/malformed evidence/);
+      .toThrow(/kind must be a non-empty string/);
     // All native actions deleted while the snapshot/digest is intact.
     const dropped = structuredClone(created) as HandoffEvent;
     if (dropped.kind === 'handoff_created') {
       (dropped.payload.handoff as unknown as Record<string, unknown>).actions = [];
     }
     expect(() => HandoffStore.fromEvents([dropped])).toThrow(/do not exactly cover/);
+  });
+
+  it('round-3 P2: replay rejects every record shape the live validators reject', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const { committed } = HandoffLog.open(path);
+    const created = committed.events[0];
+    const key = handoff.actions[0].action_key;
+
+    const goodReceipt = (over: Record<string, unknown>) => ({
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'r1', action_key: key,
+          attempt_id: 'a1', host: 'codex', at: '2026-10-22T02:00:00.000Z',
+          outcome: 'succeeded', evidence: [{ kind: 'log', ref: 'x' }], seq: 1,
+          ...over,
+        },
+      },
+    } as unknown as HandoffEvent);
+
+    // Live reqString rejects empty ids; replay must too.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ receipt_id: '' })]))
+      .toThrow(/receipt_id must be a non-empty string/);
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ attempt_id: '' })]))
+      .toThrow(/attempt_id must be a non-empty string/);
+    // Live reqString rejects blank strings, not just empty ones.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ host: '  ' })]))
+      .toThrow(/host must be a non-empty string/);
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ at: ' ' })]))
+      .toThrow(/at must be a non-empty string/);
+    // Live rejects a non-object verification and a non-string note.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ verification: 42 })]))
+      .toThrow(/verification must be an object/);
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ evidence: [{ kind: 'log', ref: 'x', note: 42 }] })]))
+      .toThrow(/note must be a string/);
+    // A verification with a blank method fails the shared validator.
+    expect(() => HandoffStore.fromEvents([created, goodReceipt({ verification: { method: ' ', by: 'x' } })]))
+      .toThrow(/method must be a non-empty string/);
+
+    // A host action without its source object: the live path always stores it.
+    // (Cast through unknown — the type system would forbid this shape,
+    // which is exactly why replay must reject it.)
+    const noSource = {
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'host_action_added',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        action: {
+          action_key: `${handoff.handoff_id}:host:extra`, source_action_id: 'extra',
+          host_added: true, added_by: 'codex', added_seq: 1,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([created, noSource])).toThrow(/source must be an object/);
+
+    // Dispositions: blank host/at, empty disposition_id, and a
+    // disposition whose own handoff_id disagrees with the envelope.
+    const goodDisp = (over: Record<string, unknown>) => ({
+      v: 1, seq_global: 2, at: '2026-10-22T01:00:00.000Z', kind: 'disposition_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        disposition: {
+          handoff_id: handoff.handoff_id, disposition_id: 'd1', action_key: key,
+          disposition: 'accepted', host: 'codex', at: '2026-10-22T01:00:00.000Z', seq: 1,
+          ...over,
+        },
+      },
+    } as unknown as HandoffEvent);
+    expect(() => HandoffStore.fromEvents([created, goodDisp({ host: ' ' })]))
+      .toThrow(/host must be a non-empty string/);
+    expect(() => HandoffStore.fromEvents([created, goodDisp({ at: '' })]))
+      .toThrow(/at must be a non-empty string/);
+    expect(() => HandoffStore.fromEvents([created, goodDisp({ disposition_id: '' })]))
+      .toThrow(/disposition_id must be a non-empty string/);
+    expect(() => HandoffStore.fromEvents([created, goodDisp({ handoff_id: 'h_other' })]))
+      .toThrow(/does not match the event payload/);
+
+    // The handoff record itself: blank ids and unknown keys.
+    const blankJob = structuredClone(created) as HandoffEvent;
+    if (blankJob.kind === 'handoff_created') {
+      (blankJob.payload.handoff as unknown as Record<string, unknown>).job_id = ' ';
+    }
+    expect(() => HandoffStore.fromEvents([blankJob])).toThrow(/job_id must be a non-empty string/);
+    const extraKey = structuredClone(created) as HandoffEvent;
+    if (extraKey.kind === 'handoff_created') {
+      (extraKey.payload.handoff as unknown as Record<string, unknown>).forged = true;
+    }
+    expect(() => HandoffStore.fromEvents([extraKey])).toThrow(/unknown field "forged"/);
   });
 
   it('the cap blocks only genuinely new handoffs; existing ones stay usable', () => {
@@ -706,31 +817,25 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
     const health = new PersistenceHealth('durable');
     const { store } = wiredHandoffStore(path, health);
     const tools = buildHandoffTools(store, () => undefined, { persistenceAnnotation: () => health.annotation() });
-    const byName = new Map(tools.map((t) => [t.definition.name, t.handler]));
-    // A failing handoff handler throws; the unified response layer
-    // (toolErrorPayload, wired with the server's health) annotates it.
-    // Healthy durable mode stays silent.
-    try {
-      await byName.get('handoff_status')!({ handoff_id: '' });
-      expect.unreachable();
-    } catch (err) {
-      expect(toolErrorPayload(err, () => health.annotation())).toEqual({
-        error: expect.any(String),
-      });
-    }
+    const byName = new Map(tools.map((t) => [t.definition.name, t]));
+    const ann = { persistenceAnnotation: () => health.annotation() } as const;
+    // A failing handoff handler goes through the FULL dispatch path —
+    // the complete MCP response object (isError + annotated payload),
+    // not just the payload builder. Healthy durable mode stays silent.
+    const healthy = await dispatchToolCall(ann, byName.get('handoff_status')!, { handoff_id: '' });
+    expect(healthy.isError).toBe(true);
+    expect(JSON.parse(healthy.content[0].text)).toEqual({ error: expect.any(String) });
     // Failed mode: every tool error carries persistence:"failed" —
     // including the deliberate/deliberation_status handlers that never
     // touch the error object themselves.
     health.fail('test', new Error('disk gone'));
-    try {
-      await byName.get('handoff_status')!({ handoff_id: 'h_x' });
-      expect.unreachable();
-    } catch (err) {
-      expect(toolErrorPayload(err, () => health.annotation())).toEqual({
-        error: expect.any(String),
-        persistence: 'failed',
-      });
-    }
+    const failed = await dispatchToolCall(ann, byName.get('handoff_status')!, { handoff_id: 'h_x' });
+    expect(failed.isError).toBe(true);
+    expect(JSON.parse(failed.content[0].text)).toEqual({
+      error: expect.any(String),
+      persistence: 'failed',
+    });
+    // The payload builder itself, kept for the volatile case.
     expect(toolErrorPayload(new Error('x'), () => 'volatile' as const)).toEqual({
       error: 'x',
       persistence: 'volatile',
