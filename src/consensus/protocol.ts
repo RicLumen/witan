@@ -161,28 +161,9 @@ function validateCriticOutput(raw: unknown, reviewedRisks: readonly RiskRecord[]
       }
     }
   }
-  let newRisks: { text: string; severity: Severity }[] | undefined;
-  if (r.new_risks !== undefined) {
-    if (!Array.isArray(r.new_risks)) {
-      ctx.parseErrors.push(`${what}: critic new_risks must be an array`);
-      return null;
-    }
-    const ok: { text: string; severity: Severity }[] = [];
-    for (const e of r.new_risks as unknown[]) {
-      const item = e as { text?: unknown; severity?: unknown };
-      if (typeof item?.text !== 'string' || !item.text.trim() || item.text.length > 2000) {
-        ctx.parseErrors.push(`${what}: critic new_risks[].text invalid`);
-        return null;
-      }
-      if (!['blocker', 'major', 'minor'].includes(item.severity as string)) {
-        ctx.parseErrors.push(`${what}: critic new_risks[].severity invalid`);
-        return null;
-      }
-      ok.push({ text: item.text, severity: item.severity as Severity });
-    }
-    newRisks = ok;
-  }
-  return { verdict: r.verdict, blocking_unresolved: blocking, new_risks: newRisks };
+  const newRisks = validateNewRisks(r.new_risks, `${what}: critic`, ctx);
+  if (!newRisks.valid) return null;
+  return { verdict: r.verdict, blocking_unresolved: blocking, new_risks: newRisks.items };
 }
 
 /** Fisher-Yates 洗牌（protocol 层做，host.ts 保持纯函数无随机）。 */
@@ -496,6 +477,35 @@ function applyRiskDecisions(
   }
 }
 
+/** Shape validation only: diagnostics are the sole side effect; no ledger or audit writes. */
+function validateNewRisks(list: unknown, what: string, ctx: Pick<Ctx, 'parseErrors'>): {
+  valid: boolean;
+  items: { text: string; severity: Severity }[];
+} {
+  const items: { text: string; severity: Severity }[] = [];
+  if (list === undefined) return { valid: true, items };
+  if (!Array.isArray(list)) {
+    ctx.parseErrors.push(`${what}: new_risks must be an array`);
+    return { valid: false, items };
+  }
+  let valid = true;
+  for (const entry of list) {
+    const e = entry as { text?: unknown; severity?: unknown } | null;
+    if (!e || typeof e.text !== 'string' || !e.text.trim() || e.text.length > 2000) {
+      ctx.parseErrors.push(`${what}: new_risks[].text invalid`);
+      valid = false;
+      continue;
+    }
+    if (!['blocker', 'major', 'minor'].includes(e.severity as string)) {
+      ctx.parseErrors.push(`${what}: new_risks[].severity invalid`);
+      valid = false;
+      continue;
+    }
+    items.push({ text: e.text, severity: e.severity as Severity });
+  }
+  return { valid, items };
+}
+
 /** 新增风险单调登记（R-08/R-09/§2 P1）：只增不改，host 分配 ID。 */
 function registerNewRisks(
   list: unknown,
@@ -506,20 +516,8 @@ function registerNewRisks(
   ctx: Ctx
 ): string[] {
   const ids: string[] = [];
-  if (list === undefined) return ids;
-  if (!Array.isArray(list)) {
-    ctx.parseErrors.push(`${what}: new_risks must be an array`);
-    return ids;
-  }
-  for (const e of list as { text?: string; severity?: string }[]) {
-    if (!e || typeof e.text !== 'string' || !e.text.trim() || e.text.length > 2000) {
-      ctx.parseErrors.push(`${what}: new_risks[].text invalid, skipped`);
-      continue;
-    }
-    if (!['blocker', 'major', 'minor'].includes(e.severity as string)) {
-      ctx.parseErrors.push(`${what}: new_risks[].severity invalid, skipped`);
-      continue;
-    }
+  const { items } = validateNewRisks(list, what, ctx);
+  for (const e of items) {
     const sid = `r-${origin}-n${risks.length + 1}`;
     risks.push({
       source_risk_id: sid,
@@ -760,14 +758,14 @@ function estimateAdmissionInputs(
       logicalMax: 1,
       inputEst: t(GRAY_ZONE_PROMPT(batchGray ? grayPairs : grayPairs.slice(0, 1))),
     },
-    { cls: 'advocate', logicalMax: Mworst, inputEst: t(ADVOCATE_PROMPT(topic, '方向', sampleProposal, '- r-1 [blocker/open]: 风险')) },
-    { cls: 'critic', logicalMax: Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
-    { cls: 'fix4', logicalMax: Mworst, inputEst: t(FIX_PROMPT(topic, '方向', '未解决阻断风险: r-1')) },
-    { cls: 'fixReview4', logicalMax: Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'advocate', logicalMax: refineRounds * Mworst, inputEst: t(ADVOCATE_PROMPT(topic, '方向', sampleProposal, '- r-1 [blocker/open]: 风险')) },
+    { cls: 'critic', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'fix4', logicalMax: refineRounds * Mworst, inputEst: t(FIX_PROMPT(topic, '方向', '未解决阻断风险: r-1')) },
+    { cls: 'fixReview4', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
     // R-13：候补逻辑上限与 CallBudget 一致（每审查入口最多 1 次候补）
     { cls: 'substitute', logicalMax: (2 - 1) * 2 * refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
     { cls: 'select', logicalMax: 1, inputEst: t(DECIDER_SELECT_PROMPT(topic, dirs, '证据', [{ id: 'd-01', top1: 1 }])) },
-    { cls: 'riskDisposition', logicalMax: Mworst + 1, inputEst: t(RISK_DISPOSITION_PROMPT(topic, '方向、来源条件与行动草案：- a-01: 行动', '- r-1 [blocker/open]: 风险', true)) },
+    { cls: 'riskDisposition', logicalMax: refineRounds * Mworst + 1, inputEst: t(RISK_DISPOSITION_PROMPT(topic, '方向、来源条件与行动草案：- a-01: 行动', '- r-1 [blocker/open]: 风险', true)) },
     { cls: 'authorize', logicalMax: 1, inputEst: t(AUTHORIZE_PROMPT(topic, 'sha256:x', 'A=1, W_E=3', '异议')) },
     { cls: 'confirm', logicalMax: N0 * (1 + revoteMax), inputEst: t(CONFIRM_PROMPT(topic, '行动包', 'sha256:x', '风险')) },
     { cls: 'revise6', logicalMax: Math.max(revoteMax, 1), inputEst: t(FIX_PROMPT(topic, 'd-01', '阻断风险')) },
@@ -809,8 +807,8 @@ export async function deliberateV2(
     // R-17：灰区只有初始 1 批；补位不触发新批次（不确定对保守不合并），故 cap=1
     gray: 1,
     advocate: R * Mworst, critic: R * Mworst,
-    fix4: Mworst, fixReview4: Mworst, substitute: substituteCap,
-    select: 1, authorize: 1, riskDisposition: Mworst + 1,
+    fix4: R * Mworst, fixReview4: R * Mworst, substitute: substituteCap,
+    select: 1, authorize: 1, riskDisposition: R * Mworst + 1,
     confirm: N0 * (1 + c2.confirm_revote_max),
     revise6: Math.max(c2.confirm_revote_max, 1),
     revise6Review: Math.max(c2.confirm_revote_max, 1),
@@ -1478,11 +1476,12 @@ export async function deliberateV2(
       const riskText = (list: RiskRecord[]) =>
         list.map((r) => `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}`).join('\n') || '(无)';
 
+      let previousActions: ConsensusActionItem[] | undefined;
       for (let round = 1; round <= R; round++) {
         // 主张者草案（统一 risk_handling schema，R-08）
         const draftText = await call(
           'advocate', advocateId, advocateProvider,
-          ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal, riskText(dirRisks(d))),
+          ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal + (previousActions ? `\n当前行动草案：\n${JSON.stringify(previousActions)}` : ''), riskText(dirRisks(d))),
           `phase4:${d.direction_id}:advocate`
         );
         const draftRaw = parseJsonBlock(draftText, ctx, `phase4:${d.direction_id}:advocate`) as RefinedDirectionV1 | null;
@@ -1492,6 +1491,9 @@ export async function deliberateV2(
           directionBlocked.add(d.direction_id);
           audit.record('direction_blocked', { direction: d.direction_id, reason: 'invalid_draft' });
           break;
+        }
+        if (previousActions) {
+          replaceRiskDraft(dirRisks(d), previousActions, draftActions, `phase4:${d.direction_id}:advocate`, ctx);
         }
         applyRiskHandling(draftRaw.risk_handling, dirRisks(d), draftActions, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
         registerNewRisks(draftRaw.new_risks, risks, d.direction_id, advocateId, `phase4:${d.direction_id}:advocate`, ctx);
@@ -1578,7 +1580,8 @@ export async function deliberateV2(
           emit(`direction ${d.direction_id}: ${blocking.size} blocking risk(s), one fix round`);
           const fixText = await call(
             'fix4', advocateId, advocateProvider,
-            FIX_PROMPT(topic, repEnv.data.direction, `未解决阻断风险: ${[...blocking].join(', ')}`),
+            FIX_PROMPT(topic, repEnv.data.direction, riskText(dirRisks(d).filter((r) => blocking.has(r.source_risk_id))),
+              `${repEnv.data.proposal}\n${JSON.stringify(draftActions)}`),
             `phase4:${d.direction_id}:fix`
           );
           const fixRaw = parseJsonBlock(fixText, ctx, `phase4:${d.direction_id}:fix`) as RefinedDirectionV1 | null;
@@ -1659,7 +1662,11 @@ export async function deliberateV2(
             }
           }
           if (still.size > 0) {
-            // R-08：一轮修正后仍有 blocker → direction_blocked
+            if (round < R) {
+              previousActions = structuredClone(draftActions);
+              continue;
+            }
+            // All configured rounds exhausted with unresolved blockers.
             directionBlocked.add(d.direction_id);
             audit.record('direction_blocked', { direction: d.direction_id, reason: 'unresolved_after_fix', blockers: [...still] });
             emit(`direction ${d.direction_id} blocked: unresolved blockers after fix`);
@@ -1669,7 +1676,7 @@ export async function deliberateV2(
         } else {
           refined.set(d.direction_id, { actions: draftActions, conclusion: repEnv.data.direction, peerReview });
         }
-        break; // R 轮：默认 1 轮即收敛检查点
+        break; // Converged, or no repair rounds remain.
       }
     }
     const viable = directions.filter((d) => !directionBlocked.has(d.direction_id));
@@ -2006,13 +2013,22 @@ export async function deliberateV2(
             ctx.parseErrors.push(`phase6:${voter}: invalid confirmation`);
             return { voter, res: null as null };
           }
+          let valid = true;
+          if (raw.risk_refs !== undefined && !Array.isArray(raw.risk_refs)) {
+            ctx.parseErrors.push(`phase6:${voter}: risk_refs must be an array`);
+            valid = false;
+          }
           if (Array.isArray(raw.risk_refs)) {
             for (const rr of raw.risk_refs) {
               if (typeof rr !== 'string' || !risks.some((r) => r.source_risk_id === rr)) {
                 ctx.parseErrors.push(`phase6:${voter}: risk_refs references unknown risk "${String(rr).slice(0, 60)}"`);
+                valid = false;
               }
             }
           }
+          // Validate the entire risk payload before counting or registering anything.
+          const newRisks = validateNewRisks(raw.new_risks, `phase6:${voter}`, ctx);
+          if (!valid || !newRisks.valid) return { voter, res: null as null };
           return {
             voter,
             res: raw as {
@@ -2079,7 +2095,8 @@ export async function deliberateV2(
       const revText = await call(
         'revise6', advocateId, advProvider,
         FIX_PROMPT(topic, selectedDirectionId,
-          `当前行动包：\n${draftText}\n\n确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`),
+          `确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`,
+          `${repProposal.data.proposal}\n${draftText}`),
         'phase6:revise');
       const revRaw = parseJsonBlock(revText, ctx, 'phase6:revise') as {
         action_items?: { id?: string; text?: string; owner?: string; risk_refs?: string[] }[];
@@ -2195,12 +2212,18 @@ export async function deliberateV2(
         AUTHORIZE_PROMPT(
           topic, material_hash,
           `A=${finalA}, W_E=${W_E}, respondents=${respondents}`,
-          dissentItems.map((d) => `- ${d.direction_id}: ${d.rejected_because}`).join('\n') || '(无)'
+          dissentItems.map((d) => `- ${d.direction_id}: ${d.rejected_because}`).join('\n') || '(无)',
+          renderPackageText(),
+          snapshot.risks.filter((r) => r.status === 'open').map((r) => `- ${r.source_risk_id} [${r.severity}]: ${r.text}`).join('\n') || '(无)'
         ),
         'phase6:authorize');
       const raw = parseJsonBlock(text, ctx, 'phase6:authorize') as { verdict?: string; reason?: string } | null;
       const v = raw?.verdict;
       authorized = v === 'authorize' || v === 'refuse' || v === 'undecidable' ? v : null;
+      if (authorized === 'authorize' && (typeof raw?.reason !== 'string' || !raw.reason.trim())) {
+        ctx.parseErrors.push('phase6:authorize: authorize requires a non-empty written reason');
+        authorized = 'undecidable';
+      }
       audit.record('authorize_call', { verdict: authorized, reason: String(raw?.reason ?? '').slice(0, 200) });
       if (authorized === 'authorize') {
         level = computeConsensusLevel({
