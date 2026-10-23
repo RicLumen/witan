@@ -190,7 +190,7 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     });
     assert.equal(typeof rec.seq, 'number');
     const hstatus = await call('handoff_status', { handoff_id: handoff.handoff_id });
-    assert.deepEqual(hstatus.rollup.counts, { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1 });
+    assert.deepEqual(hstatus.rollup.counts, { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 });
     assert.equal(hstatus.rollup.per_action[0].current_disposition, 'accepted');
     assert.equal(hstatus.rollup.per_action[0].latest_outcome, 'succeeded');
     check();

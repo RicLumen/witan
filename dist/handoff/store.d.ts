@@ -1,5 +1,5 @@
 import type { Job } from '../mcp/jobs.js';
-import { type AssignmentClosureInput, type DecisionSnapshot, type DispositionInput, type Handoff, type HandoffAction, type HandoffStatus, type HumanAssignmentInput, type ReceiptInput, type RiskNote, type StoredAssignment, type StoredClosure, type StoredDisposition, type StoredReceipt } from './types.js';
+import { type AssignmentClosureInput, type DecisionSnapshot, type DispositionInput, type Handoff, type HandoffAction, type HandoffStatus, type HumanAssignmentInput, type HumanSource, type ReceiptInput, type RiskNote, type StoredAssignment, type StoredClosure, type StoredDisposition, type StoredReceipt } from './types.js';
 import type { HandoffEvent } from '../persistence/handoff-log.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 /** Retention cap (spec: docs/architecture/persistence.md) — checked only for genuinely new handoffs, after the existing-handoff lookup. */
@@ -40,6 +40,8 @@ export declare function validateVerificationField(tool: string, raw: Record<stri
     method: string;
     by: string;
 } | undefined;
+/** human_source shape validator, shared by the live arg validator and replay. */
+export declare function validateHumanSource(tool: string, raw: unknown): HumanSource;
 export declare function validateReceiptArgs(raw: unknown): ReceiptInput;
 /** risk_notes item validator, shared by the live arg validator and replay. */
 export declare function validateRiskNotes(tool: string, raw: unknown): RiskNote[];
@@ -80,7 +82,7 @@ export declare class HandoffStore {
     createHandoff(getJob: (id: string) => Job | undefined, jobId: string): Handoff;
     addHostAction(input: AddHostActionInput): HandoffAction;
     reportDisposition(input: DispositionInput): StoredDisposition;
-    reportReceipt(input: ReceiptInput): StoredReceipt;
+    reportReceipt(rawInput: ReceiptInput): StoredReceipt;
     /** Whether the assignment already has a closure recorded. */
     private isClosed;
     /** The currently open assignment for an action, if any (ledger rule: at most one). */
@@ -105,7 +107,7 @@ export declare class HandoffStore {
      * return the existing closure even though the assignment is closed.
      */
     closeHumanAssignment(rawInput: AssignmentClosureInput): StoredClosure;
-    status(handoffId: string): HandoffStatus;
+    status(handoffId: string, now?: Date): HandoffStatus;
     /**
      * Rebuild a store from a committed event history (startup replay /
      * state export). Uses a dedicated restore path: no job lookups, no

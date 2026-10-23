@@ -12,11 +12,11 @@ import type { Job } from '../mcp/jobs.js';
 import { assertJsonValue, assignmentDigest, canonicalEqual, snapshotDigest } from './digest.js';
 import {
   DIGEST_VERSION,
-  type AssignmentClosureInput, type ClosureReason, type DecisionSnapshot, type DispositionInput,
-  type DispositionKind, type Handoff, type HandoffAction, type HandoffStatus,
-  type HumanAssignmentInput, type ReceiptInput, type ReceiptOutcome, type RiskNote,
-  type RiskSource, type StoredAssignment, type StoredClosure, type StoredDisposition,
-  type StoredReceipt,
+  type AssignmentClosureInput, type AssignmentStatusEntry, type ClosureReason,
+  type DecisionSnapshot, type DispositionInput, type DispositionKind, type Handoff,
+  type HandoffAction, type HandoffStatus, type HumanAssignmentInput, type HumanSource,
+  type ReceiptInput, type ReceiptOutcome, type RiskNote, type RiskSource,
+  type StoredAssignment, type StoredClosure, type StoredDisposition, type StoredReceipt,
 } from './types.js';
 import type { HandoffEvent } from '../persistence/handoff-log.js';
 import type { PersistenceHealth } from '../persistence/health.js';
@@ -163,12 +163,37 @@ export function validateVerificationField(
   };
 }
 
+const HUMAN_VIAS: readonly string[] = ['human_feedback', 'host_observation'];
+
+/** human_source shape validator, shared by the live arg validator and replay. */
+export function validateHumanSource(tool: string, raw: unknown): HumanSource {
+  if (!isPlainObject(raw)) throw new Error(`${tool}: human_source must be an object when provided`);
+  rejectUnknownKeys(tool, raw, ['executor_label', 'via', 'confirmations_completed', 'note']);
+  const via = reqString(tool, raw, 'via');
+  if (!HUMAN_VIAS.includes(via)) {
+    throw new Error(`${tool}: human_source.via must be one of ${HUMAN_VIAS.join(' | ')}`);
+  }
+  const out: HumanSource = { via: via as HumanSource['via'] };
+  const label = optString(tool, raw, 'executor_label');
+  if (label !== undefined) out.executor_label = label;
+  if (raw.confirmations_completed !== undefined) {
+    if (typeof raw.confirmations_completed !== 'boolean') {
+      throw new Error(`${tool}: human_source.confirmations_completed must be a boolean when provided (omit it for unknown; null is not treated as absent)`);
+    }
+    out.confirmations_completed = raw.confirmations_completed;
+  }
+  const note = optString(tool, raw, 'note');
+  if (note !== undefined) out.note = note;
+  return out;
+}
+
 export function validateReceiptArgs(raw: unknown): ReceiptInput {
   const tool = 'report_receipt';
   if (!isPlainObject(raw)) throw new Error(`${tool}: arguments must be an object`);
   rejectUnknownKeys(tool, raw, [
     'handoff_id', 'receipt_id', 'package_digest', 'action_key', 'attempt_id',
     'host', 'at', 'outcome', 'summary', 'evidence', 'verification',
+    'assignment_id', 'human_source',
   ]);
   const outcome = reqString(tool, raw, 'outcome');
   if (!OUTCOMES.includes(outcome)) {
@@ -191,6 +216,15 @@ export function validateReceiptArgs(raw: unknown): ReceiptInput {
   if (summary !== undefined) out.summary = summary;
   const verification = validateVerificationField(tool, raw);
   if (verification !== undefined) out.verification = verification;
+  const assignmentId = optString(tool, raw, 'assignment_id');
+  if (assignmentId !== undefined) out.assignment_id = assignmentId;
+  if (raw.human_source !== undefined) {
+    // An unattributed human origin with no assignment anchor is not recorded.
+    if (assignmentId === undefined) {
+      throw new Error(`${tool}: human_source requires assignment_id (an unanchored human-source claim is not recorded)`);
+    }
+    out.human_source = validateHumanSource(tool, raw.human_source);
+  }
   return out;
 }
 
@@ -372,6 +406,7 @@ function validateReplayReceipt(r: Record<string, unknown>): void {
   rejectUnknownKeys(tool, r, [
     'handoff_id', 'receipt_id', 'package_digest', 'action_key', 'attempt_id',
     'host', 'at', 'outcome', 'summary', 'evidence', 'verification', 'seq',
+    'assignment_id', 'human_source',
   ]);
   reqString(tool, r, 'handoff_id');
   reqString(tool, r, 'receipt_id');
@@ -386,6 +421,13 @@ function validateReplayReceipt(r: Record<string, unknown>): void {
   optString(tool, r, 'summary');
   validateEvidenceItems(tool, r.evidence);
   validateVerificationField(tool, r);
+  const assignmentId = optString(tool, r, 'assignment_id');
+  if (r.human_source !== undefined) {
+    if (assignmentId === undefined) {
+      throw new Error(`${tool}: human_source requires assignment_id`);
+    }
+    validateHumanSource(tool, r.human_source);
+  }
 }
 
 /** Stored-assignment shape validator for replay: mirrors validateAssignmentArgs plus the server fields. */
@@ -642,12 +684,28 @@ export class HandoffStore {
     return clone(stored);
   }
 
-  reportReceipt(input: ReceiptInput): StoredReceipt {
+  reportReceipt(rawInput: ReceiptInput): StoredReceipt {
     const tool = 'report_receipt';
+    // Boundary validation (same discipline as the HIL entries):
+    // field rules — including the HIL human_source shape and its
+    // assignment anchor — hold for in-process callers too, so a
+    // live-written receipt always replays.
+    const input = validateReceiptArgs(rawInput);
     const h = this.requireHandoff(tool, input.handoff_id);
     this.requireAction(tool, h, input.action_key);
     if (input.package_digest !== undefined && input.package_digest !== h.digest) {
       throw new Error(`${tool}: package_digest does not match this handoff's digest`);
+    }
+    if (input.assignment_id !== undefined) {
+      const assignment = h.assignments.find((a) => a.assignment_id === input.assignment_id);
+      if (!assignment) {
+        throw new Error(`${tool}: unknown assignment_id for this handoff: ${input.assignment_id}`);
+      }
+      if (assignment.action_key !== input.action_key) {
+        throw new Error(`${tool}: assignment "${input.assignment_id}" belongs to a different action`);
+      }
+      // Open or closed both accept the report: a late report about a
+      // closed assignment is recorded against it, never redirected.
     }
     const existing = h.receipts.find((r) => r.receipt_id === input.receipt_id);
     if (existing) {
@@ -781,7 +839,7 @@ export class HandoffStore {
     return clone(stored);
   }
 
-  status(handoffId: string): HandoffStatus {
+  status(handoffId: string, now: Date = new Date()): HandoffStatus {
     const h = this.requireHandoff('handoff_status', handoffId);
     const per_action = h.actions.map((a) => {
       const disps = h.dispositions.filter((d) => d.action_key === a.action_key);
@@ -795,6 +853,33 @@ export class HandoffStore {
         reported: disps.length > 0 || recs.length > 0,
       };
     });
+    // HIL projection (spec: docs/protocols/hil-handoff.md 对账投影）.
+    // Everything here is derived at query time; the record is the
+    // stored assignment minus its manifest text (fetched separately).
+    const assignments: AssignmentStatusEntry[] = h.assignments.map((a) => {
+      const closure = h.closures.find((c) => c.assignment_id === a.assignment_id) ?? null;
+      const { manifest: _manifest, ...record } = a;
+      return {
+        record: clone(record),
+        projection: {
+          status: closure ? ('closed' as const) : ('open' as const),
+          closure: clone(closure),
+          overdue: !closure && a.due_at !== undefined && now.getTime() > Date.parse(a.due_at),
+          receipts: h.receipts
+            .filter((r) => r.assignment_id === a.assignment_id)
+            .map((r) => {
+              const entry = {
+                receipt_id: r.receipt_id,
+                attempt_id: r.attempt_id,
+                outcome: r.outcome,
+                at: r.at,
+                ...(r.human_source !== undefined ? { human_source: clone(r.human_source) } : {}),
+              };
+              return entry;
+            }),
+        },
+      };
+    });
     return {
       handoff: clone(h),
       rollup: {
@@ -804,8 +889,12 @@ export class HandoffStore {
           reported_actions: per_action.filter((p) => p.reported).length,
           receipts: h.receipts.length,
           dispositions: h.dispositions.length,
+          assignments: assignments.length,
+          open_assignments: assignments.filter((e) => e.projection.status === 'open').length,
+          overdue_assignments: assignments.filter((e) => e.projection.overdue).length,
         },
       },
+      assignments,
     };
   }
 
@@ -1000,6 +1089,15 @@ export class HandoffStore {
           }
           if (receipt.package_digest !== undefined && receipt.package_digest !== h.digest) {
             throw invalid(ev, 'receipt package_digest does not match the handoff digest');
+          }
+          if (receipt.assignment_id !== undefined) {
+            const linked = h.assignments.find((a) => a.assignment_id === receipt.assignment_id);
+            if (!linked) {
+              throw invalid(ev, `receipt references unknown assignment_id ${String(receipt.assignment_id)}`);
+            }
+            if (linked.action_key !== receipt.action_key) {
+              throw invalid(ev, 'receipt assignment_id belongs to a different action');
+            }
           }
           if (!isInt(receipt.seq) || (receipt.seq as number) <= (this.lastSeq.get(h.handoff_id) ?? 0)) {
             throw invalid(ev, 'receipt seq is not an increasing integer');

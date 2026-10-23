@@ -52,6 +52,19 @@ export interface EvidenceRef {
   note?: string;
 }
 
+/**
+ * HIL: provenance of a human-originated report, as relayed by the
+ * host. Recorded verbatim; `via` distinguishes direct human feedback
+ * from the host's own observation and is never rewritten.
+ */
+export interface HumanSource {
+  executor_label?: string;
+  via: 'human_feedback' | 'host_observation';
+  /** Absent = unknown. false = executed without completing the confirmations; still recorded. */
+  confirmations_completed?: boolean;
+  note?: string;
+}
+
 export interface ReceiptInput {
   handoff_id: string;
   receipt_id: string;
@@ -64,6 +77,10 @@ export interface ReceiptInput {
   summary?: string;
   evidence: EvidenceRef[];
   verification?: { method: string; by: string };
+  /** HIL: link this report to a human assignment of the same action. */
+  assignment_id?: string;
+  /** HIL: only valid together with assignment_id. */
+  human_source?: HumanSource;
 }
 
 export interface StoredReceipt extends ReceiptInput {
@@ -160,10 +177,43 @@ export interface ActionRollup {
   reported: boolean;
 }
 
+/** The stored assignment record as returned by status: everything except the manifest text. */
+export type AssignmentRecord = Omit<StoredAssignment, 'manifest'>;
+
+export interface AssignmentProjection {
+  status: 'open' | 'closed';
+  closure: StoredClosure | null;
+  /** Derived at query time: due_at passed while still open. Never persisted, never triggers anything. */
+  overdue: boolean;
+  receipts: {
+    receipt_id: string;
+    attempt_id: string;
+    outcome: ReceiptOutcome;
+    at: string;
+    human_source?: HumanSource;
+  }[];
+}
+
+export interface AssignmentStatusEntry {
+  record: AssignmentRecord;
+  projection: AssignmentProjection;
+  /** Present only when the caller asked for manifests: the stored text, verbatim, never re-rendered. */
+  manifest?: string;
+}
+
 export interface HandoffStatus {
   handoff: Handoff;
   rollup: {
     per_action: ActionRollup[];
-    counts: { actions: number; reported_actions: number; receipts: number; dispositions: number };
+    counts: {
+      actions: number;
+      reported_actions: number;
+      receipts: number;
+      dispositions: number;
+      assignments: number;
+      open_assignments: number;
+      overdue_assignments: number;
+    };
   };
+  assignments: AssignmentStatusEntry[];
 }
