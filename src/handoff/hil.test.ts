@@ -112,6 +112,29 @@ describe('assignment digest (spec acceptance 1)', () => {
     const withUndefined = { ...bare, context: undefined } as HumanAssignmentInput;
     expect(assignmentDigest(withUndefined, source)).toBe(assignmentDigest(bare, source));
     expect(assignmentDigest({ ...bare, context: 'x' }, source)).not.toBe(assignmentDigest(bare, source));
+    // Direct assertion: absent text materializes exactly like null.
+    const withNull = { ...bare, context: null, due_at: null } as unknown as HumanAssignmentInput;
+    expect(assignmentDigest(withNull, source)).toBe(assignmentDigest(bare, source));
+  });
+
+  it('sparse arrays are rejected at the store boundary and append nothing (round-2 P2)', () => {
+    const events: HandoffEvent[] = [];
+    const { store, handoff, key1 } = storeWithV1(events);
+    const good = assignment(handoff.handoff_id, key1);
+    const before = store.listHandoffs();
+    const eventCount = events.length;
+    const sparse = new Array(1) as unknown[];
+    expect(() => store.createHumanAssignment(
+      { ...good, risk_notes: sparse } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/sparse arrays/);
+    expect(() => store.createHumanAssignment(
+      { ...good, stop_conditions: sparse } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/sparse arrays/);
+    expect(() => store.createHumanAssignment(
+      { ...good, confirmation_requirements: sparse } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/sparse arrays/);
+    expect(events).toHaveLength(eventCount);
+    expect(store.listHandoffs()).toEqual(before);
   });
 });
 
@@ -170,6 +193,16 @@ describe('event wire shape (round-1 P3)', () => {
     const payload = line.payload as Record<string, unknown>;
     expect(payload.handoff_id).toBe(handoff.handoff_id);
     expect((payload.assignment as Record<string, unknown>).action_key).toBe(key1);
+    store.closeHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c-1',
+      by: 'codex', at: '2026-10-23T03:00:00Z', reason: 'completed',
+    });
+    const closeLine = JSON.parse(JSON.stringify(events[2])) as Record<string, unknown>;
+    expect(Object.keys(closeLine).sort()).toEqual(['at', 'kind', 'payload', 'seq_global', 'v']);
+    expect(closeLine.kind).toBe('human_assignment_closed');
+    const closePayload = closeLine.payload as Record<string, unknown>;
+    expect(closePayload.handoff_id).toBe(handoff.handoff_id);
+    expect((closePayload.closure as Record<string, unknown>).closure_id).toBe('c-1');
   });
 });
 

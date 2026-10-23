@@ -107,15 +107,22 @@ export function validateDispositionArgs(raw) {
 export function validateEvidenceItems(tool, evidence) {
     if (!Array.isArray(evidence))
         throw new Error(`${tool}: evidence must be an array (possibly empty)`);
-    return evidence.map((e, i) => {
+    const out = [];
+    for (let i = 0; i < evidence.length; i++) {
+        // Index loop: map would skip holes; a sparse array serializes as
+        // nulls and replay would reject the record (see validateRiskNotes).
+        if (!(i in evidence))
+            throw new Error(`${tool}: evidence[${i}] is missing (sparse arrays are not JSON values)`);
+        const e = evidence[i];
         if (!isPlainObject(e))
             throw new Error(`${tool}: evidence[${i}] must be an object`);
         rejectUnknownKeys(tool, e, ['kind', 'ref', 'note']);
         const kind = reqString(tool, e, 'kind');
         const ref = reqString(tool, e, 'ref');
         const note = optString(tool, e, 'note');
-        return note === undefined ? { kind, ref } : { kind, ref, note };
-    });
+        out.push(note === undefined ? { kind, ref } : { kind, ref, note });
+    }
+    return out;
 }
 export function validateVerificationField(tool, raw) {
     if (raw.verification === undefined)
@@ -169,7 +176,13 @@ export function validateRiskNotes(tool, raw) {
     if (!Array.isArray(raw)) {
         throw new Error(`${tool}: risk_notes must be an array (possibly empty; empty means the host declares no risk noted)`);
     }
-    return raw.map((n, i) => {
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+        // Index loop on purpose: map/some skip holes, and a sparse array
+        // would serialize holes as null — a record replay then rejects.
+        if (!(i in raw))
+            throw new Error(`${tool}: risk_notes[${i}] is missing (sparse arrays are not JSON values)`);
+        const n = raw[i];
         if (!isPlainObject(n))
             throw new Error(`${tool}: risk_notes[${i}] must be an object`);
         rejectUnknownKeys(tool, n, ['category', 'detail', 'source']);
@@ -177,21 +190,31 @@ export function validateRiskNotes(tool, raw) {
         if (!RISK_SOURCES.includes(source)) {
             throw new Error(`${tool}: risk_notes[${i}].source must be one of ${RISK_SOURCES.join(' | ')}`);
         }
-        return {
+        out.push({
             category: reqString(tool, n, 'category'),
             detail: reqString(tool, n, 'detail'),
             source: source,
-        };
-    });
+        });
+    }
+    return out;
 }
 function optStringList(tool, obj, field) {
     const v = obj[field];
     if (v === undefined)
         return undefined;
-    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) {
+    if (!Array.isArray(v)) {
         throw new Error(`${tool}: ${field} must be an array of strings when provided (null is not treated as absent)`);
     }
-    return [...v];
+    const out = [];
+    for (let i = 0; i < v.length; i++) {
+        if (!(i in v))
+            throw new Error(`${tool}: ${field}[${i}] is missing (sparse arrays are not JSON values)`);
+        if (typeof v[i] !== 'string') {
+            throw new Error(`${tool}: ${field} must be an array of strings when provided (null is not treated as absent)`);
+        }
+        out.push(v[i]);
+    }
+    return out;
 }
 /**
  * due_at must be ISO 8601 with an explicit timezone (Z or ±hh:mm) so
@@ -661,6 +684,10 @@ export class HandoffStore {
         // are rejected here, before any idempotency comparison.
         const input = validateAssignmentArgs(rawInput);
         try {
+            // Belt and braces: the normalized record must be plain JSON
+            // before anything is appended — a live write replay rejects
+            // would poison the log.
+            assertJsonValue(input, 'assignment');
             assertJsonValue(rendering, 'rendering');
         }
         catch (e) {
@@ -715,6 +742,12 @@ export class HandoffStore {
         // field rules (incl. the reason enum and unknown-key rejection)
         // apply here so live-written closures always replay.
         const input = validateClosureArgs(rawInput);
+        try {
+            assertJsonValue(input, 'closure');
+        }
+        catch (e) {
+            throw new Error(`${tool}: ${e.message}`);
+        }
         const h = this.requireHandoff(tool, input.handoff_id);
         const existing = h.closures.find((c) => c.closure_id === input.closure_id);
         if (existing) {

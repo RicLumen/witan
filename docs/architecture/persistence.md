@@ -102,7 +102,7 @@ durable 模式启动顺序（任何一步失败 ⇒ 启动失败、不提供服�
 
 ### Handoff store（append-only 事件流）
 
-事件信封：`{v: 1, seq_global, at, kind, ...payload}`。`seq_global` 全局单调（启动时恢复高水位），用于排序与诊断。四种事件的 payload 是**存入 store 的记录原文**，重放走专用恢复路径——不经过公开变更 API、不查 job、不生成新 id/时间、不再写日志：
+事件信封：`{v: 1, seq_global, at, kind, payload}`——payload 嵌套在 `payload` 键下（下表按 kind 列其内容）。`seq_global` 全局单调（启动时恢复高水位），用于排序与诊断。四种事件的 payload 是**存入 store 的记录原文**，重放走专用恢复路径——不经过公开变更 API、不查 job、不生成新 id/时间、不再写日志：
 
 | kind | payload（记录原文） | 重放动作 |
 | --- | --- | --- |

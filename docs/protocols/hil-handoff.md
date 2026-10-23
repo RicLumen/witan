@@ -210,7 +210,7 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 
 ### 事件版本读写矩阵（P1 评审补严）
 
-| kind | 完整事件 JSON（信封沿用第 4 项：`{v, seq_global, at, kind, ...payload}`） | 重放动作 |
+| kind | 完整事件 JSON（信封沿用第 4 项：`{v, seq_global, at, kind, payload}`，payload 嵌套在 `payload` 键下） | 重放动作 |
 | --- | --- | --- |
 | `human_assignment_created` | `{v:1, seq_global, at, kind, payload: {handoff_id, assignment: StoredAssignment}}`（与既有四种事件同一嵌套信封）；`StoredAssignment` = 委派提交字段 + `seq`（单内单调，server 分配）+ server 复算的 `manifest_digest` + `manifest`（存储原文）+ `template_version` | 字段/引用校验 → 复算摘要（见下）→ 装入该单 assignments |
 | `human_assignment_closed` | `{v:1, seq_global, at, kind, payload: {handoff_id, closure: StoredClosure}}`；`StoredClosure` = closure 提交字段 + `seq`（单内单调，server 分配） | 字段/资格校验 → append 到该委派 |
