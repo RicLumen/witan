@@ -245,6 +245,12 @@ export class JobManager {
     }
     async run(job, args, budgetTimer, signal) {
         const push = (e) => job.progress.push(e);
+        // reasoning_effort snapshot (runtime spec §5): the protocol hands
+        // it over at run preparation; set-once, so nothing later in the
+        // run can rewrite the preparation-time record.
+        const onEffortDiagnostics = (diags) => {
+            job.runtime_metadata ??= [...diags];
+        };
         try {
             const config = this.getConfig();
             const { validateConfig } = await import('../config/loader.js');
@@ -261,6 +267,7 @@ export class JobManager {
                 const v2 = await deliberateV2(topic, config, {
                     onEvent: push,
                     scheduler,
+                    onEffortDiagnostics,
                 });
                 throwIfAborted(signal);
                 clearTimeout(budgetTimer);
@@ -282,6 +289,7 @@ export class JobManager {
                 // Shared ledger: rpm/rpd enforced across jobs (R02).
                 scheduler,
                 signal,
+                onEffortDiagnostics,
             });
             throwIfAborted(signal);
             clearTimeout(budgetTimer);
@@ -329,6 +337,11 @@ export function jobToResult(job, persistence) {
         progress: job.progress,
         started_at: job.startedAt,
         finished_at: job.finishedAt ?? null,
+        // Runtime spec §5: the effort snapshot is exposed on the OUTER
+        // layer only — protocol payloads below stay byte-identical.
+        // null = not recorded (still preparing, failed before
+        // preparation, or a pre-existing record); never fabricated.
+        runtime_metadata: job.runtime_metadata ?? null,
         ...(persistence ? { persistence } : {}),
     };
     if (job.error)

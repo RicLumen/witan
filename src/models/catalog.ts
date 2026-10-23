@@ -132,6 +132,16 @@ export function diagnoseReasoningEffort(
   }
 }
 
+/**
+ * One-line rendering of a diagnostic for run-start summaries and report
+ * configuration sections (runtime spec §5), e.g. `alice: xhigh → xhigh
+ * [ok]`, `bob: ultra → omitted [invalid]`. A null requested renders as
+ * `unset`; a null effective renders as `omitted` (parameter not sent).
+ */
+export function formatEffortDiagnostic(d: EffortDiagnostic): string {
+  return `${d.participant}: ${d.requested ?? 'unset'} → ${d.effective ?? 'omitted'} [${d.state}]`;
+}
+
 export function resolveReasoningEffort(transport: string, model: string | undefined, requested?: string): EffortResolution {
   if (requested === undefined) return { state: 'unset' };
   const entry = model ? lookupCatalog(transport, model) : undefined;

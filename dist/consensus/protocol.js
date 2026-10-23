@@ -1,4 +1,4 @@
-import { resolveParticipants } from '../providers/factory.js';
+import { getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
@@ -665,7 +665,22 @@ export async function deliberateV2(topic, config, opts = {}) {
         try {
             // ---- 准入：resolve deliberators + decider ----
             const needed = [...new Set([...config.roles.deliberators, config.roles.decider])];
-            const resolved = await resolveParticipants(needed, config.participants, opts.createProvider);
+            // reasoning_effort snapshot (runtime spec §2): collect each
+            // participant's frozen diagnostic as its provider is constructed;
+            // the snapshot freezes here, at run preparation, and is handed to
+            // reporting surfaces only — never to protocol decisions.
+            const effortDiagnostics = [];
+            const seenEffort = new Set();
+            const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, {
+                onProvider: (provider) => {
+                    const d = getEffortDiagnostic(provider);
+                    if (d && !seenEffort.has(d.participant)) {
+                        seenEffort.add(d.participant);
+                        effortDiagnostics.push(d);
+                    }
+                },
+            });
+            opts.onEffortDiagnostics?.(effortDiagnostics);
             const available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));
             for (const r of resolved.filter((r) => !r.status.available)) {
                 degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });

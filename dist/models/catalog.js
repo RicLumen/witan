@@ -84,6 +84,15 @@ export function diagnoseReasoningEffort(participant, transport, model, requested
             return Object.freeze({ participant, transport, model, requested: r.requested, effective: null, state: 'invalid' });
     }
 }
+/**
+ * One-line rendering of a diagnostic for run-start summaries and report
+ * configuration sections (runtime spec §5), e.g. `alice: xhigh → xhigh
+ * [ok]`, `bob: ultra → omitted [invalid]`. A null requested renders as
+ * `unset`; a null effective renders as `omitted` (parameter not sent).
+ */
+export function formatEffortDiagnostic(d) {
+    return `${d.participant}: ${d.requested ?? 'unset'} → ${d.effective ?? 'omitted'} [${d.state}]`;
+}
 export function resolveReasoningEffort(transport, model, requested) {
     if (requested === undefined)
         return { state: 'unset' };

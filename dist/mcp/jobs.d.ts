@@ -3,6 +3,7 @@ import type { ConsensusResultV2 } from '../consensus/types.js';
 import { type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger } from '../deliberation/scheduler.js';
 import type { PersistenceHealth } from '../persistence/health.js';
+import type { EffortDiagnostic } from '../models/catalog.js';
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
     load(): Job[];
@@ -30,6 +31,16 @@ export interface Job {
     resultV2?: ConsensusResultV2;
     protocol?: 'v1' | 'v2';
     error?: string;
+    /**
+     * reasoning_effort diagnostics snapshot (runtime spec §5): one
+     * frozen record per participant, captured at run preparation and
+     * readable while the job is active; persisted with the job at
+     * terminal state under the existing terminal-only contract (never
+     * written for active jobs). Absent = not recorded (the run failed
+     * before preparation, or the record predates this field) — it is
+     * never back-filled or fabricated.
+     */
+    runtime_metadata?: EffortDiagnostic[];
 }
 export interface DeliberateArgs {
     question: string;

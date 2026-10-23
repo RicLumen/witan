@@ -27,10 +27,13 @@ export interface ParticipantConfig {
     /**
      * Native reasoning-effort value for this participant's model (e.g. "xhigh").
      * Stored as the model's own native value, passed through unchanged by the
-     * transport. Validated against the capabilities catalog at resolution
-     * time (invalid values warn + fall back, never hard-fail loading).
-     * NOTE: runtime request encoding is tracked separately in the roadmap;
-     * until it lands, this field is a stored preset.
+     * transport. Validated against the capabilities catalog at load time
+     * (invalid values warn + are stripped from the effective config, never
+     * hard-fail loading), then resolved again at run preparation against
+     * the final constructed model and encoded into generation requests by
+     * transports with an encoding channel (runtime spec:
+     * docs/protocols/reasoning-effort-runtime.md). The requested/effective
+     * pair is reported per run (MCP job runtime_metadata, CLI summary).
      */
     reasoning_effort?: string;
     /** System prompt for this participant (anti-sycophancy etc.). */

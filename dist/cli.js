@@ -8,6 +8,7 @@ import { join, dirname } from 'node:path';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
+import { formatEffortDiagnostic } from './models/catalog.js';
 import { stringify } from 'yaml';
 import { version } from './version.js';
 const program = new Command();
@@ -87,9 +88,18 @@ program
             return;
         }
         console.log(`Deliberating: ${topic}`);
+        // reasoning_effort summary (runtime spec §5): printed as the
+        // snapshot freezes at run preparation, one line per participant;
+        // the same records feed the report's configuration section.
+        let effortDiags = [];
         const result = await deliberate(topic, config, {
             onEvent: (e) => console.log(`  [${e}]`),
             scheduler,
+            onEffortDiagnostics: (diags) => {
+                effortDiags = diags;
+                for (const d of diags)
+                    console.log(formatEffortDiagnostic(d));
+            },
         });
         console.log(`\nStatus: ${result.status}`);
         for (const s of result.stages) {
@@ -122,7 +132,7 @@ program
             console.log(`\nJSON saved to ${opts.output}`);
         }
         if (opts.report) {
-            writeFileSync(opts.report, renderReport(result));
+            writeFileSync(opts.report, renderReport(result, effortDiags));
             console.log(`Report saved to ${opts.report}`);
         }
     }
@@ -283,9 +293,18 @@ async function runDeliberateV2(topic, config, opts, scheduler) {
     const { deliberateV2 } = await import('./consensus/protocol.js');
     const { withProviderScope } = await import('./providers/factory.js');
     console.log(`Deliberating (protocol v2): ${topic}`);
+    // reasoning_effort summary (runtime spec §5): printed as the
+    // snapshot freezes at run preparation, one line per participant;
+    // the same records feed the report's configuration section.
+    let effortDiags = [];
     const result = await withProviderScope(() => deliberateV2(topic, config, {
         onEvent: (e) => console.log(`  [${e}]`),
         scheduler,
+        onEffortDiagnostics: (diags) => {
+            effortDiags = diags;
+            for (const d of diags)
+                console.log(formatEffortDiagnostic(d));
+        },
     }));
     console.log(`\nStatus: ${result.status}`);
     console.log(`Consensus level: ${result.consensus_level ?? '(none)'}`);
@@ -336,6 +355,7 @@ async function runDeliberateV2(topic, config, opts, scheduler) {
             `Participants: ${result.participants.join(', ') || '(none)'}`,
             `Phases: ${result.phases.map((s) => `${s.phase}=${s.status}`).join(', ')}`,
             ``,
+            ...(effortDiags.length ? ['## Configuration (reasoning_effort)', '', ...effortDiags.map((d) => `- ${formatEffortDiagnostic(d)}`), ''] : []),
             `## Conclusion`, ``, result.conclusion || '(none)', ``,
             `## Action items`, ``,
             ...result.action_items.map((a) => `- [${a.id}] ${a.text} (owner: ${a.owner})`),
@@ -345,7 +365,7 @@ async function runDeliberateV2(topic, config, opts, scheduler) {
         console.log(`Report saved to ${opts.report}`);
     }
 }
-function renderReport(result) {
+function renderReport(result, effortDiags = []) {
     const lines = [
         `# Deliberation: ${result.topic}`,
         ``,
@@ -355,6 +375,9 @@ function renderReport(result) {
         `Stages: ${result.stages.map((s) => `${s.stage}=${s.status}`).join(', ')}`,
         ``,
     ];
+    if (effortDiags.length) {
+        lines.push('## Configuration (reasoning_effort)', '', ...effortDiags.map((d) => `- ${formatEffortDiagnostic(d)}`), '');
+    }
     for (const r of result.rounds) {
         lines.push(`## Round ${r.round}${r.blind ? ' (blind)' : ''}`, '');
         for (const x of r.responses) {
