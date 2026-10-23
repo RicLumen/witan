@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-10-23
+
 ### Added
 
 - `witan models` 模型发现 + 多选参与者（spec：docs/guides/witan-models.md）。
@@ -17,7 +19,7 @@
 
 ### Changed
 
-- 当前包版本由负责人确认为 `0.4.0`；CLI 和 MCP 产品版本统一读取 package.json。该版本尚未打 Tag 或发布。
+- 当前包版本由负责人确认为 `0.4.0`；CLI 和 MCP 产品版本统一读取 package.json。
 - MCP 客户端 smoke 使用仓库相对入口和独占临时配置，可跨工作目录运行；请求、总时长及进程清理均有期限。
 
 ### Fixed
