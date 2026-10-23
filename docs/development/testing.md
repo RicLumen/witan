@@ -68,4 +68,4 @@ node dist/cli.js mcp --help
 
 P2 的零源码差异检查适用于当时的纯文档阶段。P3 允许锁文件、版本来源、smoke 和对应 dist 变更，应确认 src/deliberation、src/consensus、commands、MCP schema、历史 Review/briefs、E2E、隐藏测试与旧 Tag 没有变化。dist 仍被跟踪。
 
-[CI](../../.github/workflows/ci.yml)在 PR/main push 使用 Ubuntu 与同一 Node/npm，运行上述质量门及三个 CLI help，从其他 cwd 运行 smoke。首次远端 Run 尚待推送后验证；本地故障注入只能证明命令会拒绝测试失败和 dist 偏差。正式发布门槛见[发布流程](release-process.md)。
+[CI](../../.github/workflows/ci.yml)在 PR/main push 使用 Ubuntu 与同一 Node/npm，运行上述质量门及三个 CLI help，从其他 cwd 运行 smoke。远端 Run 已多次运行通过；本地故障注入只能证明命令会拒绝测试失败和 dist 偏差。正式发布门槛见[发布流程](release-process.md)。

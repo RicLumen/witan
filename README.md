@@ -46,12 +46,12 @@ node dist/cli.js mcp -c "$HOME/.witan/config.yaml"
 | MCP deliberate | Protocol v1 |
 | Host `/deliberate` 命令文档 | Protocol v2，显式传给 CLI |
 
-v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.4.0`，CLI 与 MCP 从它读取；该版本尚未打 Tag 或发布，计划在合入 main 后创建 Tag `v0.4.0`。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
+v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.4.0`，CLI 与 MCP 从它读取；该版本已于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0）。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
 
 ## 文档入口
 
 - [文档导航](docs/README.md)：架构、协议、使用与研发指南。
 - [Protocol v1](docs/protocols/deliberation-v1.md) / [Protocol v2](docs/protocols/consensus-v2.md)：行为、状态与已知限制。
 - [贡献规范](CONTRIBUTING.md) / [测试说明](docs/development/testing.md)：分支、质量门与证据范围。
-- [发布流程](docs/development/release-process.md) / [CHANGELOG](CHANGELOG.md) / [CI 配置](.github/workflows/ci.yml)：安装、版本、产物与发布门槛；首次远端 CI 待推送后验证。
+- [发布流程](docs/development/release-process.md) / [CHANGELOG](CHANGELOG.md) / [CI 配置](.github/workflows/ci.yml)：安装、版本、产物与发布门槛；CI 已在远端多次运行通过。
 - [历史评审](docs/reviews/README.md) / [逐问题台账](docs/reviews/status.md) / [验证记录](validation/README.md)：发现、修复与验收依据。

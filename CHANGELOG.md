@@ -7,6 +7,8 @@
 
 ## [0.4.0] - 2026-10-23
 
+发布记录：签注 Tag `v0.4.0` 指向 main 提交 `ecfbce6`（其 main CI Run 39899926528 为 success）；GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0 。未发布 npm 包。
+
 ### Added
 
 - `witan models` 模型发现 + 多选参与者（spec：docs/guides/witan-models.md）。

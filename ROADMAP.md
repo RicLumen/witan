@@ -1,6 +1,6 @@
 # Witan 路线图
 
-> 核对日期：2026-10-23；P3 基于 main f7e9d57 为历史基线。当前包产品版本 0.4.0，尚未打 Tag 或发布（计划在合入 main 后创建 Tag v0.4.0），此前历史 Tag 至 v0.3.1。本文是规划，不是交付承诺。
+> 核对日期：2026-10-23；P3 基于 main f7e9d57 为历史基线。当前包产品版本 0.4.0 已于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0），历史 Tag 至 v0.4.0。本文是规划，不是交付承诺。
 
 ## 已实现与有限支持
 
@@ -12,7 +12,7 @@
 | 状态持久化 | 终态 job、handoff 事件日志、quota 账本落盘与重启恢复（PR #15）；运行中 job 不落盘、不恢复，审议中途断点续跑未实现 |
 | Provider | API 与 mock 可进入零工具审议；CLI 适配器存在但不满足准入；不支持原生 anthropic-api/gemini-cli |
 | 文档治理 | P1/P2 已分别通过 PR #1/#2 合并，架构、指南、历史索引与台账已建立 |
-| 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 已在 PR 与各分支推送多次运行通过，独立 Review 按 PR 执行；正式发布待 main 合并后按[发布流程](docs/development/release-process.md)完成 |
+| 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 已在 PR 与各分支推送多次运行通过，独立 Review 按 PR 执行；v0.4.0 已按[发布流程](docs/development/release-process.md)正式发布（2026-10-23） |
 
 Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v2 R4 只针对四个指定问题通过。真实模型 E2E 的 partial 记录仍保留，见[验证记录](validation/README.md)。
 
