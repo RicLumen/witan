@@ -327,7 +327,7 @@ export async function runModelsCommand(
         Object.values(plan.newParticipants).some((e) => e.reasoning_effort !== undefined) ||
         Object.values(plan.patchParticipants).some((p) => typeof p.reasoning_effort === 'string');
       if (storedEffort) {
-        console.log('Note: reasoning_effort is stored as a preset. Runtime request encoding is not implemented yet (roadmap), so it does not affect generation yet.');
+        console.log('Note: reasoning_effort 已保存为参与者预设；生成请求将按运行时解析结果编码。无效值省略；目录外值会告警，有编码通道时尝试发送、无编码通道时在生成前明确报错；运行报告显示请求值与有效配置。（与合议协议的 effort 轮数参数相互独立。）');
       }
     }
     if (discoveries.some((d) => d.freeTier === 'yes')) {

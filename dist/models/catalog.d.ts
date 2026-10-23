@@ -67,4 +67,11 @@ export interface EffortDiagnostic {
 }
 /** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
 export declare function diagnoseReasoningEffort(participant: string, transport: string, model: string | null, requested: string | undefined): EffortDiagnostic;
+/**
+ * One-line rendering of a diagnostic for run-start summaries and report
+ * configuration sections (runtime spec §5), e.g. `alice: xhigh → xhigh
+ * [ok]`, `bob: ultra → omitted [invalid]`. A null requested renders as
+ * `unset`; a null effective renders as `omitted` (parameter not sent).
+ */
+export declare function formatEffortDiagnostic(d: EffortDiagnostic): string;
 export declare function resolveReasoningEffort(transport: string, model: string | undefined, requested?: string): EffortResolution;

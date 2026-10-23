@@ -10,6 +10,7 @@
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
+import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { type ConsensusActionItem, type ConsensusResultV2, type RiskDecisionInput, type RiskRecord, type ValidBallot } from './types.js';
 import { EmbeddingProvider } from './embedding.js';
@@ -28,6 +29,14 @@ export interface ConsensusOptions {
         action_items: ConsensusActionItem[];
         risks: RiskRecord[];
     }) => Promise<RiskDecisionInput[]>;
+    /**
+     * reasoning_effort diagnostics snapshot (runtime spec §2/§5): invoked
+     * once, right after participant resolution at run preparation, with
+     * one frozen record per constructed participant. Reporting surfaces
+     * (MCP job metadata, CLI summary) consume it; it is NOT part of the
+     * consensus result and never feeds protocol decisions.
+     */
+    onEffortDiagnostics?: (diagnostics: EffortDiagnostic[]) => void;
 }
 interface Direction {
     direction_id: string;
