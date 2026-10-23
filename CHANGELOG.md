@@ -10,9 +10,10 @@
 - `witan models` 模型发现 + 多选参与者（spec：docs/guides/witan-models.md）。
 - Provider preset 目录：`witan presets` 列表 + `witan models --preset <id> [--as <name>]` 一键生成连接（spec：docs/guides/provider-presets.md）。
 - Host 行动交接与执行回执协议：5 个 MCP 工具（create_handoff / add_host_action / report_disposition / report_receipt / handoff_status），决策包快照交接 + host 处置/回执对账（spec：docs/protocols/handoff-receipts.md）。
+- 状态持久化与重启恢复：终态 job、handoff 事件日志、quota 账本落盘（同步写 + fsync、提交边界故障即停），CLI/MCP 共用单写者状态锁，`witan state export` 导出逐文件可见快照；运行中 job 不落盘、不伪造恢复（spec：docs/architecture/persistence.md）。
 - 架构、协议、配置、Provider、MCP 和研发指南，历史 Review 导航与逐问题台账（P1/P2）。
-- PR/main push 的只读 GitHub Actions 工作流：干净安装、离线测试、类型、构建、dist 一致性和 CLI/MCP smoke。
-- 发布流程与 PR 模板；CI 的首次远端运行仍待推送后验证。
+- PR 与所有分支 push 的只读 GitHub Actions 工作流：干净安装、离线测试、类型、构建、dist 一致性和 CLI/MCP smoke。
+- 发布流程与 PR 模板；CI 已在远端对 PR 与 release 分支推送多次运行通过。
 
 ### Changed
 
@@ -22,6 +23,8 @@
 ### Fixed
 
 - 补齐锁文件中 esbuild、Rollup 和 fsevents 的 49 个可选平台条目；已有依赖版本和声明范围没有变化。
+- 全库深度评审修复（5 项 P1）：v2 默认路径曾绕过 quota 调度、Gemini 生成调用无截止时间、模型发现错误信息回显凭据、配置原子替换丢失 0600 权限、配置保存静默覆盖并发修改，均已修复。
+- 协议真实性修复：畸形确认票曾被计入确认结果、decider 未获完整决策材料且授权可缺书面理由、refine_rounds 配置多轮实际只跑一轮，均已修复。
 
 ## 历史记录边界
 
