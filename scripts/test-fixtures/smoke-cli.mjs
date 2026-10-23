@@ -30,6 +30,7 @@ if (isVersion) {
   }
 } else {
   let ended = false, tailPending = false;
+  let assignmentCreated = false, assignmentClosed = false, linkedReceipt = false;
   const input = createInterface({ input: process.stdin });
   const reply = (id, result) => JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n';
   input.on('close', () => {
@@ -62,6 +63,8 @@ if (isVersion) {
         { name: 'add_host_action', inputSchema: { properties: { handoff_id: {}, source_action_id: {}, source: {}, host: {} } } },
         { name: 'report_disposition', inputSchema: { properties: { handoff_id: {} } } },
         { name: 'report_receipt', inputSchema: { properties: { handoff_id: {} } } },
+        { name: 'create_human_assignment', inputSchema: { properties: { handoff_id: {} } } },
+        { name: 'close_human_assignment', inputSchema: { properties: { handoff_id: {} } } },
         { name: 'handoff_status', inputSchema: { properties: { handoff_id: {} } } },
       ] }));
     } else if (request.params?.name === 'create_handoff') {
@@ -76,23 +79,47 @@ if (isVersion) {
     } else if (request.params?.name === 'report_disposition') {
       process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({ seq: 2 }) }] }));
     } else if (request.params?.name === 'report_receipt') {
+      if (args?.assignment_id) linkedReceipt = true;
       process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({ seq: 3 }) }] }));
-    } else if (request.params?.name === 'handoff_status') {
+    } else if (request.params?.name === 'create_human_assignment') {
+      assignmentCreated = true;
       process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        assignment_id: 'ha-1', manifest_digest: 'fixture-manifest-digest',
+        manifest: '# Human Task Manifest\nfixture body\n- Content digest (manifest_digest): fixture-manifest-digest\n',
+      }) }] }));
+    } else if (request.params?.name === 'close_human_assignment') {
+      assignmentClosed = true;
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        record: { assignment_id: 'ha-1' },
+        projection: { status: 'closed', closure: { closure_id: 'hc-1', reason: 'completed' }, overdue: false,
+          receipts: linkedReceipt ? [{ receipt_id: 'r-2' }] : [] },
+      }) }] }));
+    } else if (request.params?.name === 'handoff_status') {
+      const assignments = assignmentCreated ? [{
+        record: { assignment_id: 'ha-1' },
+        ...(args?.include_manifests
+          ? { manifest: '# Human Task Manifest\nfixture body\n- Content digest (manifest_digest): fixture-manifest-digest\n' }
+          : {}),
+        projection: { status: assignmentClosed ? 'closed' : 'open', closure: null, overdue: false,
+          receipts: linkedReceipt ? [{ receipt_id: 'r-2' }] : [] },
+      }] : [];
+      process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
+        assignments,
         rollup: {
-          counts: { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 },
+          counts: { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1,
+            assignments: assignmentCreated ? 1 : 0,
+            open_assignments: assignmentCreated && !assignmentClosed ? 1 : 0,
+            overdue_assignments: 0 },
           per_action: [{ action_key: 'h_fixture:host:smoke-action', host_added: true, current_disposition: 'accepted', latest_outcome: 'succeeded', receipt_count: 1, reported: true }],
         },
       }) }] }));
-      // final-tail: the unterminated suffix must ride on the LAST
-      // response the smoke script reads, or later replies would
-      // terminate the line and mask the EOF fault.
-      if (mode === 'final-tail') process.stdout.write('UNTERMINATED TAIL');
-      // final-next-chunk: the delayed invalid line must likewise
-      // arrive only after the LAST response, so the scenario tests
-      // rejection of late output during final draining — a mid-flow
-      // injection could be masked or surfaced by later valid calls.
-      if (mode === 'final-next-chunk') {
+      // final-tail / final-next-chunk: the fault must ride on the LAST
+      // response the smoke script reads — now the status read after
+      // the assignment is closed — or later replies would terminate
+      // the line and mask the EOF fault.
+      const isLastRead = assignmentClosed;
+      if (mode === 'final-tail' && isLastRead) process.stdout.write('UNTERMINATED TAIL');
+      if (mode === 'final-next-chunk' && isLastRead) {
         tailPending = true;
         setTimeout(() => {
           process.stdout.write('INVALID AFTER FINAL\n', () => {

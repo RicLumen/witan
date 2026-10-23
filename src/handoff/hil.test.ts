@@ -41,7 +41,7 @@ const assignment = (handoff_id: string, action_key: string, extra: Record<string
   ...extra,
 } as HumanAssignmentInput);
 
-const RENDER = { manifest: '# Manifest\nfrozen text', template_version: 1 };
+const RENDER = () => ({ manifest: '# Manifest\nfrozen text', template_version: 1 });
 
 describe('assignment digest (spec acceptance 1)', () => {
   const goldenInput = () => assignment('h_x', 'h_x:native:action-1', {
@@ -211,7 +211,7 @@ describe('create_human_assignment (store)', () => {
     const { store, handoff, key1 } = storeWithV1();
     const stored = store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
     expect(stored.seq).toBe(1);
-    expect(stored.manifest).toBe(RENDER.manifest);
+    expect(stored.manifest).toBe('# Manifest\nfrozen text');
     expect(stored.template_version).toBe(1);
     expect(stored.manifest_digest).toBe(assignmentDigest(assignment(handoff.handoff_id, key1), handoff.actions[0].source));
     expect(store.listHandoffs()[0].assignments).toHaveLength(1);
@@ -419,16 +419,16 @@ describe('receipt linkage & status projection (slice 2)', () => {
     store.createHumanAssignment(assignment(handoff.handoff_id, key1, {
       due_at: '2026-10-24T12:00:00+08:00',
     }), RENDER);
-    const before = store.status(handoff.handoff_id, new Date('2026-10-24T03:00:00Z'));
+    const before = store.status(handoff.handoff_id, { now: new Date('2026-10-24T03:00:00Z') });
     expect(before.assignments[0].projection.overdue).toBe(false);
-    const after = store.status(handoff.handoff_id, new Date('2026-10-24T05:00:00Z'));
+    const after = store.status(handoff.handoff_id, { now: new Date('2026-10-24T05:00:00Z') });
     expect(after.assignments[0].projection.overdue).toBe(true);
     expect(after.rollup.counts.overdue_assignments).toBe(1);
     store.closeHumanAssignment({
       handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c-1',
       by: 'codex', at: '2026-10-24T06:00:00Z', reason: 'abandoned',
     });
-    const closed = store.status(handoff.handoff_id, new Date('2026-10-25T00:00:00Z'));
+    const closed = store.status(handoff.handoff_id, { now: new Date('2026-10-25T00:00:00Z') });
     expect(closed.assignments[0].projection.overdue).toBe(false);
   });
 

@@ -135,7 +135,7 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     log('Versions match: package / CLI / MCP = ' + version);
     write({ jsonrpc: '2.0', method: 'notifications/initialized' });
     const list = await send('tools/list');
-    assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['add_host_action', 'create_handoff', 'deliberate', 'deliberation_status', 'handoff_status', 'report_disposition', 'report_receipt']);
+    assert.deepEqual(list.result.tools.map((tool) => tool.name).sort(), ['add_host_action', 'close_human_assignment', 'create_handoff', 'create_human_assignment', 'deliberate', 'deliberation_status', 'handoff_status', 'report_disposition', 'report_receipt']);
     const tool = list.result.tools.find((tool) => tool.name === 'deliberate');
     assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), [...properties].sort());
     assert.deepEqual(tool.inputSchema.required, ['question']);
@@ -193,6 +193,41 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     assert.deepEqual(hstatus.rollup.counts, { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 });
     assert.equal(hstatus.rollup.per_action[0].current_disposition, 'accepted');
     assert.equal(hstatus.rollup.per_action[0].latest_outcome, 'succeeded');
+    // HIL chain: assignment → manifest → linked receipt → close → projection.
+    const assignment = await call('create_human_assignment', {
+      handoff_id: handoff.handoff_id, assignment_id: 'ha-1', action_key: added.action_key,
+      created_by: 'witan-smoke', at: '2026-10-22T00:02:00Z',
+      instructions: 'Do the smoke action in person.',
+      risk_notes: [{ category: 'smoke', detail: 'Synthetic risk', source: 'host' }],
+    });
+    assert.ok(assignment.manifest.includes('# Human Task Manifest'));
+    assert.ok(assignment.manifest.includes(assignment.manifest_digest));
+    const plainStatus = await call('handoff_status', { handoff_id: handoff.handoff_id });
+    assert.equal(plainStatus.assignments.length, 1);
+    assert.equal(plainStatus.assignments[0].manifest, undefined);
+    assert.deepEqual(
+      {
+        assignments: plainStatus.rollup.counts.assignments,
+        open: plainStatus.rollup.counts.open_assignments,
+      },
+      { assignments: 1, open: 1 },
+    );
+    const withManifest = await call('handoff_status', { handoff_id: handoff.handoff_id, include_manifests: true });
+    assert.equal(withManifest.assignments[0].manifest, assignment.manifest);
+    await call('report_receipt', {
+      handoff_id: handoff.handoff_id, receipt_id: 'r-2', action_key: added.action_key,
+      attempt_id: 'a-2', host: 'witan-smoke', at: '2026-10-22T00:03:00Z', outcome: 'succeeded',
+      evidence: [], assignment_id: 'ha-1',
+      human_source: { via: 'human_feedback', confirmations_completed: true },
+    });
+    const closedView = await call('close_human_assignment', {
+      handoff_id: handoff.handoff_id, assignment_id: 'ha-1', closure_id: 'hc-1',
+      by: 'witan-smoke', at: '2026-10-22T00:04:00Z', reason: 'completed',
+    });
+    assert.equal(closedView.projection.status, 'closed');
+    assert.equal(closedView.projection.receipts.length, 1);
+    const finalStatus = await call('handoff_status', { handoff_id: handoff.handoff_id });
+    assert.equal(finalStatus.rollup.counts.open_assignments, 0);
     check();
     phase = 'draining';
   } catch (error) {

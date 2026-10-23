@@ -397,14 +397,15 @@ describe('review R1 hardening', () => {
 });
 
 describe('tool surface & zero execution (acceptance 9, 10)', () => {
-  it('exposes exactly the five handoff tools', () => {
+  it('exposes exactly the seven handoff tools', () => {
     expect(HANDOFF_TOOL_DEFINITIONS.map((d) => d.name)).toEqual([
-      'create_handoff', 'add_host_action', 'report_disposition', 'report_receipt', 'handoff_status',
+      'create_handoff', 'add_host_action', 'report_disposition', 'report_receipt',
+      'create_human_assignment', 'close_human_assignment', 'handoff_status',
     ]);
   });
 
   it('src/handoff imports neither child_process nor the provider layer', () => {
-    for (const f of ['store.ts', 'tools.ts', 'digest.ts', 'types.ts']) {
+    for (const f of ['store.ts', 'tools.ts', 'digest.ts', 'types.ts', 'manifest.ts']) {
       const src = readFileSync(join(process.cwd(), 'src/handoff', f), 'utf-8');
       expect(src, f).not.toContain('child_process');
       expect(src, f).not.toContain('providers/');
