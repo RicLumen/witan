@@ -852,6 +852,154 @@ describe('handoff persistence (acceptance 2, 4, 5, 6)', () => {
   });
 });
 
+describe('HIL persistence faults (slice 4)', () => {
+  const RENDER = () => ({ manifest: '# Manifest\nfrozen text', template_version: 1 });
+
+  function hilHistory(path: string) {
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    const { store } = wiredHandoffStore(path);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-v1');
+    const key = handoff.actions[0].action_key;
+    store.createHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', action_key: key,
+      created_by: 'codex', at: '2026-10-24T01:00:00Z',
+      instructions: 'Go file the form.', risk_notes: [],
+    }, RENDER);
+    store.reportReceipt({
+      handoff_id: handoff.handoff_id, receipt_id: 'r1', action_key: key, attempt_id: 'a1',
+      host: 'codex', at: '2026-10-24T02:00:00Z', outcome: 'succeeded', evidence: [],
+      assignment_id: 'as-1', human_source: { via: 'human_feedback', confirmations_completed: true },
+    });
+    store.closeHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c1',
+      by: 'codex', at: '2026-10-24T03:00:00Z', reason: 'completed',
+    });
+    const { committed } = HandoffLog.open(path);
+    return { handoff, key, events: committed.events };
+  }
+
+  it('HIL records survive a restart: projection, linkage and the frozen manifest roundtrip', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const { handoff } = hilHistory(path);
+    const { store } = wiredHandoffStore(path);
+    const status = store.status(handoff.handoff_id, { includeManifests: true });
+    expect(status.assignments).toHaveLength(1);
+    expect(status.assignments[0].manifest).toBe('# Manifest\nfrozen text');
+    expect(status.assignments[0].projection.status).toBe('closed');
+    expect(status.assignments[0].projection.receipts).toHaveLength(1);
+    expect(status.rollup.counts).toMatchObject({ assignments: 1, open_assignments: 0 });
+  });
+
+  it('a tampered manifest_digest in the log refuses the whole history', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const { events } = hilHistory(path);
+    const tampered = structuredClone(events) as HandoffEvent[];
+    const created = tampered.find((e) => e.kind === 'human_assignment_created');
+    if (created?.kind === 'human_assignment_created') {
+      created.payload.assignment.manifest_digest = 'f'.repeat(64);
+    }
+    expect(() => HandoffStore.fromEvents(tampered)).toThrow(/manifest_digest does not match/);
+  });
+
+  it('a tampered content field (instructions) refuses via the recomputed digest', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const { events } = hilHistory(path);
+    const tampered = structuredClone(events) as HandoffEvent[];
+    const created = tampered.find((e) => e.kind === 'human_assignment_created');
+    if (created?.kind === 'human_assignment_created') {
+      created.payload.assignment.instructions = 'Forged instructions';
+    }
+    expect(() => HandoffStore.fromEvents(tampered)).toThrow(/manifest_digest does not match/);
+  });
+
+  it('replay refuses HIL histories the live store would reject', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const { handoff, key, events } = hilHistory(path);
+    const created = events[0];
+    const assigned = events.find((e) => e.kind === 'human_assignment_created')!;
+
+    // Assignment event for an unknown handoff.
+    const unknownHandoff = structuredClone(assigned) as HandoffEvent;
+    if (unknownHandoff.kind === 'human_assignment_created') {
+      unknownHandoff.seq_global = 99;
+      unknownHandoff.payload.handoff_id = 'h_nope';
+      unknownHandoff.payload.assignment.handoff_id = 'h_nope';
+    }
+    expect(() => HandoffStore.fromEvents([created, unknownHandoff])).toThrow(/unknown handoff/);
+
+    // Same assignment_id, different payload, later in the log.
+    const dupe = structuredClone(assigned) as HandoffEvent;
+    if (dupe.kind === 'human_assignment_created') {
+      dupe.seq_global = 99;
+      dupe.payload.assignment.instructions = 'Different instructions';
+      // Keep the digest consistent with the forged content is
+      // impossible without the digest inputs changing too — replay
+      // must refuse on the digest or the payload conflict; either is
+      // a refusal.
+    }
+    expect(() => HandoffStore.fromEvents([...events, dupe])).toThrow(/manifest_digest does not match|different payload|duplicate assignment_id/);
+
+    // Closure for an unknown assignment.
+    const badClose: HandoffEvent = {
+      v: 1, seq_global: 99, at: '2026-10-24T04:00:00Z', kind: 'human_assignment_closed',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        closure: {
+          handoff_id: handoff.handoff_id, assignment_id: 'as-nope', closure_id: 'cX',
+          by: 'codex', at: '2026-10-24T04:00:00Z', reason: 'withdrawn', seq: 9,
+        },
+      },
+    };
+    expect(() => HandoffStore.fromEvents([...events, badClose])).toThrow(/unknown assignment_id/);
+
+    // A receipt carrying human_source without assignment_id.
+    const unanchored = {
+      v: 1, seq_global: 99, at: '2026-10-24T04:00:00Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'rX', action_key: key, attempt_id: 'aX',
+          host: 'codex', at: '2026-10-24T04:00:00Z', outcome: 'succeeded', evidence: [],
+          human_source: { via: 'human_feedback' }, seq: 9,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([...events, unanchored])).toThrow(/requires assignment_id/);
+
+    // A receipt linked to an assignment of a DIFFERENT action.
+    const jobs = new Map([['job-v1', v1Job('job-v1')]]);
+    void jobs;
+    const crossAction = {
+      v: 1, seq_global: 99, at: '2026-10-24T04:00:00Z', kind: 'receipt_recorded',
+      payload: {
+        handoff_id: handoff.handoff_id,
+        receipt: {
+          handoff_id: handoff.handoff_id, receipt_id: 'rY', action_key: `${handoff.handoff_id}:host:ghost`,
+          attempt_id: 'aY', host: 'codex', at: '2026-10-24T04:00:00Z', outcome: 'failed',
+          evidence: [], assignment_id: 'as-1', seq: 9,
+        },
+      },
+    } as unknown as HandoffEvent;
+    expect(() => HandoffStore.fromEvents([...events, crossAction])).toThrow(/unknown action_key|different action/);
+  });
+
+  it('a corrupt HIL history fails durable startup with the file byte-identical', () => {
+    const path = join(dir, 'handoffs.jsonl');
+    const { events } = hilHistory(path);
+    const lines = events.map((e) => JSON.stringify(e));
+    // Corrupt the created-assignment line: instructions forged, digest stale.
+    const forged = structuredClone(events.find((e) => e.kind === 'human_assignment_created')!) as HandoffEvent;
+    if (forged.kind === 'human_assignment_created') forged.payload.assignment.instructions = 'Forged';
+    const idx = lines.findIndex((l) => l.includes('human_assignment_created'));
+    lines[idx] = JSON.stringify(forged);
+    writeFileSync(path, lines.join('\n') + '\n');
+    const before = readFileSync(path);
+    process.env.WITAN_STATE_DIR = dir;
+    expect(() => openDurableState()).toThrow(/manifest_digest does not match/);
+    expect(readFileSync(path)).toEqual(before);
+  });
+});
+
 describe('bootstrap and export (acceptance 5, 8, 10)', () => {
   it('durable startup holds the lock, validates files, and fails closed on a bad version', () => {
     process.env.WITAN_STATE_DIR = dir;

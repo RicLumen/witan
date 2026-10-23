@@ -171,7 +171,11 @@ describe('HIL tools wiring (slice 3)', () => {
     };
     expect(plain.assignments).toHaveLength(1);
     expect(plain.assignments[0].manifest).toBeUndefined();
-    expect(JSON.stringify(plain)).not.toContain(created.manifest);
+    // Compare against the JSON-escaped form: the raw manifest text
+    // contains newlines, which JSON.stringify would escape, so a raw
+    // containment check could pass vacuously (R2 suggestion).
+    expect(JSON.stringify(plain)).not.toContain(JSON.stringify(created.manifest).slice(1, -1));
+    expect(JSON.stringify(plain)).not.toContain('# Human Task Manifest');
     expect(plain.handoff.assignments[0]).not.toHaveProperty('manifest');
 
     // include_manifests returns the stored text verbatim at the top
