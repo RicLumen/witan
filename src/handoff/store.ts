@@ -68,11 +68,18 @@ export function validateCreateHandoffArgs(raw: unknown): { job_id: string } {
   return { job_id: reqString(tool, raw, 'job_id') };
 }
 
-export function validateStatusArgs(raw: unknown): { handoff_id: string } {
+export function validateStatusArgs(raw: unknown): { handoff_id: string; include_manifests: boolean } {
   const tool = 'handoff_status';
   if (!isPlainObject(raw)) throw new Error(`${tool}: arguments must be an object`);
-  rejectUnknownKeys(tool, raw, ['handoff_id']);
-  return { handoff_id: reqString(tool, raw, 'handoff_id') };
+  rejectUnknownKeys(tool, raw, ['handoff_id', 'include_manifests']);
+  let includeManifests = false;
+  if (raw.include_manifests !== undefined) {
+    if (typeof raw.include_manifests !== 'boolean') {
+      throw new Error(`${tool}: include_manifests must be a boolean when provided`);
+    }
+    includeManifests = raw.include_manifests;
+  }
+  return { handoff_id: reqString(tool, raw, 'handoff_id'), include_manifests: includeManifests };
 }
 
 export interface AddHostActionInput {
@@ -735,17 +742,24 @@ export class HandoffStore {
   }
 
   /**
-   * Create a human assignment (HIL spec). The manifest text is rendered
-   * by the caller (slice 3's renderer) and stored verbatim, frozen;
-   * the digest is recomputed here from the submitted content fields —
-   * never taken from the caller. Idempotency is checked BEFORE any
-   * state validation: a same-id, same-payload retry returns the
-   * existing record even if the assignment has since been closed or
-   * superseded, or another assignment is now open for the action.
+   * Create a human assignment (HIL spec). The digest is recomputed
+   * here from the submitted content fields — never taken from the
+   * caller — and the manifest is produced by the caller's renderer
+   * INSIDE this synchronous critical section (given the validated
+   * input, the action, and the digest), then stored verbatim,
+   * frozen. Idempotency is checked BEFORE any state validation: a
+   * same-id, same-payload retry returns the existing record (with
+   * its originally stored manifest; the renderer is not re-invoked)
+   * even if the assignment has since been closed or superseded, or
+   * another assignment is now open for the action.
    */
   createHumanAssignment(
     rawInput: HumanAssignmentInput,
-    rendering: { manifest: string; template_version: number },
+    render: (ctx: {
+      input: HumanAssignmentInput;
+      action: HandoffAction;
+      manifestDigest: string;
+    }) => { manifest: string; template_version: number },
   ): StoredAssignment {
     const tool = 'create_human_assignment';
     // Field validation at the storage boundary (not only in arg
@@ -755,17 +769,9 @@ export class HandoffStore {
     // are rejected here, before any idempotency comparison.
     const input = validateAssignmentArgs(rawInput);
     try {
-      // Belt and braces: the normalized record must be plain JSON
-      // before anything is appended — a live write replay rejects
-      // would poison the log.
       assertJsonValue(input, 'assignment');
-      assertJsonValue(rendering, 'rendering');
     } catch (e) {
       throw new Error(`${tool}: ${(e as Error).message}`);
-    }
-    if (typeof rendering.manifest !== 'string') throw new Error(`${tool}: manifest must be a string`);
-    if (rendering.template_version !== 1) {
-      throw new Error(`${tool}: unsupported template_version ${JSON.stringify(rendering.template_version)}`);
     }
     const h = this.requireHandoff(tool, input.handoff_id);
     const action = this.requireAction(tool, h, input.action_key);
@@ -787,10 +793,21 @@ export class HandoffStore {
         `${tool}: action already has an open assignment "${open.assignment_id}"; close it before creating another`
       );
     }
+    const manifestDigest = assignmentDigest(input, action.source);
+    const rendering = render({ input, action: clone(action), manifestDigest });
+    try {
+      assertJsonValue(rendering, 'rendering');
+    } catch (e) {
+      throw new Error(`${tool}: ${(e as Error).message}`);
+    }
+    if (typeof rendering.manifest !== 'string') throw new Error(`${tool}: manifest must be a string`);
+    if (rendering.template_version !== 1) {
+      throw new Error(`${tool}: unsupported template_version ${JSON.stringify(rendering.template_version)}`);
+    }
     const stored: StoredAssignment = {
       ...clone(input),
       seq: this.peekSeq(h.handoff_id),
-      manifest_digest: assignmentDigest(input, action.source),
+      manifest_digest: manifestDigest,
       manifest: rendering.manifest,
       template_version: rendering.template_version,
     };
@@ -839,7 +856,11 @@ export class HandoffStore {
     return clone(stored);
   }
 
-  status(handoffId: string, now: Date = new Date()): HandoffStatus {
+  status(
+    handoffId: string,
+    opts: { now?: Date; includeManifests?: boolean } = {},
+  ): HandoffStatus {
+    const now = opts.now ?? new Date();
     const h = this.requireHandoff('handoff_status', handoffId);
     const per_action = h.actions.map((a) => {
       const disps = h.dispositions.filter((d) => d.action_key === a.action_key);
@@ -858,9 +879,12 @@ export class HandoffStore {
     // stored assignment minus its manifest text (fetched separately).
     const assignments: AssignmentStatusEntry[] = h.assignments.map((a) => {
       const closure = h.closures.find((c) => c.assignment_id === a.assignment_id) ?? null;
-      const { manifest: _manifest, ...record } = a;
+      const { manifest: storedManifest, ...record } = a;
       return {
         record: clone(record),
+        // The stored manifest text, verbatim, only when requested —
+        // never re-rendered (renderer upgrades affect new assignments).
+        ...(opts.includeManifests ? { manifest: storedManifest } : {}),
         projection: {
           status: closure ? ('closed' as const) : ('open' as const),
           closure: clone(closure),

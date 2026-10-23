@@ -4,9 +4,10 @@
  */
 import type { Job } from '../mcp/jobs.js';
 import {
-  HandoffStore, validateAddHostActionArgs, validateCreateHandoffArgs,
-  validateDispositionArgs, validateReceiptArgs, validateStatusArgs,
+  HandoffStore, validateAddHostActionArgs, validateAssignmentArgs, validateClosureArgs,
+  validateCreateHandoffArgs, validateDispositionArgs, validateReceiptArgs, validateStatusArgs,
 } from './store.js';
+import { renderManifest } from './manifest.js';
 
 interface ToolDefinition {
   name: string;
@@ -99,19 +100,98 @@ export const HANDOFF_TOOL_DEFINITIONS: ToolDefinition[] = [
           required: ['method', 'by'],
           description: 'The host\'s own verification claim (method + who verified).',
         },
+        assignment_id: {
+          type: 'string',
+          description: 'Optional: link this report to a human assignment of the same action (HIL). Late reports against a closed assignment are recorded against it.',
+        },
+        human_source: {
+          type: 'object',
+          properties: {
+            executor_label: { type: 'string', description: 'The executor\'s self-reported label, relayed by the host.' },
+            via: { type: 'string', enum: ['human_feedback', 'host_observation'] },
+            confirmations_completed: { type: 'boolean', description: 'Whether the executor completed the assignment\'s pre-execution confirmations. Omit for unknown; false is recorded, never a rejection reason.' },
+            note: { type: 'string' },
+          },
+          required: ['via'],
+          description: 'Provenance of a human-originated report, as relayed by the host. Requires assignment_id; recorded verbatim, never verified by witan.',
+        },
       },
       required: ['handoff_id', 'receipt_id', 'action_key', 'attempt_id', 'host', 'at', 'outcome', 'evidence'],
+    },
+  },
+  {
+    name: 'create_human_assignment',
+    description:
+      'Create a human assignment for one handoff action the host cannot carry out itself (HIL): witan renders ' +
+      'a frozen Markdown manifest for the host to relay to a person through its own channels. Witan never ' +
+      'contacts anyone and never delivers the manifest. One open assignment per action; changing scope means ' +
+      'closing this assignment and creating a superseding one. Returns the stored record including the manifest text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handoff_id: { type: 'string' },
+        assignment_id: { type: 'string', description: 'Unique within this handoff; identical retries are idempotent.' },
+        action_key: ACTION_KEY_PROP,
+        created_by: { type: 'string', description: 'Self-asserted host identity.' },
+        at: { type: 'string', description: 'Host timestamp (recorded, never used for ordering).' },
+        executor_label: { type: 'string', description: 'The intended executor\'s self-reported label (not an identity).' },
+        instructions: { type: 'string', description: 'What the person should do, in plain language.' },
+        context: { type: 'string' },
+        environment: { type: 'string', description: 'Where / in which system this takes place.' },
+        expected_result: { type: 'string', description: 'What a completed outcome looks like and how it can be checked.' },
+        stop_conditions: { type: 'array', items: { type: 'string' }, description: 'Conditions under which the executor must stop and report back.' },
+        confirmation_requirements: { type: 'array', items: { type: 'string' }, description: 'Pre-execution confirmations for high-risk items; rendered as a checklist in the manifest.' },
+        risk_notes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              category: { type: 'string' },
+              detail: { type: 'string', description: 'Plain-language detail; expand any risk references before submitting.' },
+              source: { type: 'string', enum: ['deliberation', 'host', 'unassessed'] },
+            },
+            required: ['category', 'detail', 'source'],
+          },
+          description: 'Required; an empty array declares the host noted no risk (never rendered as low risk).',
+        },
+        due_at: { type: 'string', description: 'ISO 8601 with timezone; drives the derived overdue flag only.' },
+        supersedes: { type: 'string', description: 'assignment_id of a previous assignment of the same action this one replaces.' },
+      },
+      required: ['handoff_id', 'assignment_id', 'action_key', 'created_by', 'at', 'instructions', 'risk_notes'],
+    },
+  },
+  {
+    name: 'close_human_assignment',
+    description:
+      'Close a human assignment (HIL): a host management decision (completed | withdrawn | superseded | ' +
+      'abandoned) recorded as its own event. Closing asserts nothing about execution — outcomes live in ' +
+      'receipts. Returns the assignment\'s updated status view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handoff_id: { type: 'string' },
+        assignment_id: { type: 'string' },
+        closure_id: { type: 'string', description: 'Unique within this handoff; identical retries are idempotent.' },
+        by: { type: 'string', description: 'Self-asserted host identity.' },
+        at: { type: 'string' },
+        reason: { type: 'string', enum: ['completed', 'withdrawn', 'superseded', 'abandoned'] },
+        note: { type: 'string' },
+      },
+      required: ['handoff_id', 'assignment_id', 'closure_id', 'by', 'at', 'reason'],
     },
   },
   {
     name: 'handoff_status',
     description:
       'Return the full handoff record (snapshot, actions, dispositions, receipts with seq) plus a per-action ' +
-      'reconciliation rollup. Rollup states describe what the host has reported — an action with no report is ' +
-      'unreported, which does not mean unexecuted.',
+      'reconciliation rollup and the human-assignment projection. Rollup states describe what the host has ' +
+      'reported — an action with no report is unreported, which does not mean unexecuted.',
     inputSchema: {
       type: 'object',
-      properties: { handoff_id: { type: 'string' } },
+      properties: {
+        handoff_id: { type: 'string' },
+        include_manifests: { type: 'boolean', description: 'Attach each assignment\'s stored manifest text (verbatim, never re-rendered). Default false.' },
+      },
       required: ['handoff_id'],
     },
   },
@@ -142,6 +222,23 @@ export function buildHandoffTools(
     tool('add_host_action', (args) => store.addHostAction(validateAddHostActionArgs(args))),
     tool('report_disposition', (args) => store.reportDisposition(validateDispositionArgs(args))),
     tool('report_receipt', (args) => store.reportReceipt(validateReceiptArgs(args))),
-    tool('handoff_status', (args) => store.status(validateStatusArgs(args).handoff_id)),
+    tool('create_human_assignment', (args) =>
+      store.createHumanAssignment(validateAssignmentArgs(args), ({ input, action, manifestDigest }) =>
+        renderManifest(input, action, manifestDigest),
+      ),
+    ),
+    tool('close_human_assignment', (args) => {
+      const input = validateClosureArgs(args);
+      store.closeHumanAssignment(input);
+      const entry = store
+        .status(input.handoff_id)
+        .assignments.find((e) => e.record.assignment_id === input.assignment_id);
+      if (!entry) throw new Error('close_human_assignment: assignment missing from status after close');
+      return entry;
+    }),
+    tool('handoff_status', (args) => {
+      const { handoff_id, include_manifests } = validateStatusArgs(args);
+      return store.status(handoff_id, { includeManifests: include_manifests });
+    }),
   ];
 }
