@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-10-24
+
+### Added
+
+- 思考强度运行时编码（ROADMAP 第 7 项）：参与者 `reasoning_effort` 预设在运行时按 (transport, model) 经能力目录解析并真实进入生成请求——codex-cli 用 `-c model_reasoning_effort`、OpenAI 兼容端点用顶层 `reasoning_effort` 字段、Gemini 用 `generationConfig.thinkingConfig.thinkingLevel`，原生档位值透传、不做归一化。目录外（未核实）值在有编码通道时照原值发送，端点报错绝不自动剥参数重试；目录内无效值在配置加载与运行时两层剔除并告警；无编码通道的 transport（claude-code、mock）遇未核实档位在生成前明确失败，绝不静默丢弃（spec：docs/protocols/reasoning-effort-runtime.md）。
+- 思考强度诊断报告：每次运行按参与者冻结一份快照（请求值 / 实际编码值 / 状态 unset·ok·unverified·invalid）；MCP 作业结果外层新增 `runtime_metadata` 暴露并随终态作业落盘（旧作业读为未记录、不伪造）；CLI 运行开始打印一行式汇总、人类报告增 Configuration 小节。v1/v2 协议结果结构逐字不变。
+
+### Changed
+
+- 包版本由负责人确认由 `0.4.0` bump 为 `0.6.0`（0.5.0 未 bump 包版本；自本次起 CLI `--version` 与 MCP 产品版本与发布线对齐，统一读取 package.json）。
+- `witan models` 保存提示与模型指南文案如实化：预设已真实生效，并注明与合议协议 `effort`（轮数）参数相互独立。
+
 ## [0.5.0] - 2026-10-23
 
 发布记录：签注 Tag `v0.5.0` 指向 main 提交 `2dec9c2`（其 main CI Run 39973707867 为 success）；GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.5.0 。未发布 npm 包。

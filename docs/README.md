@@ -18,7 +18,7 @@
 
 ## 四种版本
 
-- **产品版本**：当前 package.json 为 0.4.0，CLI/MCP 从它读取；已于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0）。未发布 npm 包，不能据此冒称存在同名 npm 包。
+- **产品版本**：以 package.json 为单一来源，CLI/MCP 从它读取；发布记录（日期、Tag 与 GitHub Release）见 CHANGELOG。未发布 npm 包，不能据此冒称存在同名 npm 包。
 - **协议版本**：v1/v2 是两种合议行为，可在一个产品版本共存。CLI/MCP 默认 v1，Host 命令默认 v2。
 - **Spec 修订**：由设计文档的 Git 历史追踪，不把“第三版设计稿”当作产品版本。
 - **Review 轮次**：某个 scope 的 round-01、round-02 等；设计与实现评审分别编号。

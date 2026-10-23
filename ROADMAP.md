@@ -1,6 +1,6 @@
 # Witan 路线图
 
-> 核对日期：2026-10-23；P3 基于 main f7e9d57 为历史基线。当前包产品版本 0.4.0 已于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0），历史 Tag 至 v0.4.0。本文是规划，不是交付承诺。
+> 核对日期：2026-10-23；P3 基于 main f7e9d57 为历史基线。产品版本以 package.json 为单一来源，发布里程碑见 CHANGELOG 的发布记录。本文是规划，不是交付承诺。
 
 ## 已实现与有限支持
 
