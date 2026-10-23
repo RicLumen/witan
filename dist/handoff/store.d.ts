@@ -43,7 +43,12 @@ export declare function validateVerificationField(tool: string, raw: Record<stri
 export declare function validateReceiptArgs(raw: unknown): ReceiptInput;
 /** risk_notes item validator, shared by the live arg validator and replay. */
 export declare function validateRiskNotes(tool: string, raw: unknown): RiskNote[];
-/** due_at must be ISO 8601 with an explicit timezone (Z or ±hh:mm) so the overdue derivation is unambiguous. */
+/**
+ * due_at must be ISO 8601 with an explicit timezone (Z or ±hh:mm) so
+ * the overdue derivation is unambiguous. Calendar validity is checked
+ * component-wise: Date.parse silently rolls nonexistent dates over
+ * (2026-02-30 → Mar 2), so it cannot be the only check.
+ */
 export declare function isIsoWithTimezone(s: string): boolean;
 export declare function validateAssignmentArgs(raw: unknown): HumanAssignmentInput;
 export declare function validateClosureArgs(raw: unknown): AssignmentClosureInput;
@@ -89,7 +94,7 @@ export declare class HandoffStore {
      * existing record even if the assignment has since been closed or
      * superseded, or another assignment is now open for the action.
      */
-    createHumanAssignment(input: HumanAssignmentInput, rendering: {
+    createHumanAssignment(rawInput: HumanAssignmentInput, rendering: {
         manifest: string;
         template_version: number;
     }): StoredAssignment;
@@ -99,7 +104,7 @@ export declare class HandoffStore {
      * execution. Idempotent retries (same closure_id, same payload)
      * return the existing closure even though the assignment is closed.
      */
-    closeHumanAssignment(input: AssignmentClosureInput): StoredClosure;
+    closeHumanAssignment(rawInput: AssignmentClosureInput): StoredClosure;
     status(handoffId: string): HandoffStatus;
     /**
      * Rebuild a store from a committed event history (startup replay /

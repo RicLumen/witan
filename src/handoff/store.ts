@@ -220,9 +220,25 @@ function optStringList(tool: string, obj: Record<string, unknown>, field: string
   return [...v];
 }
 
-/** due_at must be ISO 8601 with an explicit timezone (Z or ±hh:mm) so the overdue derivation is unambiguous. */
+/**
+ * due_at must be ISO 8601 with an explicit timezone (Z or ±hh:mm) so
+ * the overdue derivation is unambiguous. Calendar validity is checked
+ * component-wise: Date.parse silently rolls nonexistent dates over
+ * (2026-02-30 → Mar 2), so it cannot be the only check.
+ */
 export function isIsoWithTimezone(s: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(s)) return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(s);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  if (day < 1 || day > daysInMonth) return false;
   return Number.isFinite(Date.parse(s));
 }
 
@@ -650,12 +666,17 @@ export class HandoffStore {
    * superseded, or another assignment is now open for the action.
    */
   createHumanAssignment(
-    input: HumanAssignmentInput,
+    rawInput: HumanAssignmentInput,
     rendering: { manifest: string; template_version: number },
   ): StoredAssignment {
     const tool = 'create_human_assignment';
+    // Field validation at the storage boundary (not only in arg
+    // parsing): a record the live store accepts must be one replay
+    // accepts — invalid fields, unknown keys, or smuggled server
+    // fields (seq / manifest_digest / manifest / template_version)
+    // are rejected here, before any idempotency comparison.
+    const input = validateAssignmentArgs(rawInput);
     try {
-      assertJsonValue(input, 'assignment');
       assertJsonValue(rendering, 'rendering');
     } catch (e) {
       throw new Error(`${tool}: ${(e as Error).message}`);
@@ -703,13 +724,12 @@ export class HandoffStore {
    * execution. Idempotent retries (same closure_id, same payload)
    * return the existing closure even though the assignment is closed.
    */
-  closeHumanAssignment(input: AssignmentClosureInput): StoredClosure {
+  closeHumanAssignment(rawInput: AssignmentClosureInput): StoredClosure {
     const tool = 'close_human_assignment';
-    try {
-      assertJsonValue(input, 'closure');
-    } catch (e) {
-      throw new Error(`${tool}: ${(e as Error).message}`);
-    }
+    // Same storage-boundary validation as createHumanAssignment:
+    // field rules (incl. the reason enum and unknown-key rejection)
+    // apply here so live-written closures always replay.
+    const input = validateClosureArgs(rawInput);
     const h = this.requireHandoff(tool, input.handoff_id);
     const existing = h.closures.find((c) => c.closure_id === input.closure_id);
     if (existing) {

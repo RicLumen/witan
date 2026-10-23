@@ -44,23 +44,53 @@ const assignment = (handoff_id: string, action_key: string, extra: Record<string
 const RENDER = { manifest: '# Manifest\nfrozen text', template_version: 1 };
 
 describe('assignment digest (spec acceptance 1)', () => {
-  it('canonical form and golden vector are pinned', () => {
-    const input = assignment('h_x', 'h_x:native:action-1', {
-      stop_conditions: ['Office closed'],
-      risk_notes: [{ category: 'irreversible', detail: 'Cannot be undone', source: 'deliberation' }],
-    });
-    const source = { id: 'action-1', title: 'File the paper form', detail: 'In person', owner: 'user', verification: 'Photo' };
+  const goldenInput = () => assignment('h_x', 'h_x:native:action-1', {
+    stop_conditions: ['Office closed'],
+    risk_notes: [{ category: 'irreversible', detail: 'Cannot be undone', source: 'deliberation' }],
+  });
+  const goldenSource = () => ({ id: 'action-1', title: 'File the paper form', detail: 'In person', owner: 'user', verification: 'Photo' });
+
+  it('golden vector: canonical string and sha256 are pinned', () => {
     const content = {
-      digest_version: 1, kind: 'human_assignment', action_source: source,
+      digest_version: 1, kind: 'human_assignment', action_source: goldenSource(),
       instructions: 'Go to the service desk and file form A.',
       context: null, environment: null, expected_result: null,
       stop_conditions: ['Office closed'], confirmation_requirements: [],
       risk_notes: [{ category: 'irreversible', detail: 'Cannot be undone', source: 'deliberation' }],
       due_at: null, executor_label: null, supersedes: null,
     };
-    expect(canonicalStringify(content)).toContain('"kind":"human_assignment"');
-    expect(assignmentDigest(input, source)).toBe(assignmentDigest({ ...input }, { ...source }));
-    expect(assignmentDigest(input, source)).toMatch(/^[0-9a-f]{64}$/);
+    expect(canonicalStringify(content)).toBe(
+      '{"action_source":{"detail":"In person","id":"action-1","owner":"user","title":"File the paper form","verification":"Photo"},' +
+      '"confirmation_requirements":[],"context":null,"digest_version":1,"due_at":null,"environment":null,' +
+      '"executor_label":null,"expected_result":null,"instructions":"Go to the service desk and file form A.",' +
+      '"kind":"human_assignment","risk_notes":[{"category":"irreversible","detail":"Cannot be undone","source":"deliberation"}],' +
+      '"stop_conditions":["Office closed"],"supersedes":null}'
+    );
+    // Independently recomputed (round-1 review) and pinned here.
+    expect(assignmentDigest(goldenInput(), goldenSource()))
+      .toBe('2dd3bf1ff8ffce57b52661d52e437bf071f85c9f15a56821b33c4628c6ae4349');
+  });
+
+  it('every content field moves the digest; every identity field does not', () => {
+    const base = goldenInput();
+    const source = goldenSource();
+    const golden = assignmentDigest(base, source);
+    const mutations: [string, HumanAssignmentInput][] = [
+      ['instructions', { ...base, instructions: 'Other' }],
+      ['context', { ...base, context: 'Some context' }],
+      ['environment', { ...base, environment: 'Site office' }],
+      ['expected_result', { ...base, expected_result: 'Stamped form' }],
+      ['stop_conditions', { ...base, stop_conditions: ['Different stop'] }],
+      ['confirmation_requirements', { ...base, confirmation_requirements: ['Read back the serial'] }],
+      ['risk_notes', { ...base, risk_notes: [] }],
+      ['due_at', { ...base, due_at: '2026-10-30T12:00:00+08:00' }],
+      ['executor_label', { ...base, executor_label: 'site-staff' }],
+      ['supersedes', { ...base, supersedes: 'as-0' }],
+    ];
+    for (const [field, mutated] of mutations) {
+      expect(assignmentDigest(mutated, source), field).not.toBe(golden);
+    }
+    expect(assignmentDigest(base, { ...source, title: 'Changed' })).not.toBe(golden);
   });
 
   it('identity fields do not change the digest; content fields do', () => {
@@ -77,6 +107,69 @@ describe('assignment digest (spec acceptance 1)', () => {
     const bare = assignment('h_x', 'k');
     const explicit = { ...bare, stop_conditions: [], confirmation_requirements: [] };
     expect(assignmentDigest(explicit, source)).toBe(assignmentDigest(bare, source));
+    // Text fields: absent and explicitly undefined digest identically
+    // (both materialize to null), and differ from any present text.
+    const withUndefined = { ...bare, context: undefined } as HumanAssignmentInput;
+    expect(assignmentDigest(withUndefined, source)).toBe(assignmentDigest(bare, source));
+    expect(assignmentDigest({ ...bare, context: 'x' }, source)).not.toBe(assignmentDigest(bare, source));
+  });
+});
+
+describe('store boundary validation (round-1 P2)', () => {
+  it('rejects records replay would reject: blank strings, nulls, unknown keys, server fields', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    const good = assignment(handoff.handoff_id, key1);
+    expect(() => store.createHumanAssignment({ ...good, instructions: '' }, RENDER)).toThrow(/instructions/);
+    expect(() => store.createHumanAssignment(
+      { ...good, context: null } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/context/);
+    expect(() => store.createHumanAssignment(
+      { ...good, bogus: 1 } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/unknown field "bogus"/);
+    // A smuggled server field is rejected at first write, so the
+    // same-payload retry question never arises for it.
+    expect(() => store.createHumanAssignment(
+      { ...good, manifest: 'forged' } as unknown as HumanAssignmentInput, RENDER,
+    )).toThrow(/unknown field "manifest"/);
+    expect(store.listHandoffs()[0].assignments).toHaveLength(0);
+  });
+
+  it('rejects an invalid closure reason at the store boundary', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    expect(() => store.closeHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c-1',
+      by: 'codex', at: '2026-10-23T03:00:00Z', reason: 'done',
+    } as never)).toThrow(/reason must be one of/);
+    expect(store.listHandoffs()[0].closures).toHaveLength(0);
+  });
+
+  it('rejects nonexistent calendar dates in due_at (live and replay share the check)', () => {
+    for (const bad of ['2026-02-30T12:00:00Z', '2026-04-31T12:00:00+08:00', '2026-13-01T00:00:00Z', '2026-01-01T25:00:00Z']) {
+      expect(() => validateAssignmentArgs({
+        handoff_id: 'h', assignment_id: 'a', action_key: 'k', created_by: 'codex',
+        at: '2026-10-23T02:00:00Z', instructions: 'Do it', risk_notes: [], due_at: bad,
+      }), bad).toThrow(/ISO 8601 with a timezone/);
+    }
+    // Leap day is real in 2028.
+    expect(validateAssignmentArgs({
+      handoff_id: 'h', assignment_id: 'a', action_key: 'k', created_by: 'codex',
+      at: '2026-10-23T02:00:00Z', instructions: 'Do it', risk_notes: [], due_at: '2028-02-29T12:00:00Z',
+    }).due_at).toBe('2028-02-29T12:00:00Z');
+  });
+});
+
+describe('event wire shape (round-1 P3)', () => {
+  it('new events serialize with the payload nested under `payload`, like the existing kinds', () => {
+    const events: HandoffEvent[] = [];
+    const { store, handoff, key1 } = storeWithV1(events);
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    const line = JSON.parse(JSON.stringify(events[1])) as Record<string, unknown>;
+    expect(Object.keys(line).sort()).toEqual(['at', 'kind', 'payload', 'seq_global', 'v']);
+    expect(line.kind).toBe('human_assignment_created');
+    const payload = line.payload as Record<string, unknown>;
+    expect(payload.handoff_id).toBe(handoff.handoff_id);
+    expect((payload.assignment as Record<string, unknown>).action_key).toBe(key1);
   });
 });
 
