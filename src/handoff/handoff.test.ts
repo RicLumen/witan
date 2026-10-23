@@ -248,7 +248,7 @@ describe('independence & rollup (acceptance 6, 7)', () => {
     const st = store.status(hid);
     expect(st.rollup.per_action[0]).toMatchObject({ latest_outcome: 'succeeded', receipt_count: 1, reported: true });
     expect(st.rollup.per_action[1]).toMatchObject({ current_disposition: 'deferred', latest_outcome: null, reported: true });
-    expect(st.rollup.counts).toEqual({ actions: 2, reported_actions: 2, receipts: 1, dispositions: 1 });
+    expect(st.rollup.counts).toEqual({ actions: 2, reported_actions: 2, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 });
     const third = store.addHostAction({ handoff_id: hid, source_action_id: 'later', source: { text: 'L' }, host: 'codex' });
     const st2 = store.status(hid);
     expect(st2.rollup.per_action.find((p) => p.action_key === third.action_key)).toMatchObject({ reported: false, current_disposition: null, latest_outcome: null });
@@ -424,6 +424,6 @@ describe('tool surface & zero execution (acceptance 9, 10)', () => {
     await expect(call('report_disposition', { ...disp(hid, k), note: null })).rejects.toThrow(/null is not treated as absent/);
     await expect(call('report_disposition', { ...disp(hid, k), disposition: 'maybe' })).rejects.toThrow(/must be one of/);
     await expect(call('report_receipt', { ...receipt(hid, k), evidence: undefined })).rejects.toThrow(/evidence must be an array/);
-    expect(store.status(hid).rollup.counts).toEqual({ actions: 2, reported_actions: 0, receipts: 0, dispositions: 0 });
+    expect(store.status(hid).rollup.counts).toEqual({ actions: 2, reported_actions: 0, receipts: 0, dispositions: 0, assignments: 0, open_assignments: 0, overdue_assignments: 0 });
   });
 });

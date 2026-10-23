@@ -80,7 +80,7 @@ if (isVersion) {
     } else if (request.params?.name === 'handoff_status') {
       process.stdout.write(reply(id, { content: [{ type: 'text', text: JSON.stringify({
         rollup: {
-          counts: { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1 },
+          counts: { actions: 1, reported_actions: 1, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 },
           per_action: [{ action_key: 'h_fixture:host:smoke-action', host_added: true, current_disposition: 'accepted', latest_outcome: 'succeeded', receipt_count: 1, reported: true }],
         },
       }) }] }));

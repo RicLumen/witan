@@ -338,6 +338,125 @@ describe('arg validators', () => {
   });
 });
 
+const hilReceipt = (handoff_id: string, action_key: string, extra: Record<string, unknown> = {}) => ({
+  handoff_id, receipt_id: 'r-1', action_key, attempt_id: 'try-1', host: 'codex',
+  at: '2026-10-23T04:00:00Z', outcome: 'succeeded', evidence: [] as unknown[], ...extra,
+});
+
+describe('receipt linkage & status projection (slice 2)', () => {
+  it('links a receipt to an assignment; projection shows it with human_source verbatim', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    const stored = store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      assignment_id: 'as-1',
+      human_source: { via: 'human_feedback', executor_label: 'site-staff', confirmations_completed: false, note: 'said the line was long' },
+    }) as never);
+    expect(stored.assignment_id).toBe('as-1');
+    expect(stored.human_source?.confirmations_completed).toBe(false);
+    const status = store.status(handoff.handoff_id);
+    expect(status.assignments).toHaveLength(1);
+    const entry = status.assignments[0];
+    expect(entry.projection.status).toBe('open');
+    expect(entry.projection.receipts).toEqual([{
+      receipt_id: 'r-1', attempt_id: 'try-1', outcome: 'succeeded', at: '2026-10-23T04:00:00Z',
+      human_source: { via: 'human_feedback', executor_label: 'site-staff', confirmations_completed: false, note: 'said the line was long' },
+    }]);
+    // record carries the full stored fields but not the manifest text
+    expect(entry.record.assignment_id).toBe('as-1');
+    expect(entry.record.manifest_digest).toBe(storedManifestDigest(store));
+    expect(entry.record.template_version).toBe(1);
+    expect('manifest' in entry.record).toBe(false);
+    expect(entry.manifest).toBeUndefined();
+  });
+
+  function storedManifestDigest(store: HandoffStore): string {
+    return store.listHandoffs()[0].assignments[0].manifest_digest;
+  }
+
+  it('rejects human_source without assignment_id, unknown assignments, and cross-action links', () => {
+    const { store, handoff, key1, key2 } = storeWithV1();
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    const before = store.listHandoffs();
+    expect(() => store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      human_source: { via: 'human_feedback' },
+    }) as never)).toThrow(/requires assignment_id/);
+    expect(() => store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      assignment_id: 'ghost',
+    }) as never)).toThrow(/unknown assignment_id/);
+    expect(() => store.reportReceipt(hilReceipt(handoff.handoff_id, key2, {
+      receipt_id: 'r-2', assignment_id: 'as-1',
+    }) as never)).toThrow(/different action/);
+    expect(() => store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      assignment_id: 'as-1', human_source: { via: 'carrier_pigeon' },
+    }) as never)).toThrow(/via must be one of/);
+    expect(store.listHandoffs()).toEqual(before);
+  });
+
+  it('a late receipt lands on the closed assignment and never leaks into its replacement', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    store.closeHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c-1',
+      by: 'codex', at: '2026-10-23T03:00:00Z', reason: 'superseded',
+    });
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1, { assignment_id: 'as-2', supersedes: 'as-1' }), RENDER);
+    store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      assignment_id: 'as-1', human_source: { via: 'host_observation' },
+    }) as never);
+    const status = store.status(handoff.handoff_id);
+    const [first, second] = status.assignments;
+    expect(first.projection.status).toBe('closed');
+    expect(first.projection.closure?.reason).toBe('superseded');
+    expect(first.projection.receipts).toHaveLength(1);
+    expect(second.projection.status).toBe('open');
+    expect(second.projection.receipts).toHaveLength(0);
+    // closing never auto-follows a receipt: as-2 stays open despite as-1's report
+    expect(status.rollup.counts).toMatchObject({ assignments: 2, open_assignments: 1, overdue_assignments: 0 });
+  });
+
+  it('overdue is derived at query time: past due_at + open only', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1, {
+      due_at: '2026-10-24T12:00:00+08:00',
+    }), RENDER);
+    const before = store.status(handoff.handoff_id, new Date('2026-10-24T03:00:00Z'));
+    expect(before.assignments[0].projection.overdue).toBe(false);
+    const after = store.status(handoff.handoff_id, new Date('2026-10-24T05:00:00Z'));
+    expect(after.assignments[0].projection.overdue).toBe(true);
+    expect(after.rollup.counts.overdue_assignments).toBe(1);
+    store.closeHumanAssignment({
+      handoff_id: handoff.handoff_id, assignment_id: 'as-1', closure_id: 'c-1',
+      by: 'codex', at: '2026-10-24T06:00:00Z', reason: 'abandoned',
+    });
+    const closed = store.status(handoff.handoff_id, new Date('2026-10-25T00:00:00Z'));
+    expect(closed.assignments[0].projection.overdue).toBe(false);
+  });
+
+  it('replay validates receipt-assignment links like the live path', () => {
+    const events: HandoffEvent[] = [];
+    const { store, handoff, key1 } = storeWithV1(events);
+    store.createHumanAssignment(assignment(handoff.handoff_id, key1), RENDER);
+    store.reportReceipt(hilReceipt(handoff.handoff_id, key1, {
+      assignment_id: 'as-1', human_source: { via: 'human_feedback' },
+    }) as never);
+    const restored = HandoffStore.fromEvents(structuredClone(events));
+    expect(restored.listHandoffs()).toEqual(store.listHandoffs());
+    const broken = structuredClone(events);
+    const rec = broken.find((e) => e.kind === 'receipt_recorded');
+    if (rec?.kind === 'receipt_recorded') rec.payload.receipt.assignment_id = 'ghost';
+    expect(() => HandoffStore.fromEvents(broken)).toThrow(/unknown assignment_id/);
+  });
+
+  it('unlinked receipts behave exactly as before (no HIL fields anywhere)', () => {
+    const { store, handoff, key1 } = storeWithV1();
+    const stored = store.reportReceipt(hilReceipt(handoff.handoff_id, key1) as never);
+    expect(stored.assignment_id).toBeUndefined();
+    const status = store.status(handoff.handoff_id);
+    expect(status.assignments).toEqual([]);
+    expect(status.rollup.counts).toMatchObject({ assignments: 0, open_assignments: 0, overdue_assignments: 0 });
+  });
+});
+
 describe('persistence roundtrip & replay (spec acceptance 9/13)', () => {
   function historyWithHil() {
     const events: HandoffEvent[] = [];
