@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-10-23
+
 ### Added
 
 - 人工委派 HIL（ROADMAP 第 5 项）：`create_human_assignment` / `close_human_assignment` 两个 MCP 工具——host 把自己办不了的行动建成结构化委派，witan 渲染冻结的人读清单（manifest，确定性模板 v1：风险三态与来源标注、确认清单、回报模板、授权声明），人执行后经 host 以既有 `report_receipt` 回账（新增可选 `assignment_id` / `human_source` 关联与来源记账，含关闭后迟报）；`handoff_status` 附加委派投影（状态/逾期派生/关联回执）与 `include_manifests` 原文取回（spec：docs/protocols/hil-handoff.md；指南：docs/guides/handoff-and-hil.md）。
