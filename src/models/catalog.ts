@@ -91,6 +91,47 @@ export type EffortResolution =
  * Invalid values are never passed through silently: the effective setting
  * falls back to omitting the parameter (provider default).
  */
+/**
+ * One participant's reasoning_effort diagnostic record (runtime spec §2).
+ * Frozen at run preparation from the ORIGINAL configured value and the
+ * FINAL constructed model. `effective` means only "the value witan
+ * resolved for building requests" (null = parameter omitted) — never a
+ * claim that a server applied it.
+ */
+export interface EffortDiagnostic {
+  readonly participant: string;
+  readonly transport: string;
+  /** Final constructed model; null when the transport defaults externally or no model is set. */
+  readonly model: string | null;
+  /** Value in the user's original configuration (before any load-time stripping); null when never configured. */
+  readonly requested: string | null;
+  /** Resolved value used to build requests; null = parameter omitted. */
+  readonly effective: string | null;
+  readonly state: 'unset' | 'ok' | 'unverified' | 'invalid';
+}
+
+/** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
+export function diagnoseReasoningEffort(
+  participant: string,
+  transport: string,
+  model: string | null,
+  requested: string | undefined,
+): EffortDiagnostic {
+  const r = resolveReasoningEffort(transport, model ?? undefined, requested);
+  // Frozen at creation: a snapshot that callers could mutate would let
+  // the reported record drift from the value actually bound into the
+  // provider's requests.
+  switch (r.state) {
+    case 'unset':
+      return Object.freeze({ participant, transport, model, requested: null, effective: null, state: 'unset' });
+    case 'ok':
+    case 'unverified':
+      return Object.freeze({ participant, transport, model, requested: r.requested, effective: r.effective, state: r.state });
+    case 'invalid':
+      return Object.freeze({ participant, transport, model, requested: r.requested, effective: null, state: 'invalid' });
+  }
+}
+
 export function resolveReasoningEffort(transport: string, model: string | undefined, requested?: string): EffortResolution {
   if (requested === undefined) return { state: 'unset' };
   const entry = model ? lookupCatalog(transport, model) : undefined;

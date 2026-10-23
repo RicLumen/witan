@@ -22,13 +22,15 @@ export class OpenAICompatibleProvider implements AIProvider {
   readonly model: string;
   private readonly apiKey: string;
   private readonly baseURL?: string;
+  private readonly effectiveReasoningEffort?: string;
   private client: OpenAI | null = null;
 
-  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string }) {
+  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string }) {
     this.name = opts.name;
     this.model = opts.model;
     this.apiKey = opts.apiKey ?? '';
     this.baseURL = opts.baseURL;
+    this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
   }
 
   private getClient(): OpenAI {
@@ -46,7 +48,20 @@ export class OpenAICompatibleProvider implements AIProvider {
     for (const m of messages) {
       input.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
     }
-    const result = await client.chat.completions.create({ model: this.model, messages: input }, { signal });
+    // Native reasoning-effort passthrough (runtime spec §3): top-level
+    // Chat Completions field. The SDK's ReasoningEffort union lacks
+    // native values like max/ultra, so the field is typed locally as a
+    // plain string and the original value is sent unmodified — never
+    // downgraded to fit the SDK union.
+    type ChatParams = Omit<OpenAI.Chat.ChatCompletionCreateParamsNonStreaming, 'reasoning_effort'> & {
+      reasoning_effort?: string;
+    };
+    const params: ChatParams = { model: this.model, messages: input };
+    if (this.effectiveReasoningEffort !== undefined) params.reasoning_effort = this.effectiveReasoningEffort;
+    const result = await client.chat.completions.create(
+      params as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
+      { signal },
+    );
     const text = result.choices[0]?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from OpenAI-compatible endpoint');
     return text;

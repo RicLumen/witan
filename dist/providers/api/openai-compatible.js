@@ -20,12 +20,14 @@ export class OpenAICompatibleProvider {
     model;
     apiKey;
     baseURL;
+    effectiveReasoningEffort;
     client = null;
     constructor(opts) {
         this.name = opts.name;
         this.model = opts.model;
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
+        this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     }
     getClient() {
         if (!this.apiKey)
@@ -44,7 +46,10 @@ export class OpenAICompatibleProvider {
         for (const m of messages) {
             input.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
         }
-        const result = await client.chat.completions.create({ model: this.model, messages: input }, { signal });
+        const params = { model: this.model, messages: input };
+        if (this.effectiveReasoningEffort !== undefined)
+            params.reasoning_effort = this.effectiveReasoningEffort;
+        const result = await client.chat.completions.create(params, { signal });
         const text = result.choices[0]?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from OpenAI-compatible endpoint');
