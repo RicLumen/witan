@@ -71,6 +71,66 @@ export interface Handoff {
     actions: HandoffAction[];
     dispositions: StoredDisposition[];
     receipts: StoredReceipt[];
+    /** HIL (docs/protocols/hil-handoff.md): human assignments and their closures. */
+    assignments: StoredAssignment[];
+    closures: StoredClosure[];
+}
+export declare const ASSIGNMENT_DIGEST_VERSION = 1;
+export declare const MANIFEST_TEMPLATE_VERSION = 1;
+export type RiskSource = 'deliberation' | 'host' | 'unassessed';
+export interface RiskNote {
+    category: string;
+    detail: string;
+    source: RiskSource;
+}
+/**
+ * A human assignment: one arrangement to have a person carry out one
+ * handoff action in an environment the host cannot reach. Submitted
+ * fields are frozen at creation; changing scope means closing this
+ * assignment and creating a new one that supersedes it.
+ */
+export interface HumanAssignmentInput {
+    handoff_id: string;
+    assignment_id: string;
+    action_key: string;
+    created_by: string;
+    /** Host timestamp; recorded only, never used for ordering. */
+    at: string;
+    /** Executor's self-reported label, relayed by the host. Not an identity. */
+    executor_label?: string;
+    instructions: string;
+    context?: string;
+    environment?: string;
+    expected_result?: string;
+    stop_conditions?: string[];
+    confirmation_requirements?: string[];
+    /** Required (may be empty = host declares no risk noted). Never null. */
+    risk_notes: RiskNote[];
+    /** ISO 8601 with timezone; drives the derived overdue flag only. */
+    due_at?: string;
+    supersedes?: string;
+}
+export interface StoredAssignment extends HumanAssignmentInput {
+    seq: number;
+    /** Content digest over the submitted content fields (see digest.ts). */
+    manifest_digest: string;
+    /** The manifest text rendered at creation, frozen verbatim. */
+    manifest: string;
+    template_version: number;
+}
+export type ClosureReason = 'completed' | 'withdrawn' | 'superseded' | 'abandoned';
+/** Closing an assignment is a host management decision, not a result. */
+export interface AssignmentClosureInput {
+    handoff_id: string;
+    assignment_id: string;
+    closure_id: string;
+    by: string;
+    at: string;
+    reason: ClosureReason;
+    note?: string;
+}
+export interface StoredClosure extends AssignmentClosureInput {
+    seq: number;
 }
 export interface ActionRollup {
     action_key: string;

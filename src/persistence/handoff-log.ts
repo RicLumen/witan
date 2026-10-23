@@ -14,17 +14,22 @@
  * handoff store's replay.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import type { Handoff, HandoffAction, StoredDisposition, StoredReceipt } from '../handoff/types.js';
+import type {
+  Handoff, HandoffAction, StoredAssignment, StoredClosure, StoredDisposition, StoredReceipt,
+} from '../handoff/types.js';
 import { appendLineSync, truncateToSync } from './durable-fs.js';
 
 export type HandoffEvent =
   | { v: 1; seq_global: number; at: string; kind: 'handoff_created'; payload: { handoff: Handoff } }
   | { v: 1; seq_global: number; at: string; kind: 'host_action_added'; payload: { handoff_id: string; action: HandoffAction } }
   | { v: 1; seq_global: number; at: string; kind: 'disposition_recorded'; payload: { handoff_id: string; disposition: StoredDisposition } }
-  | { v: 1; seq_global: number; at: string; kind: 'receipt_recorded'; payload: { handoff_id: string; receipt: StoredReceipt } };
+  | { v: 1; seq_global: number; at: string; kind: 'receipt_recorded'; payload: { handoff_id: string; receipt: StoredReceipt } }
+  | { v: 1; seq_global: number; at: string; kind: 'human_assignment_created'; payload: { handoff_id: string; assignment: StoredAssignment } }
+  | { v: 1; seq_global: number; at: string; kind: 'human_assignment_closed'; payload: { handoff_id: string; closure: StoredClosure } };
 
 const KINDS: ReadonlySet<string> = new Set([
   'handoff_created', 'host_action_added', 'disposition_recorded', 'receipt_recorded',
+  'human_assignment_created', 'human_assignment_closed',
 ]);
 
 export interface CommittedLog {

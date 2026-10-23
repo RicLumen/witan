@@ -8,3 +8,6 @@
  * claim, never a witan endorsement.
  */
 export const DIGEST_VERSION = 1;
+// ---------------------------------------------------------------- HIL
+export const ASSIGNMENT_DIGEST_VERSION = 1;
+export const MANIFEST_TEMPLATE_VERSION = 1;

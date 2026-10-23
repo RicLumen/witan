@@ -10,6 +10,7 @@
  * payload" has exactly one meaning in this module.
  */
 import { createHash } from 'node:crypto';
+import { ASSIGNMENT_DIGEST_VERSION } from './types.js';
 export function canonicalStringify(value) {
     if (value === null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') {
         return JSON.stringify(value);
@@ -32,6 +33,33 @@ export function canonicalStringify(value) {
 }
 export function snapshotDigest(snapshot) {
     return createHash('sha256').update(canonicalStringify(snapshot), 'utf-8').digest('hex');
+}
+/**
+ * HIL content digest (docs/protocols/hil-handoff.md). Covers ONLY the
+ * delivered content: the action's source object and the assignment's
+ * content fields. Identity fields (handoff_id, action_key,
+ * assignment_id, created_by, at) are deliberately excluded — the same
+ * content re-issued under a new id digests identically. Defaults are
+ * materialized before hashing: absent lists become [], absent text
+ * fields become null, so "absent" has exactly one digest meaning.
+ */
+export function assignmentDigest(input, actionSource) {
+    const content = {
+        digest_version: ASSIGNMENT_DIGEST_VERSION,
+        kind: 'human_assignment',
+        action_source: actionSource,
+        instructions: input.instructions,
+        context: input.context ?? null,
+        environment: input.environment ?? null,
+        expected_result: input.expected_result ?? null,
+        stop_conditions: input.stop_conditions ?? [],
+        confirmation_requirements: input.confirmation_requirements ?? [],
+        risk_notes: input.risk_notes,
+        due_at: input.due_at ?? null,
+        executor_label: input.executor_label ?? null,
+        supersedes: input.supersedes ?? null,
+    };
+    return createHash('sha256').update(canonicalStringify(content), 'utf-8').digest('hex');
 }
 /** Canonical deep equality over submitted payloads (key order irrelevant, array order significant). */
 export function canonicalEqual(a, b) {
