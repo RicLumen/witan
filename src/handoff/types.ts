@@ -202,7 +202,13 @@ export interface AssignmentStatusEntry {
 }
 
 export interface HandoffStatus {
-  handoff: Handoff;
+  /**
+   * The handoff record as a status VIEW: assignment entries carry no
+   * manifest text here (in either mode) — the text is available only
+   * via `assignments[].manifest` when explicitly requested, so the
+   * default response never duplicates it. Storage is unaffected.
+   */
+  handoff: Omit<Handoff, 'assignments'> & { assignments: AssignmentRecord[] };
   rollup: {
     per_action: ActionRollup[];
     counts: {

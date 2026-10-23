@@ -5,20 +5,36 @@ const RISK_SOURCE_LABELS = {
     unassessed: 'UNASSESSED — not yet evaluated',
 };
 const ACTION_TEXT_KEYS = ['title', 'text', 'detail', 'owner', 'verification'];
+/**
+ * Pretty JSON with object keys recursively sorted (arrays keep
+ * order), so the rendering depends only on the frozen CONTENT, never
+ * on the key order of the submitted objects. Objects are rebuilt via
+ * Object.fromEntries, which defines own data properties — a key
+ * like "__proto__" survives as content instead of hitting the
+ * prototype setter and vanishing.
+ */
+function sortedJson(value) {
+    return JSON.stringify(value, (_key, v) => {
+        if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+            const entries = Object.entries(v);
+            entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+            return Object.fromEntries(entries);
+        }
+        return v;
+    }, 2);
+}
 function renderActionSource(source) {
     const lines = [];
-    const rest = {};
-    for (const [k, v] of Object.entries(source)) {
-        if (ACTION_TEXT_KEYS.includes(k) && typeof v === 'string') {
+    // Known text keys render as lines in a FIXED key order.
+    for (const k of ACTION_TEXT_KEYS) {
+        const v = source[k];
+        if (typeof v === 'string')
             lines.push(`- ${k}: ${v}`);
-        }
-        else {
-            rest[k] = v;
-        }
     }
+    const rest = Object.fromEntries(Object.entries(source).filter(([k, v]) => !(ACTION_TEXT_KEYS.includes(k) && typeof v === 'string')));
     if (Object.keys(rest).length > 0) {
         lines.push('```json');
-        lines.push(JSON.stringify(rest, null, 2));
+        lines.push(sortedJson(rest));
         lines.push('```');
     }
     if (lines.length === 0)

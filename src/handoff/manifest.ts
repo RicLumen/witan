@@ -21,19 +21,44 @@ const RISK_SOURCE_LABELS: Record<RiskSource, string> = {
 
 const ACTION_TEXT_KEYS = ['title', 'text', 'detail', 'owner', 'verification'] as const;
 
+/**
+ * Pretty JSON with object keys recursively sorted (arrays keep
+ * order), so the rendering depends only on the frozen CONTENT, never
+ * on the key order of the submitted objects. Objects are rebuilt via
+ * Object.fromEntries, which defines own data properties — a key
+ * like "__proto__" survives as content instead of hitting the
+ * prototype setter and vanishing.
+ */
+function sortedJson(value: unknown): string {
+  return JSON.stringify(
+    value,
+    (_key, v: unknown) => {
+      if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        const entries = Object.entries(v as Record<string, unknown>);
+        entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        return Object.fromEntries(entries);
+      }
+      return v;
+    },
+    2,
+  );
+}
+
 function renderActionSource(source: Record<string, unknown>): string[] {
   const lines: string[] = [];
-  const rest: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(source)) {
-    if ((ACTION_TEXT_KEYS as readonly string[]).includes(k) && typeof v === 'string') {
-      lines.push(`- ${k}: ${v}`);
-    } else {
-      rest[k] = v;
-    }
+  // Known text keys render as lines in a FIXED key order.
+  for (const k of ACTION_TEXT_KEYS) {
+    const v = source[k];
+    if (typeof v === 'string') lines.push(`- ${k}: ${v}`);
   }
+  const rest = Object.fromEntries(
+    Object.entries(source).filter(
+      ([k, v]) => !((ACTION_TEXT_KEYS as readonly string[]).includes(k) && typeof v === 'string'),
+    ),
+  );
   if (Object.keys(rest).length > 0) {
     lines.push('```json');
-    lines.push(JSON.stringify(rest, null, 2));
+    lines.push(sortedJson(rest));
     lines.push('```');
   }
   if (lines.length === 0) lines.push('(no action content)');

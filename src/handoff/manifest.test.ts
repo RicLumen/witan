@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Job } from '../mcp/jobs.js';
 import { HandoffStore } from './store.js';
-import { buildHandoffTools } from './tools.js';
+import { buildHandoffTools, HANDOFF_TOOL_DEFINITIONS } from './tools.js';
+import type { HandoffEvent } from '../persistence/handoff-log.js';
 import { renderManifest } from './manifest.js';
 import type { HandoffAction, HumanAssignmentInput } from './types.js';
 
@@ -119,6 +120,25 @@ describe('manifest renderer (template v1)', () => {
     expect(a.manifest).not.toContain('receipt');
   });
 
+  it('is invariant under key-order permutation, including nested objects (R1 P2)', () => {
+    const a1: HandoffAction = {
+      action_key: 'h_x:native:a1', source_action_id: 'a1', host_added: false,
+      source: { title: 'T', detail: 'D', meta: { z: 1, a: { y: 2, b: 3 } }, tags: ['x', 'y'] },
+    };
+    const a2: HandoffAction = {
+      action_key: 'h_x:native:a1', source_action_id: 'a1', host_added: false,
+      source: { tags: ['x', 'y'], meta: { a: { b: 3, y: 2 }, z: 1 }, detail: 'D', title: 'T' },
+    };
+    expect(renderManifest(input, a2, 'abc123').manifest).toBe(renderManifest(input, a1, 'abc123').manifest);
+  });
+
+  it('renders a "__proto__" action field instead of dropping it (R1 P2)', () => {
+    const source = JSON.parse('{"title":"T","__proto__":{"warning":"DO NOT PROCEED"}}') as Record<string, unknown>;
+    const rendered = renderManifest(input, { ...action, source }, 'd').manifest;
+    expect(rendered).toContain('__proto__');
+    expect(rendered).toContain('DO NOT PROCEED');
+  });
+
   it('renders the three risk states distinctly and never as low risk', () => {
     const empty = renderManifest({ ...input, risk_notes: [] }, action, 'd');
     expect(empty.manifest).toContain('recorded no risk notes');
@@ -143,18 +163,25 @@ describe('HIL tools wiring (slice 3)', () => {
     expect(created.manifest).toContain('# Human Task Manifest');
     expect(created.manifest).toContain(created.manifest_digest);
 
-    // Default status: no manifest text anywhere.
+    // Default status: no manifest text ANYWHERE in the response
+    // (including the nested handoff.assignments view) (R1 P2).
     const plain = (await call('handoff_status', { handoff_id })) as {
       assignments: { manifest?: string }[];
+      handoff: { assignments: Record<string, unknown>[] };
     };
     expect(plain.assignments).toHaveLength(1);
     expect(plain.assignments[0].manifest).toBeUndefined();
+    expect(JSON.stringify(plain)).not.toContain(created.manifest);
+    expect(plain.handoff.assignments[0]).not.toHaveProperty('manifest');
 
-    // include_manifests returns the stored text verbatim.
+    // include_manifests returns the stored text verbatim at the top
+    // level; the nested handoff view stays manifest-free either way.
     const withM = (await call('handoff_status', { handoff_id, include_manifests: true })) as {
       assignments: { manifest?: string }[];
+      handoff: { assignments: Record<string, unknown>[] };
     };
     expect(withM.assignments[0].manifest).toBe(created.manifest);
+    expect(withM.handoff.assignments[0]).not.toHaveProperty('manifest');
 
     await call('report_receipt', {
       handoff_id,
@@ -204,5 +231,43 @@ describe('HIL tools wiring (slice 3)', () => {
     );
     const status = replayed.status(handoff_id, { includeManifests: true });
     expect(status.assignments[0].manifest).toBe(created.manifest);
+  });
+
+  it('a renderer mutating its arguments cannot corrupt the persisted record (R1 P2)', () => {
+    const events: HandoffEvent[] = [];
+    const store = new HandoffStore({ appendEvent: (e) => events.push(structuredClone(e)) });
+    const jobs = new Map([['job-hil3', finishedJob()]]);
+    const handoff = store.createHandoff((id) => jobs.get(id), 'job-hil3');
+    const input: HumanAssignmentInput = {
+      handoff_id: handoff.handoff_id,
+      assignment_id: 'as-mut',
+      action_key: handoff.actions[0].action_key,
+      created_by: 'ops-host',
+      at: '2026-10-24T01:00:00Z',
+      instructions: 'Original instructions.',
+      risk_notes: [],
+    };
+    const stored = store.createHumanAssignment(input, (ctx) => {
+      ctx.input.instructions = 'changed by renderer';
+      return { manifest: '# M', template_version: 1 };
+    });
+    expect(stored.instructions).toBe('Original instructions.');
+    // The persisted events must replay without a digest mismatch.
+    expect(() => HandoffStore.fromEvents(events)).not.toThrow();
+  });
+
+  it('new tool schemas reject unknown fields like the runtime validators (R1 P3)', () => {
+    for (const name of ['create_human_assignment', 'close_human_assignment', 'handoff_status']) {
+      const def = HANDOFF_TOOL_DEFINITIONS.find((d) => d.name === name)!;
+      expect(def.inputSchema.additionalProperties, name).toBe(false);
+    }
+    const create = HANDOFF_TOOL_DEFINITIONS.find((d) => d.name === 'create_human_assignment')!;
+    const riskItems = (create.inputSchema.properties as Record<string, Record<string, unknown>>).risk_notes
+      .items as Record<string, unknown>;
+    expect(riskItems.additionalProperties).toBe(false);
+    const receipt = HANDOFF_TOOL_DEFINITIONS.find((d) => d.name === 'report_receipt')!;
+    const humanSource = (receipt.inputSchema.properties as Record<string, Record<string, unknown>>)
+      .human_source;
+    expect(humanSource.additionalProperties).toBe(false);
   });
 });

@@ -794,7 +794,11 @@ export class HandoffStore {
       );
     }
     const manifestDigest = assignmentDigest(input, action.source);
-    const rendering = render({ input, action: clone(action), manifestDigest });
+    // The renderer receives deep clones: nothing it does to its
+    // arguments can alter the validated input that gets persisted
+    // (a mutated input under the precomputed digest would produce a
+    // record replay refuses).
+    const rendering = render({ input: clone(input), action: clone(action), manifestDigest });
     try {
       assertJsonValue(rendering, 'rendering');
     } catch (e) {
@@ -904,8 +908,18 @@ export class HandoffStore {
         },
       };
     });
+    // The handoff view never carries manifest text (either mode):
+    // the text lives only in assignments[].manifest on request, so
+    // the default response contains it nowhere. Storage is untouched.
+    const handoffView: HandoffStatus['handoff'] = {
+      ...clone(h),
+      assignments: h.assignments.map((a) => {
+        const { manifest: _m, ...rest } = clone(a);
+        return rest;
+      }),
+    };
     return {
-      handoff: clone(h),
+      handoff: handoffView,
       rollup: {
         per_action,
         counts: {

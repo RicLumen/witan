@@ -93,6 +93,7 @@ export const HANDOFF_TOOL_DEFINITIONS = [
                         note: { type: 'string' },
                     },
                     required: ['via'],
+                    additionalProperties: false,
                     description: 'Provenance of a human-originated report, as relayed by the host. Requires assignment_id; recorded verbatim, never verified by witan.',
                 },
             },
@@ -130,6 +131,7 @@ export const HANDOFF_TOOL_DEFINITIONS = [
                             source: { type: 'string', enum: ['deliberation', 'host', 'unassessed'] },
                         },
                         required: ['category', 'detail', 'source'],
+                        additionalProperties: false,
                     },
                     description: 'Required; an empty array declares the host noted no risk (never rendered as low risk).',
                 },
@@ -137,6 +139,7 @@ export const HANDOFF_TOOL_DEFINITIONS = [
                 supersedes: { type: 'string', description: 'assignment_id of a previous assignment of the same action this one replaces.' },
             },
             required: ['handoff_id', 'assignment_id', 'action_key', 'created_by', 'at', 'instructions', 'risk_notes'],
+            additionalProperties: false,
         },
     },
     {
@@ -156,6 +159,7 @@ export const HANDOFF_TOOL_DEFINITIONS = [
                 note: { type: 'string' },
             },
             required: ['handoff_id', 'assignment_id', 'closure_id', 'by', 'at', 'reason'],
+            additionalProperties: false,
         },
     },
     {
@@ -170,6 +174,7 @@ export const HANDOFF_TOOL_DEFINITIONS = [
                 include_manifests: { type: 'boolean', description: 'Attach each assignment\'s stored manifest text (verbatim, never re-rendered). Default false.' },
             },
             required: ['handoff_id'],
+            additionalProperties: false,
         },
     },
 ];
