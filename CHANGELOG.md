@@ -7,6 +7,8 @@
 
 ## [0.6.0] - 2026-10-24
 
+发布记录：签注 Tag `v0.6.0` 指向 main 提交 `c3d7f50`（其 main CI Run 40012340700 为 success）；GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.6.0 。未发布 npm 包。
+
 ### Added
 
 - 思考强度运行时编码（ROADMAP 第 7 项）：参与者 `reasoning_effort` 预设在运行时按 (transport, model) 经能力目录解析并真实进入生成请求——codex-cli 用 `-c model_reasoning_effort`、OpenAI 兼容端点用顶层 `reasoning_effort` 字段、Gemini 用 `generationConfig.thinkingConfig.thinkingLevel`，原生档位值透传、不做归一化。目录外（未核实）值在有编码通道时照原值发送，端点报错绝不自动剥参数重试；目录内无效值在配置加载时剔除并告警、运行时解析再次剔除并记入诊断；无编码通道的 transport（claude-code、mock）遇未核实档位在生成前明确失败，绝不静默丢弃（spec：docs/protocols/reasoning-effort-runtime.md）。
