@@ -20,12 +20,14 @@ export class OpenAICompatibleProvider {
     model;
     apiKey;
     baseURL;
+    effectiveReasoningEffort;
     client = null;
     constructor(opts) {
         this.name = opts.name;
         this.model = opts.model;
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
+        this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     }
     getClient() {
         if (!this.apiKey)
@@ -44,7 +46,29 @@ export class OpenAICompatibleProvider {
         for (const m of messages) {
             input.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
         }
-        const result = await client.chat.completions.create({ model: this.model, messages: input }, { signal });
+        const params = { model: this.model, messages: input };
+        if (this.effectiveReasoningEffort !== undefined)
+            params.reasoning_effort = this.effectiveReasoningEffort;
+        let result;
+        try {
+            result = await client.chat.completions.create(params, { signal });
+        }
+        catch (err) {
+            // Unverified-failure policy (spec §4): the ORIGINAL error object
+            // is rethrown — only a hint is appended to its message, so the
+            // SDK error's class and structured fields (status, param, ...)
+            // survive for callers. The request is NEVER retried without the
+            // value.
+            if (this.effectiveReasoningEffort !== undefined && err.status === 400) {
+                const original = err;
+                if (!original.message.includes('[witan note:')) {
+                    original.message +=
+                        ` [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent with this request; ` +
+                            `a strict endpoint may have rejected it. The request was not retried without it.]`;
+                }
+            }
+            throw err;
+        }
         const text = result.choices[0]?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from OpenAI-compatible endpoint');

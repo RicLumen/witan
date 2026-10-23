@@ -11,6 +11,13 @@ export interface CliProviderOptions {
   binary: string;
   binEnvVar?: string;
   model?: string;
+  /**
+   * Resolved native reasoning-effort value bound at construction
+   * (runtime spec §1). Immutable per instance; transports WITH an
+   * encoding channel encode it inside chat(). Availability probes
+   * never carry it (they run `--version`, bypassing buildArgs).
+   */
+  effectiveReasoningEffort?: string;
   /** Explicit directories remain caller-owned. */
   cwd?: string;
   /** Defaults to 10 minutes; 0 disables the request deadline. */
@@ -111,6 +118,7 @@ export abstract class CliProviderBase implements AIProvider {
   // admission rejects them; vendor flags below are only additional hygiene.
   readonly toolPolicy: 'sandboxed' | 'unknown' = 'unknown';
   protected readonly binary: string;
+  protected readonly effectiveReasoningEffort?: string;
   protected readonly cwd: string;
   protected readonly timeoutMs: number;
   private readonly ownsCwd: boolean;
@@ -123,6 +131,7 @@ export abstract class CliProviderBase implements AIProvider {
     this.name = opts.name;
     this.binary = opts.binEnvVar && process.env[opts.binEnvVar] ? process.env[opts.binEnvVar]! : opts.binary;
     this.model = opts.model ?? '';
+    this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     this.ownsCwd = opts.cwd === undefined;
     this.cwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'witan-delib-'));
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;

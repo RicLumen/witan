@@ -24,6 +24,7 @@ import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
+import type { EffortDiagnostic } from '../models/catalog.js';
 
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
@@ -55,6 +56,16 @@ export interface Job {
   resultV2?: ConsensusResultV2;
   protocol?: 'v1' | 'v2';
   error?: string;
+  /**
+   * reasoning_effort diagnostics snapshot (runtime spec §5): one
+   * frozen record per participant, captured at run preparation and
+   * readable while the job is active; persisted with the job at
+   * terminal state under the existing terminal-only contract (never
+   * written for active jobs). Absent = not recorded (the run failed
+   * before preparation, or the record predates this field) — it is
+   * never back-filled or fabricated.
+   */
+  runtime_metadata?: EffortDiagnostic[];
 }
 
 export interface DeliberateArgs {
@@ -301,6 +312,12 @@ export class JobManager {
 
   private async run(job: Job, args: DeliberateArgs, budgetTimer: NodeJS.Timeout, signal: AbortSignal): Promise<void> {
     const push = (e: string) => job.progress.push(e);
+    // reasoning_effort snapshot (runtime spec §5): the protocol hands
+    // it over at run preparation; set-once, so nothing later in the
+    // run can rewrite the preparation-time record.
+    const onEffortDiagnostics = (diags: EffortDiagnostic[]) => {
+      job.runtime_metadata ??= [...diags];
+    };
     try {
       const config = this.getConfig();
       const { validateConfig } = await import('../config/loader.js');
@@ -318,6 +335,7 @@ export class JobManager {
         const v2 = await deliberateV2(topic, config, {
           onEvent: push,
           scheduler,
+          onEffortDiagnostics,
         });
         throwIfAborted(signal);
         clearTimeout(budgetTimer);
@@ -341,6 +359,7 @@ export class JobManager {
         // Shared ledger: rpm/rpd enforced across jobs (R02).
         scheduler,
         signal,
+        onEffortDiagnostics,
       });
       throwIfAborted(signal);
       clearTimeout(budgetTimer);
@@ -388,6 +407,11 @@ export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Reco
     progress: job.progress,
     started_at: job.startedAt,
     finished_at: job.finishedAt ?? null,
+    // Runtime spec §5: the effort snapshot is exposed on the OUTER
+    // layer only — protocol payloads below stay byte-identical.
+    // null = not recorded (still preparing, failed before
+    // preparation, or a pre-existing record); never fabricated.
+    runtime_metadata: job.runtime_metadata ?? null,
     ...(persistence ? { persistence } : {}),
   };
   if (job.error) return { ...base, error: job.error };

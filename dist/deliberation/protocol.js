@@ -1,6 +1,6 @@
 import { validateConfig } from '../config/loader.js';
 import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
-import { resolveParticipants } from '../providers/factory.js';
+import { getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
 import { extractJsonBlock, parseSummary, parseDecision, parseVerification, } from './output.js';
@@ -51,8 +51,22 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             config.roles.summarizer,
             config.roles.verifier,
         ])];
-    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireZeroTools: true, onProvider: (provider) => owned.add(provider) });
+    // reasoning_effort snapshot (runtime spec §2): collect each
+    // participant's frozen diagnostic as its provider is constructed;
+    // the snapshot freezes here, at run preparation, and is handed to
+    // reporting surfaces only — never to protocol decisions.
+    const effortDiagnostics = [];
+    const seenEffort = new Set();
+    const collectEffort = (provider) => {
+        const d = getEffortDiagnostic(provider);
+        if (d && !seenEffort.has(d.participant)) {
+            seenEffort.add(d.participant);
+            effortDiagnostics.push(d);
+        }
+    };
+    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireZeroTools: true, onProvider: (provider) => { owned.add(provider); collectEffort(provider); } });
     throwIfAborted(signal);
+    opts.onEffortDiagnostics?.(effortDiagnostics);
     const degraded = resolved.filter((r) => !r.status.available)
         .map((r) => ({ id: r.id, reason: r.status.reason, detail: r.status.detail }));
     const available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));

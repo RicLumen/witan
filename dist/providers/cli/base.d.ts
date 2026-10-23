@@ -6,6 +6,13 @@ export interface CliProviderOptions {
     binary: string;
     binEnvVar?: string;
     model?: string;
+    /**
+     * Resolved native reasoning-effort value bound at construction
+     * (runtime spec §1). Immutable per instance; transports WITH an
+     * encoding channel encode it inside chat(). Availability probes
+     * never carry it (they run `--version`, bypassing buildArgs).
+     */
+    effectiveReasoningEffort?: string;
     /** Explicit directories remain caller-owned. */
     cwd?: string;
     /** Defaults to 10 minutes; 0 disables the request deadline. */
@@ -19,6 +26,7 @@ export declare abstract class CliProviderBase implements AIProvider {
     readonly model: string;
     readonly toolPolicy: 'sandboxed' | 'unknown';
     protected readonly binary: string;
+    protected readonly effectiveReasoningEffort?: string;
     protected readonly cwd: string;
     protected readonly timeoutMs: number;
     private readonly ownsCwd;

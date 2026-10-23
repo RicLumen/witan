@@ -7,6 +7,27 @@
  */
 import { CliProviderBase, type CliProviderOptions } from './base.js';
 
+/**
+ * Escape a native value as a TOML basic string for `-c` overrides.
+ * Passthrough is not raw concatenation: quotes, backslashes and
+ * control characters must survive as data, never as syntax. The argv
+ * itself is an array (no shell), so this is the only escaping layer.
+ */
+export function tomlBasicString(value: string): string {
+  let out = '"';
+  for (const ch of value) {
+    const code = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === '\\') out += '\\\\';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else if (code < 0x20 || code === 0x7f) out += `\\u${code.toString(16).toUpperCase().padStart(4, '0')}`;
+    else out += ch;
+  }
+  return `${out}"`;
+}
+
 export class CodexCliProvider extends CliProviderBase {
   readonly transport = 'codex-cli';
   readonly toolPolicy = 'sandboxed' as const;
@@ -20,6 +41,11 @@ export class CodexCliProvider extends CliProviderBase {
     // --skip-git-repo-check: the temp dir is not a repo; nothing to check.
     const args = ['exec', '--json', '-s', 'read-only', '--skip-git-repo-check', '--ephemeral', '--ignore-user-config', '--ignore-rules', '-'];
     if (this.model) args.push('--model', this.model);
+    // Native reasoning-effort passthrough (runtime spec §3). Generation
+    // path only: checkAvailability runs --version and never sees this.
+    if (this.effectiveReasoningEffort !== undefined) {
+      args.push('-c', `model_reasoning_effort=${tomlBasicString(this.effectiveReasoningEffort)}`);
+    }
     return args;
   }
 

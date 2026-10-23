@@ -160,7 +160,11 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     } while (['running', 'timeout'].includes(final.status));
     assert.deepEqual(Object.keys(final).sort(), ['job_id', 'status', 'progress', 'started_at', 'finished_at',
       'protocol', 'topic', 'conclusion', 'confidence', 'dissent', 'action_items', 'participants',
-      'stages', 'calls_made', 'parse_errors', 'verification_status'].sort());
+      'stages', 'calls_made', 'parse_errors', 'verification_status', 'runtime_metadata'].sort());
+    // Runtime spec §5: the effort snapshot rides the OUTER layer,
+    // populated from run preparation (mock participants included).
+    assert.ok(Array.isArray(final.runtime_metadata) && final.runtime_metadata.length >= 1,
+      'runtime_metadata must carry the preparation snapshot');
     assert.equal(final.job_id, started.job_id);
     assert.equal(final.protocol, 'v1');
     assert.equal(final.status, 'partial', 'Ordinary mock output must expose its parse failures');

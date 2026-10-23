@@ -68,11 +68,31 @@ export function catalogModelsForTransport(transport) {
         .filter((k) => k.startsWith(`${transport}:`))
         .map((k) => k.slice(transport.length + 1));
 }
+/** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
+export function diagnoseReasoningEffort(participant, transport, model, requested) {
+    const r = resolveReasoningEffort(transport, model ?? undefined, requested);
+    // Frozen at creation: a snapshot that callers could mutate would let
+    // the reported record drift from the value actually bound into the
+    // provider's requests.
+    switch (r.state) {
+        case 'unset':
+            return Object.freeze({ participant, transport, model, requested: null, effective: null, state: 'unset' });
+        case 'ok':
+        case 'unverified':
+            return Object.freeze({ participant, transport, model, requested: r.requested, effective: r.effective, state: r.state });
+        case 'invalid':
+            return Object.freeze({ participant, transport, model, requested: r.requested, effective: null, state: 'invalid' });
+    }
+}
 /**
- * Resolve a participant's configured reasoning_effort against the catalog.
- * Invalid values are never passed through silently: the effective setting
- * falls back to omitting the parameter (provider default).
+ * One-line rendering of a diagnostic for run-start summaries and report
+ * configuration sections (runtime spec §5), e.g. `alice: xhigh → xhigh
+ * [ok]`, `bob: ultra → omitted [invalid]`. A null requested renders as
+ * `unset`; a null effective renders as `omitted` (parameter not sent).
  */
+export function formatEffortDiagnostic(d) {
+    return `${d.participant}: ${d.requested ?? 'unset'} → ${d.effective ?? 'omitted'} [${d.state}]`;
+}
 export function resolveReasoningEffort(transport, model, requested) {
     if (requested === undefined)
         return { state: 'unset' };

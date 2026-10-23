@@ -34,7 +34,7 @@ provider 登录/API 配好后，一条命令列出每家可用模型（含可用
 - MCP `list_models` 工具：后续项，本期只做 CLI
 - 自建 key 管理、key 明文落盘：凭据只以引用形式存在于配置
 - 会话式 GUI：不做
-- `reasoning_effort` 的**运行时请求编码**（把档位真正发给各 provider）：属于路线图「思考强度」本项，本 spec 只做发现展示、配置字段、存储与校验；CLI 须如实标注该预设在运行时编码落地前不生效
+- `reasoning_effort` 的**运行时请求编码**（把档位真正发给各 provider）：属于路线图「思考强度」本项，本 spec 只做发现展示、配置字段、存储与校验；CLI 须如实标注该预设在运行时编码落地前不生效——运行时编码已由路线图第 7 项按 [reasoning-effort-runtime](../protocols/reasoning-effort-runtime.md) 落地（v0.6），保存提示与下文标注已同步更新为运行时语义
 - 跨进程的剩余额度断言：配额账本是进程内的，本命令不承诺读到其他进程的实时余额（R1 P1-3）
 
 ## 设计
@@ -122,4 +122,4 @@ provider 登录/API 配好后，一条命令列出每家可用模型（含可用
 
 `reasoning_effort_options` 为 `null` 表示目录未知（≠ 不支持），`[]` 表示已核实不支持。`saved`/`roles`/`warnings` 仅在发生保存时出现。
 - 退出码：全部 source 发现失败（error/no_auth）时非零；部分失败为零且逐条报告。
-- `reasoning_effort` 目前仅存储为预设：运行时请求编码按路线图单独立项，命令在存入档位时会明确提示这一点。
+- `reasoning_effort` 预设已在运行时生效：运行准备时按最终构造模型重新解析，有编码通道的 transport 将其编码进生成请求（无效值省略、目录外值告警并照发、无编码通道时生成前明确报错）；运行报告（MCP 作业 `runtime_metadata`、CLI 开跑汇总与报告配置小节）显示请求值与有效值。实现见 [reasoning-effort-runtime](../protocols/reasoning-effort-runtime.md)；命令在存入档位时提示上述语义，并注明其与合议协议的 `effort` 轮数参数相互独立。

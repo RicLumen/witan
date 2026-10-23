@@ -10,7 +10,8 @@
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
-import { resolveParticipants } from '../providers/factory.js';
+import { getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
+import type { EffortDiagnostic } from '../models/catalog.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock } from '../deliberation/output.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
@@ -102,6 +103,14 @@ export interface ConsensusOptions {
     action_items: ConsensusActionItem[];
     risks: RiskRecord[];
   }) => Promise<RiskDecisionInput[]>;
+  /**
+   * reasoning_effort diagnostics snapshot (runtime spec §2/§5): invoked
+   * once, right after participant resolution at run preparation, with
+   * one frozen record per constructed participant. Reporting surfaces
+   * (MCP job metadata, CLI summary) consume it; it is NOT part of the
+   * consensus result and never feeds protocol decisions.
+   */
+  onEffortDiagnostics?: (diagnostics: EffortDiagnostic[]) => void;
 }
 
 interface Ctx {
@@ -882,7 +891,22 @@ export async function deliberateV2(
   try {
     // ---- 准入：resolve deliberators + decider ----
     const needed = [...new Set([...config.roles.deliberators, config.roles.decider])];
-    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider);
+    // reasoning_effort snapshot (runtime spec §2): collect each
+    // participant's frozen diagnostic as its provider is constructed;
+    // the snapshot freezes here, at run preparation, and is handed to
+    // reporting surfaces only — never to protocol decisions.
+    const effortDiagnostics: EffortDiagnostic[] = [];
+    const seenEffort = new Set<string>();
+    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, {
+      onProvider: (provider) => {
+        const d = getEffortDiagnostic(provider);
+        if (d && !seenEffort.has(d.participant)) {
+          seenEffort.add(d.participant);
+          effortDiagnostics.push(d);
+        }
+      },
+    });
+    opts.onEffortDiagnostics?.(effortDiagnostics);
     const available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));
     for (const r of resolved.filter((r) => !r.status.available)) {
       degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });

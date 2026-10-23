@@ -47,4 +47,31 @@ export type EffortResolution = {
  * Invalid values are never passed through silently: the effective setting
  * falls back to omitting the parameter (provider default).
  */
+/**
+ * One participant's reasoning_effort diagnostic record (runtime spec §2).
+ * Frozen at run preparation from the ORIGINAL configured value and the
+ * FINAL constructed model. `effective` means only "the value witan
+ * resolved for building requests" (null = parameter omitted) — never a
+ * claim that a server applied it.
+ */
+export interface EffortDiagnostic {
+    readonly participant: string;
+    readonly transport: string;
+    /** Final constructed model; null when the transport defaults externally or no model is set. */
+    readonly model: string | null;
+    /** Value in the user's original configuration (before any load-time stripping); null when never configured. */
+    readonly requested: string | null;
+    /** Resolved value used to build requests; null = parameter omitted. */
+    readonly effective: string | null;
+    readonly state: 'unset' | 'ok' | 'unverified' | 'invalid';
+}
+/** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
+export declare function diagnoseReasoningEffort(participant: string, transport: string, model: string | null, requested: string | undefined): EffortDiagnostic;
+/**
+ * One-line rendering of a diagnostic for run-start summaries and report
+ * configuration sections (runtime spec §5), e.g. `alice: xhigh → xhigh
+ * [ok]`, `bob: ultra → omitted [invalid]`. A null requested renders as
+ * `unset`; a null effective renders as `omitted` (parameter not sent).
+ */
+export declare function formatEffortDiagnostic(d: EffortDiagnostic): string;
 export declare function resolveReasoningEffort(transport: string, model: string | undefined, requested?: string): EffortResolution;
