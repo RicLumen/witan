@@ -82,6 +82,21 @@ applies_to: release/v0.6
 - **默认模型顺序**：factory 会为部分 transport 补默认模型（如 Gemini）。
   运行时解析须先确定真正要构造的模型，再解析；加载诊断保留。真实模型仍由
   外部默认决定时（如 Codex 未指定模型），按 unknown 处理，不假装已核实。
+- **归并规则（加载诊断与运行时解析合成为一条运行记录）**：每 participant
+  的运行快照只有一条记录，在**运行准备完成时**（默认模型已确定、运行时
+  解析已执行）冻结，字段来源固定如下，不允许两份记录各表一面：
+  - `requested`：用户**原始配置**里的值（loader 剔除前），未配置为 `null`。
+    加载诊断记录是原始值的载体——生效配置被剔除不得连带丢失它。
+  - `transport` / `model`：最终构造值（默认模型补全之后）。
+  - `state` / `effective`：以（最终 transport、最终 model、原始 requested）
+    在运行准备时调 resolver 的结果——**运行时解析对「实际编码什么」具有
+    权威性**；加载解析只是咨询性的（其告警照旧在加载时给出），当模型是
+    补全的默认值时两者可以不同，快照以运行时结果为准。
+  - 两个规范例子：①gemini-api 不填 model、配 `ultra`——加载为
+    unverified/ultra，运行补全 flash 后为 invalid，快照记
+    `requested=ultra, effective=null, state=invalid`，请求中无档位；
+    ②显式模型 + 无效值——加载已从生效配置剔除，运行快照仍记
+    `requested=<原值>, state=invalid`，**不得**退化成 `unset`。
 - 字段语义：`effective` 只表示「witan 解析后用于构造请求的值」，不声称
   服务端实际采用；`null` 表示省略参数，不推测 provider 默认值。诊断记录
   不声称「已发送」——未通过准入、未发起生成的 participant 不标已发送；
@@ -126,8 +141,13 @@ applies_to: release/v0.6
 
 ### 5. 报告面（不改协议输出结构）
 
-- **MCP 作业**：`Job` 增可选字段 `runtime_metadata`，承载 §2 的诊断快照，
-  在运行创建时即持久化——失败、超时、blocked 的作业同样保留诊断。
+- **MCP 作业**：`Job` 增可选字段 `runtime_metadata`，承载 §2 的诊断快照。
+  快照在运行创建时冻结于内存（活动作业——含走向 timeout 的——查询时可读），
+  并随作业到达终态时按现有持久化契约一同落盘。**不得**为此把活动作业
+  写入作业文件：现有契约只存终态、读取器视非终态记录为损坏（见
+  `docs/architecture/persistence.md`），本 spec 不改变该契约。进程崩溃后
+  非终态作业按既有语义不恢复，其诊断随之消失，不伪造补记；volatile
+  模式（`WITAN_STATE_VOLATILE=1`）下诊断只在内存、不落盘。
   `jobToResult()` 在公共外层显式暴露该字段；`DeliberationResult`、
   `ConsensusResultV2`、`v2_result` 等协议字段逐字不变。旧作业无此字段
   表示「历史未记录」，不得伪造为 `unset`。
@@ -141,9 +161,9 @@ applies_to: release/v0.6
 ### 6. 文案如实化
 
 - `src/models/command.ts` 保存提示改为：「reasoning_effort 已保存为参与者
-  预设；生成请求将按运行时解析结果编码。无效值省略，目录外值会告警并
-  尝试发送；运行报告显示请求值与有效配置。」并注明与协议轮数 `effort`
-  独立。
+  预设；生成请求将按运行时解析结果编码。无效值省略；目录外值会告警，
+  有编码通道时尝试发送、无编码通道时在生成前明确报错；运行报告显示
+  请求值与有效配置。」并注明与协议轮数 `effort` 独立。
 - `docs/guides/witan-models.md` 中「运行时编码落地前不生效」的标注随
   实现切片同步更新。
 - 一切文案不得承诺「目录核实 = 任意兼容端点已核实」：自定义 `base_url`
@@ -152,7 +172,9 @@ applies_to: release/v0.6
 ## 验收标准
 
 1. 四个解析状态在「配置 → 运行」全程可区分：invalid 不发送、但报告仍
-   保留其原请求值；unset 的 participant 请求中无档位痕迹。
+   保留其原请求值；unset 的 participant 请求中无档位痕迹。§2 的两个
+   规范例子（默认模型补全后 unverified→invalid、显式模型 invalid 不
+   退化为 unset）各有「诊断字段 + 最终请求」联合断言。
 2. codex-cli：捕获真实 spawn argv，断言 `-c` 后为一整个正确转义的
    `model_reasoning_effort="<v>"` 参数；unset/invalid 时该参数不出现。
 3. openai-compatible：捕获最终 HTTP body，字段名与值准确（含 `max`、
@@ -172,13 +194,18 @@ applies_to: release/v0.6
 10. mock 纪律：生产 `mock:mock` 空集不变；`mock + effort` 验证
     invalid/省略路径；正向端到端用录制型 provider，且其记录的是解析
     后的生效配置，不是未经解析的原值。
-11. 报告：成功、失败、blocked、超时四种结局下诊断记录一致且已持久化；
-    旧作业读取不报错、不伪造；协议结果结构与字段集合逐字不变（有
-    回归断言锁定）。
+11. 报告：成功、失败、blocked 结局下诊断随终态作业落盘、重启后读取
+    一致；timeout 结局在作业活动期间内存可查，进程崩溃后该作业按既有
+    语义不恢复、诊断不伪造补记；volatile 模式下不落盘。旧作业读取不
+    报错、不伪造；协议结果结构与字段集合逐字不变（有回归断言锁定）。
 12. 原生字符串安全编码：含引号/反斜杠/换行的 unverified 值经 argv 与
     JSON 两条路径都不破格、不改值（专项用例）。
 
 ## 交付切片
+
+三片在 release/v0.6 上连续交付、**统一随 v0.6 发布，切片之间不单独
+发布**——切片 1、2 先改变请求行为、报告面与文案在切片 3 补齐，这是
+已知的临时状态，不构成中间态的对外承诺。
 
 1. **解析与绑定**：诊断记录（loader 旁路 + 快照）、运行时解析边界、
    factory 构造绑定；codex-cli 与 openai-compatible 编码 + 请求捕获测试。
