@@ -64,13 +64,19 @@ applies_to: release/v0.5
   }],
   due_at?: string,             // host 期望回报时间（ISO，仅记录 + 派生逾期）
   supersedes?: string,         // 被本委派替代的 assignment_id（同 handoff 同 action）
-  manifest_digest: string      // server 按下节规范计算
+  confirmation_requirements?: string[],  // 高风险项执行前人应逐项核对的条件（见风险节）
+  manifest_digest: string,     // server 按下节规范从提交字段复算
+  manifest: string,            // 创建时渲染的完整 Markdown 原文（冻结，随事件落账）
+  template_version: 1          // 渲染模板版本；升级只影响新委派
 }
 ```
 
 - **冻结**：委派的提交字段创建后不可变。改对象、改范围、改风险条件 = 关旧建新（新委派以 `supersedes` 指回旧委派），不提供原地修改。
 - **风险标注**：`risk_notes` 必填——没有已知风险时提交空数组的含义是「host 声明未标注风险」，而 manifest 渲染必须区分三态：有标注（逐项列出来源）、空数组（显示「host 未标注风险」）、含 `source: 'unassessed'` 条目（显示「未评估」）。**任何情况下不得把缺失渲染成低风险**。v2 行动项的 `risk_refs` 只是引用，host 建委派时必须展开为 `detail` 人话说明；witan 不替 host 补写风险事实。
+- **逐项核对条件**：高风险项的执行前核对要求写进 `confirmation_requirements` 并进 manifest 模板的确认清单段（逐项、可勾选的文本清单）。第一版不设审批引擎：人的确认由 host 记录为声明（`human_source.confirmations_completed`），不是 witan 的授权或背书。
+- **为门禁丢事实是红线**：即使人未完成确认便执行了，结果**仍必须允许入账**，以 `confirmations_completed: false`（或在回执文本中如实记录）标明缺少确认。不实现任何「无确认则拒收回执」的门禁——这是本协议对「不为流程丢事实」的一贯立场。
 - **一行动一开放委派**：同一 `action_key` 同时最多一份未关闭委派（账本约束）。这只是防无意重复交付的记账规则，**不保证现实中只有一人在执行**（manifest 可被重复转发）——host 在重派前必须先核对已有回执与未知结果，此义务写进 manifest 模板的注意事项。
+- **`due_at` 口径**：ISO 8601，必须带时区（`Z` 或显式偏移）；非法日期/无时区 → 拒绝。到期边界：`now > due_at` 才算逾期（`now == due_at` 不算）。`overdue` 与逾期计数是查询时派生——一次被拒绝的操作若恰跨过 `due_at`，前后两次 `handoff_status` 可能不同，这是派生量的正常时变，不是状态变更。因此「拒绝无副作用」的验收口径是**持久记录与事件日志的导出深相等**（排除查询派生的时间字段），而不是 `handoff_status` 响应的深相等。测试用假时钟固定 `now` 验收逾期。
 
 ### AssignmentClosure（关闭事件，append-only）
 
@@ -97,16 +103,20 @@ applies_to: release/v0.5
 {
   digest_version: 1,
   kind: 'human_assignment',
-  handoff_id, action_key,
   action_source: <该行动项的 source 对象，逐字深拷贝>,
   instructions, context: string | null, environment: string | null,
   expected_result: string | null, stop_conditions: string[],
+  confirmation_requirements: string[],  // 高风险项执行前人应逐项核对的条件；记录在说明与 manifest 模板中（见风险节）
   risk_notes, due_at: string | null, executor_label: string | null,
   supersedes: string | null
 }
 ```
 
-package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒充 manifest 的完整性证明；委派摘要同样只证明「这份材料与建单时一致」，不证明任何真实性。
+这是**内容摘要**：只证明「这份交付内容与建单时一致」，不绑定身份。以下字段**不进摘要**，即使它们是冻结字段：`handoff_id`、`action_key`、`assignment_id`、`created_by`、`at`——同一份交付内容可被（重新）标识为不同委派，摘要不变是正确的。缺省映射：`stop_conditions` 缺省 → `[]`；`context/environment/expected_result/due_at/executor_label/supersedes` 缺省 → `null`；`confirmation_requirements` 缺省 → `[]`；`risk_notes` 必填数组（空数组合法，语义为 host 未标注——与 `null` 不可混淆）。
+
+package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒充 manifest 的完整性证明；同样，内容摘要只证明内容一致，**不得**用它代替第 3 项的提交字段规范比较（幂等判定只看提交字段深相等，与摘要无关）。
+
+- **manifest 文本持久化**：创建时渲染的完整 Markdown 文本（含冻结区逐字内容）随事件落账（字段 `manifest: string`，另存 `template_version: 1`）。`handoff_status` 的 `include_manifests` 返回的是**存储的原文**，不是重新渲染——渲染器未来升级只影响新委派，历史 manifest 逐字不变。跨模板升级的兼容验收见验收标准。
 
 - **manifest** 是上述冻结内容的确定性 Markdown 渲染：同冻结内容必得逐字相同文本。至少含：任务与委派标识、关联行动内容、说明/环境/范围、前置与停止条件、风险逐项（含来源与未评估提示）、预期结果与核对方式、回报模板（做了什么 / 没做什么 / 结果是否确定 / 证据引用）、授权声明（红线 3）、重派注意事项（上一条）。`handoff_status` 重渲染时，**状态区（开放/关闭、回执情况）与冻结区分离**：状态区可变、不进摘要；冻结区逐字复现并附 `manifest_digest` 供人核对。
 
@@ -118,7 +128,8 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
   assignment_id?: string,      // 关联委派（同 handoff、同 action_key）
   human_source?: {
     executor_label?: string,   // 自报标识
-    via: 'human_feedback' | 'host_observation',
+    via: 'human_feedback' | 'host_observation',  // 投影中如实显示为「人类反馈」或「host 观察」，不统一改写
+    confirmations_completed?: boolean,  // 缺省=null（未知）；false=人未完成确认即执行仍记账，并标明
     note?: string
   }
 }
@@ -145,7 +156,7 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 | 工具 | 变更 | 行为 |
 | --- | --- | --- |
 | `create_human_assignment` | **新增** | 校验（引用完整、一行动一开放、supersedes 指向同 action 的既有委派）→ 计算摘要 → 落账 → 返回委派记录 + manifest 文本。 |
-| `close_human_assignment` | **新增** | 校验 → append closure 事件 → 返回更新后的委派视图。只管理委派，不宣称执行完成。 |
+| `close_human_assignment` | **新增** | 输入 `{ handoff_id, assignment_id, closure_id, by, at, reason, note? }`：`handoff_id` 必填——`assignment_id` 只在单内唯一，不带 handoff 无法定位目标。校验 → append closure 事件 → 返回更新后的委派视图。只管理委派，不宣称执行完成。 |
 | `report_receipt` | 扩展 | 接受可选 `assignment_id` / `human_source`；校验委派同单同 action；其余规则不变。 |
 | `handoff_status` | 扩展 | 响应附加 `assignments` 投影（见对账节）；可选参数 `include_manifests: boolean`（缺省 false）时为每份委派附当前重渲染的 manifest。既有字段与 rollup 不变。 |
 | 其余三工具 | 不变 | — |
@@ -157,23 +168,27 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 
 ```
 {
-  ...既有 handoff 与 rollup 不变,
+  handoff: <既有交接记录不变>,
+  rollup: {
+    ...既有字段不变,
+    counts: { ...既有, assignments, open_assignments, overdue_assignments }  // HIL 计数只附加在 rollup.counts
+  },
   assignments: [{
     assignment_id, action_key, seq,
     status: 'open' | 'closed',
-    closure: { reason, by, at, note? } | null,
-    manifest_digest,
+    closure: { closure_id, seq, reason, by, at, note? } | null,  // closure 原文（含 seq），支持不确定提交后原 id 对账
+    manifest_digest, template_version,
     executor_label: string | null,
     due_at: string | null,
     overdue: boolean,
     supersedes: string | null,
     receipts: [{ receipt_id, attempt_id, outcome, at, human_source? }]  // 按 seq
-  }],
-  counts: { ...既有, assignments, open_assignments, overdue_assignments }
+    // include_manifests=true 时每项追加 manifest: <建单时存储的原文>
+  }]
 }
 ```
 
-不设「人工任务已完成」之类断言性汇总字段；`reason: 'completed'` 的关闭在投影中原样呈现为 host 的关闭理由，不改写为执行结论。
+不设「人工任务已完成」之类断言性汇总字段；`reason: 'completed'` 的关闭在投影中原样呈现为 host 的关闭理由，不改写为执行结论。`assignments` 是顶层新增键，不触动 `handoff`/`rollup` 的既有路径——旧客户端按原路径解析不受影响。
 
 ## 校验、幂等与并发（承接第 3 项，全文适用并补 HIL 条款）
 
@@ -190,6 +205,21 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 - 旧日志（无 HIL 事件）原样可读；旧版本程序读到 HIL 事件按既有「未知事件版本拒读」规则处理，不静默跳过。
 - 状态导出包含委派与关闭事件，口径与第 4 项一致（per-file visible snapshot，非事务读）。
 - **保留与轮换**：开放委派与 outcome `unknown` 的回执属于「结果未定」项，状态目录轮换/归档前检查必须把它们列为未结清（承接持久化 spec 的轮换代价口径）；人工任务可能持续数周，不得仅凭「已有回执」判定结清。
+
+### 事件版本读写矩阵（P1 评审补严）
+
+| 事件 | kind | payload version | 说明 |
+| --- | --- | --- | --- |
+| 建委派 | `human_assignment_created` | 1 | 载荷 = 委派提交字段 + `manifest` + `template_version`（摘要不存，server 按提交字段复算并写入） |
+| 关委派 | `human_assignment_closed` | 1 | 载荷 = closure 提交字段 |
+| 扩展回执 | `receipt_recorded`（既有 kind） | 1（不变） | HIL 字段为纯附加可选字段，同版本兼容；旧程序读到带新字段的回执按既有未知字段规则处理 |
+
+- **版本读写**：只存在版本 1。读到更高版本 → 按第 4 项规则拒读整个文件（不静默跳过、不部分加载）。低版本只有 v0.4 的无 HIL 日志形态——原样可读（相当于版本 1 的空集），不存在 HIL 字段的低版本迁移分支。
+- **重放复算摘要**：重放每条建委派事件时按本 spec 规范复算 `manifest_digest`；不符 → 拒读该文件。摘要是 server 端派生值，日志里不信任任何预存摘要。
+- **重放中的重复 id**：同一日志内出现同 kind 同 id 的第二条事件（无论载荷同异）→ 拒读该文件。在线幂等重试是 API 层的语义（返回既有记录、不写新行），**不是**允许日志里有两条同 id 事件；重放时静默去重会掩盖已损坏的日志。
+- **重放校验等价**：一开放委派、引用完整性、关单资格、回执关联校验在重放时按事件序与在线一致；迟报、部分完成、换人序列的重放结果必须与在线投影一致。
+
+## 隐私与最小化
 
 ## 隐私与最小化
 
@@ -217,7 +247,7 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 
 ## 验收标准
 
-1. **摘要与冻结**：固定委派载荷 → 固定 `manifest_digest`（黄金向量，独立复算一致）；同内容两次创建（不同 id）摘要相同；任一冻结字段不同则摘要不同。
+1. **摘要与冻结**：固定委派载荷 → 固定 `manifest_digest`（黄金向量，独立复算一致）；同内容两次创建（仅 `assignment_id` 不同）摘要相同；任一**内容**字段不同则摘要不同；身份字段（`assignment_id`/`created_by`/`at`）不同时摘要不变。缺省映射专项用例：缺省 `stop_conditions` ≡ `[]`，缺省文本字段 ≡ `null`，但缺省 ≠ 显式 `null` 在规范比较中混淆（规范比较只看提交字段深相等——显式写 `"context": null` 与没写 `context` 是两个不同载荷）。
 2. **manifest 确定性**：同委派多次渲染（含重启后）冻结区逐字一致、摘要一致；状态区变化不影响冻结区与摘要；渲染含风险三态、授权声明与回报模板。
 3. **建委派校验**：未知 handoff/action 拒绝；`supersedes` 指向不存在或异 action 的委派拒绝；同 action 已有 open 委派时新建拒绝且附当前开放委派 id；关旧后新建成功且链可查。
 4. **幂等**：同 id 同载荷重建（含委派已关闭、已被替代两种情形）返回既有记录、不产新 seq；同 id 异载荷冲突拒绝且导出深相等；closure 同理（含对已关闭委派的同 id 重试返回既有 closure、新 id 再关拒绝）。
@@ -227,5 +257,9 @@ package digest 不覆盖 host 追加行动与委派说明，**不得**拿它冒�
 8. **逾期派生**：`due_at` 已过且 open → `overdue: true`；关闭后为 false；无 `due_at` 为 false；逾期不触发任何状态变更或额外事件。
 9. **持久化**：建委派 → 重启 → status 完整恢复；HIL 事件纳入 seq 高水位；损坏/未知版本 HIL 事件行按既有规则拒读；旧日志（v0.4 形态）加载后 HIL 投影为空且既有行为不变；导出含 HIL 事件且重放等价。
 10. **对账场景**（一行动 succeeded 经人工回路、一行动 partial 后换人重派、一行动零回报且逾期）：投影逐项如实呈现——含旧委派的 partial 与新委派的 open 并存、零回报项只有 `overdue` 提示而无任何「未执行」断言字段或文案。
+11. **风险确认记账**：带 `confirmation_requirements` 的委派，manifest 含确认清单段；人未完成确认即执行的回执（`human_source.confirmations_completed: false`）照常入账且投影标明；实现中不得出现「无确认则拒收」的门禁代码（评审检查项）。
+12. **模板升级兼容**：`template_version` 1 的委派在模板改为 2 后重查，返回的仍是存储的版本 1 原文且摘要不变；新委派用版本 2 渲染。存储原文与新渲染的确定性断言互相独立。
+13. **持久化故障**：混合版本日志行（更高版本事件）→ 拒读且文件不变；摘要不符行 → 拒读；同 id 重复事件行 → 拒读；重放中双开放委派 / 跨 action 的 supersedes 引用 → 拒读；v0.4 无 HIL 日志加载后 HIL 投影为空且既有行为不变；建委派后重启恢复完整；以原 id 查询/重试遵循不确定提交语义。
+14. **拒绝无副作用（HIL 口径）**：任意被拒绝的操作（包括跨过 `due_at` 的场景，用假时钟覆盖逾期边界）前后，持久记录与事件日志导出深相等——派生时间字段不参与比较。
 11. **MCP 端到端 smoke**：`tools/list` 含 7 个 handoff 工具；stdio 全链（建单 → disposition needs_human → 建委派 → 取 manifest → 人工回执 → 关委派 → 对账）通过。
-12. **零执行与零转交**：`src/handoff/` 静态检查沿用第 3 项口径；另不得 import 网络发送/邮件类模块（评审检查项）；任何输出文案不得出现「已发送/已送达/已通知」类断言（模板与测试断言双查）。
+12. **零执行与零转交**：`src/handoff/` 静态检查沿用第 3 项口径；另不得 import 网络发送/邮件类模块（评审检查项）；witan 自行生成且未注明来源的输出文案不得出现「已发送/已送达/已通知」类事实断言（模板与测试断言双查）。此禁令不覆盖 host 提交的原文：host 的 `summary`/`instructions` 里如实包含这些词时，按数据原样记录（红线 4）。
