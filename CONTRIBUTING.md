@@ -47,7 +47,7 @@ git diff --check
 
 dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Markdown 变化还应执行 `git diff --exit-code -- dist`。测试必须实际执行且统计有效，不能把零测试、跳过或历史通过数当作本轮结果。
 
-已补齐可选平台锁文件条目，指定工具链的干净安装已验证；[只读 CI](.github/workflows/ci.yml)在 PR 与 main push 执行同类检查，首次远端运行尚待验证。新增源码或版本元数据时，先在工作分支构建并提交对应 dist，再用干净检出验证零产物差异。工具条件、完整 CLI 帮助检查及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
+已补齐可选平台锁文件条目，指定工具链的干净安装已验证；[只读 CI](.github/workflows/ci.yml)在 PR 与 main push 执行同类检查，已在远端多次运行通过。新增源码或版本元数据时，先在工作分支构建并提交对应 dist，再用干净检出验证零产物差异。工具条件、完整 CLI 帮助检查及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
 
 ## 6. Review 与任务书归档
 
