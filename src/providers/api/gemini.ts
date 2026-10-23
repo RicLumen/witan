@@ -9,10 +9,21 @@
  *   endpoint. Point an `openai-compatible` participant at a Gemini-
  *   compatible gateway if you need a custom endpoint.
  */
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenerativeAI, type GenerationConfig } from '@google/generative-ai';
 import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+
+/**
+ * The SDK's GenerationConfig has no thinkingConfig (runtime spec §3):
+ * the field is typed locally at this adapter boundary and the native
+ * value passes through unmodified. Only thinkingLevel is ever sent —
+ * never thinkingBudget alongside it (some models 400 when both are
+ * set), and never a level->budget mapping for budget-only models.
+ */
+type GenerationConfigWithThinking = GenerationConfig & {
+  thinkingConfig?: { thinkingLevel?: string };
+};
 
 export class GeminiApiProvider implements AIProvider {
   readonly name: string;
@@ -21,9 +32,10 @@ export class GeminiApiProvider implements AIProvider {
   readonly toolPolicy = 'disabled' as const;
   readonly model: string;
   private readonly apiKey: string;
+  private readonly effectiveReasoningEffort?: string;
   private client: GoogleGenerativeAI | null = null;
 
-  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string }) {
+  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string }) {
     if (opts.baseURL) {
       throw new Error(
         `Participant "${opts.name}": gemini-api transport does not support base_url. ` +
@@ -33,6 +45,7 @@ export class GeminiApiProvider implements AIProvider {
     this.name = opts.name;
     this.model = opts.model;
     this.apiKey = opts.apiKey ?? '';
+    this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
   }
 
   private getClient(): GoogleGenerativeAI {
@@ -45,8 +58,13 @@ export class GeminiApiProvider implements AIProvider {
     const signal = currentSignal(options?.signal);
     throwIfAborted(signal);
     const client = this.getClient();
+    const generationConfig: GenerationConfigWithThinking | undefined =
+      this.effectiveReasoningEffort !== undefined
+        ? { thinkingConfig: { thinkingLevel: this.effectiveReasoningEffort } }
+        : undefined;
     const model = client.getGenerativeModel({
       model: this.model,
+      generationConfig: generationConfig as GenerationConfig | undefined,
       systemInstruction: systemPrompt ? { role: 'user', parts: [{ text: systemPrompt }] } : undefined,
     });
     const history = messages.slice(0, -1).map((m) => ({
@@ -62,6 +80,18 @@ export class GeminiApiProvider implements AIProvider {
     let result;
     try {
       result = await abortable(chat.sendMessage(last.content, { signal: generationSignal }), generationSignal);
+    } catch (err) {
+      // Unverified-failure policy (spec §4): the original error is
+      // preserved and the request is NEVER retried without the value;
+      // a 400 may only gain a hint that the sent value could be related.
+      if (this.effectiveReasoningEffort !== undefined && (err as { status?: number }).status === 400) {
+        throw new Error(
+          `${(err as Error).message} [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent ` +
+          `with this request as thinkingLevel; a strict endpoint may have rejected it. ` +
+          `The request was not retried without it.]`,
+        );
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }

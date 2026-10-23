@@ -58,10 +58,25 @@ export class OpenAICompatibleProvider implements AIProvider {
     };
     const params: ChatParams = { model: this.model, messages: input };
     if (this.effectiveReasoningEffort !== undefined) params.reasoning_effort = this.effectiveReasoningEffort;
-    const result = await client.chat.completions.create(
-      params as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
-      { signal },
-    );
+    let result;
+    try {
+      result = await client.chat.completions.create(
+        params as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
+        { signal },
+      );
+    } catch (err) {
+      // Unverified-failure policy (spec §4): the original error is
+      // preserved and the request is NEVER retried without the value;
+      // a 400 may only gain a hint that the sent value could be related.
+      if (this.effectiveReasoningEffort !== undefined && (err as { status?: number }).status === 400) {
+        throw new Error(
+          `${(err as Error).message} [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent ` +
+          `with this request; a strict endpoint may have rejected it. ` +
+          `The request was not retried without it.]`,
+        );
+      }
+      throw err;
+    }
     const text = result.choices[0]?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from OpenAI-compatible endpoint');
     return text;

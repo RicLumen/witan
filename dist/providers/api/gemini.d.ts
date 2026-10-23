@@ -6,12 +6,14 @@ export declare class GeminiApiProvider implements AIProvider {
     readonly toolPolicy: "disabled";
     readonly model: string;
     private readonly apiKey;
+    private readonly effectiveReasoningEffort?;
     private client;
     constructor(opts: {
         name: string;
         apiKey: string;
         model: string;
         baseURL?: string;
+        effectiveReasoningEffort?: string;
     });
     private getClient;
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;

@@ -23,6 +23,7 @@ afterEach(async () => {
   await Promise.allSettled(disposables.splice(0).map((p) => p.dispose?.()));
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe('runtime resolution + factory binding (diagnostics)', () => {
@@ -358,5 +359,135 @@ describe('openai-compatible encoding (final HTTP body capture)', () => {
     await lo.chat([{ role: 'user', content: '2' }]);
     await hi.chat([{ role: 'user', content: '3' }]);
     expect(bodies.map((b) => b.reasoning_effort)).toEqual(['high', 'low', 'high']);
+  });
+
+  it('strict endpoint 400: original error preserved, hint appended, NEVER retried without the value', async () => {
+    let count = 0;
+    const strictBodies: Record<string, unknown>[] = [];
+    const strict = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        count += 1;
+        strictBodies.push(JSON.parse(raw));
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning_effort', type: 'invalid_request_error' } }));
+      });
+    });
+    await new Promise<void>((resolve) => strict.listen(0, '127.0.0.1', resolve));
+    try {
+      const strictURL = `http://127.0.0.1:${(strict.address() as AddressInfo).port}/v1`;
+      const p = createProvider('s', {
+        transport: 'openai-compatible', model: 'gpt-6.1-sol', api_key: 'test-key',
+        base_url: strictURL, reasoning_effort: 'max',
+      });
+      disposables.push(p);
+      const err = await p.chat([{ role: 'user', content: 'hi' }]).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain('Unknown parameter: reasoning_effort');
+      expect((err as Error).message).toContain('not retried without it');
+      expect(count).toBe(1); // one attempt, sent WITH the value
+      expect(strictBodies[0].reasoning_effort).toBe('max');
+    } finally {
+      await new Promise<void>((resolve) => strict.close(() => resolve()));
+    }
+  });
+});
+
+describe('gemini encoding (final HTTP body via fetch capture)', () => {
+  interface CapturedFetch { url: string; body: Record<string, unknown> }
+  function stubFetch(responder: () => Response) {
+    const calls: CapturedFetch[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: { body?: string }) => {
+      calls.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : {} });
+      return responder();
+    }));
+    return calls;
+  }
+  const okResponse = () => new Response(
+    JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'hello' }] }, finishReason: 'STOP', index: 0 }] }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  );
+  const genConfig = (body: Record<string, unknown>) =>
+    (body.generationConfig ?? {}) as { thinkingConfig?: Record<string, unknown> };
+
+  it('sends thinkingLevel only: exact value, no thinkingBudget, no includeThoughts', async () => {
+    const calls = stubFetch(okResponse);
+    const p = createProvider('g', { transport: 'gemini-api', model: 'gemini-3.8-flash', api_key: 'k', reasoning_effort: 'high' });
+    disposables.push(p);
+    await expect(p.chat([{ role: 'user', content: 'hi' }])).resolves.toBe('hello');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toContain('gemini-3.8-flash:generateContent');
+    const cfg = genConfig(calls[0].body);
+    expect(cfg.thinkingConfig).toEqual({ thinkingLevel: 'high' });
+    expect(JSON.stringify(calls[0].body)).not.toContain('thinkingBudget');
+    expect(JSON.stringify(calls[0].body)).not.toContain('includeThoughts');
+  });
+
+  it('omits thinkingConfig when unset or invalid', async () => {
+    const calls = stubFetch(okResponse);
+    const unset = createProvider('g1', { transport: 'gemini-api', model: 'gemini-3.8-flash', api_key: 'k' });
+    const invalid = createProvider('g2', { transport: 'gemini-api', model: 'gemini-3.8-flash', api_key: 'k', reasoning_effort: 'ultra' });
+    disposables.push(unset, invalid);
+    await unset.chat([{ role: 'user', content: 'hi' }]);
+    await invalid.chat([{ role: 'user', content: 'hi' }]);
+    expect(calls).toHaveLength(2);
+    for (const c of calls) expect(genConfig(c.body).thinkingConfig).toBeUndefined();
+  });
+
+  it('unverified value is sent verbatim as thinkingLevel', async () => {
+    const calls = stubFetch(okResponse);
+    const p = createProvider('g', { transport: 'gemini-api', model: 'gemini-custom-x', api_key: 'k', reasoning_effort: 'extreme' });
+    disposables.push(p);
+    await p.chat([{ role: 'user', content: 'hi' }]);
+    expect(genConfig(calls[0].body).thinkingConfig).toEqual({ thinkingLevel: 'extreme' });
+  });
+
+  it('strict 400: single attempt, original error preserved with the hint', async () => {
+    const calls = stubFetch(() => new Response(
+      JSON.stringify({ error: { code: 400, message: 'Invalid thinkingLevel value', status: 'INVALID_ARGUMENT' } }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    ));
+    const p = createProvider('g', { transport: 'gemini-api', model: 'gemini-custom-x', api_key: 'k', reasoning_effort: 'extreme' });
+    disposables.push(p);
+    const err = await p.chat([{ role: 'user', content: 'hi' }]).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain('Invalid thinkingLevel value');
+    expect((err as Error).message).toContain('not retried without it');
+    expect(calls).toHaveLength(1);
+    expect(genConfig(calls[0].body).thinkingConfig).toEqual({ thinkingLevel: 'extreme' });
+  });
+});
+
+describe('no-channel transports (spec section 4)', () => {
+  it('claude-code + catalog-external model + effort: explicit pre-generation failure, never "model unsupported"', async () => {
+    const participants = {
+      c: { transport: 'claude-code', model: 'claude-custom-x', reasoning_effort: 'high' },
+    };
+    const [resolved] = await resolveParticipants(['c'], participants);
+    disposables.push(resolved.provider);
+    expect(resolved.status.available).toBe(false);
+    expect(resolved.status.reason).toBe('no_effort_channel');
+    expect(resolved.status.detail).toContain('no reasoning_effort encoding channel');
+    expect(resolved.status.detail).not.toContain('does not support');
+    expect(getEffortDiagnostic(resolved.provider)).toMatchObject({ requested: 'high', effective: 'high', state: 'unverified' });
+  });
+
+  it('claude-code + catalog model + effort: invalid follows omission, NOT the no-channel failure', async () => {
+    const participants = {
+      c: { transport: 'claude-code', model: 'claude-sonnet-5', reasoning_effort: 'high' },
+    };
+    const [resolved] = await resolveParticipants(['c'], participants);
+    disposables.push(resolved.provider);
+    expect(resolved.status.reason).not.toBe('no_effort_channel');
+    expect(getEffortDiagnostic(resolved.provider)).toMatchObject({ requested: 'high', effective: null, state: 'invalid' });
+  });
+
+  it('mock + effort: catalog-verified empty means omission; the participant stays available', async () => {
+    const participants = { m: { transport: 'mock', reasoning_effort: 'high' } };
+    const [resolved] = await resolveParticipants(['m'], participants);
+    disposables.push(resolved.provider);
+    expect(resolved.status.available).toBe(true);
+    expect(getEffortDiagnostic(resolved.provider)).toMatchObject({ state: 'invalid', effective: null });
   });
 });
