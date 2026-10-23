@@ -25,7 +25,7 @@ import {
   type BallotContext,
 } from './consensus/host.js';
 import type { ValidBallot } from './consensus/types.js';
-import { deliberateV2, consensusToDeliberationResult } from './consensus/protocol.js';
+import { deliberateV2 } from './consensus/protocol.js';
 import { MockProvider } from './providers/mock.js';
 import type { ChatMessage } from './providers/types.js';
 import type { WitanConfig } from './config/types.js';
@@ -403,12 +403,13 @@ describe('端到端（mock provider）：M=1 → host 组装 → 全员确认', 
     expect(result.consensus_level).toBe('unanimous');
     expect(result.action_items).toHaveLength(2);
     expect(result.stop_reason).toBe('confirmed');
+    if (result.status !== 'completed') throw new Error('Expected completed result');
     expect(result.material_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(result.confirmation?.A).toBe(3);
     expect(result.confirmation?.W_E).toBe(3);
   }, 60000);
 
-  it('v2 结果可适配进 v1 DeliberationResult 形状（MCP 复用）', async () => {
+  it('v2 返回原生共识结果', async () => {
     const mocks: Record<string, MockProvider> = {
       alice: new MockProvider('alice', {
         replies: combine(
@@ -439,12 +440,11 @@ describe('端到端（mock provider）：M=1 → host 组装 → 全员确认', 
       }),
     };
     const v2 = await deliberateV2('topic', e2eConfig(), { createProvider: (id) => mocks[id] });
-    const v1 = consensusToDeliberationResult(v2, 'topic', 'carol');
-    // deliberation_status 固定结构读取的字段都在
-    expect(v1.status).toBe('completed');
-    expect(v1.decision.conclusion).toBeTruthy();
-    expect(v1.actionItems).toHaveLength(2);
-    expect(v1.verification.status).toBe('skipped');
-    expect(Array.isArray(v1.stages)).toBe(true);
+    expect(v2.status).toBe('completed');
+    if (v2.status !== 'completed') throw new Error('Expected completed result');
+    expect(v2.conclusion).toBeTruthy();
+    expect(v2.action_items).toHaveLength(2);
+    expect(v2.protocol_version).toBe('witan-consensus/v2');
+    expect(v2.audit.events.length).toBeGreaterThan(0);
   }, 60000);
 });

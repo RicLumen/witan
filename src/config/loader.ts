@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { DEFAULT_CONFIG, type WitanConfig } from './types.js';
 import { validateConsensusV2Config } from '../consensus/types.js';
+import { resolveReasoningEffort } from '../models/catalog.js';
 
 export function defaultConfigPath(): string {
   return join(homedir(), '.witan', 'config.yaml');
@@ -35,7 +36,28 @@ export function loadConfig(explicitPath?: string): WitanConfig {
   }
   // Always expand env, including the built-in default (R13).
   const expanded = expandEnv({ ...structuredClone(DEFAULT_CONFIG), ...(raw as object) }) as WitanConfig;
+  resolveEfforts(expanded);
   return expanded;
+}
+
+/**
+ * Catalog-check every participant's reasoning_effort at load time.
+ * Invalid values warn (stderr) and are removed from the EFFECTIVE config
+ * so they can never be passed through silently; the raw file is not
+ * rewritten. Unverifiable values (model not in catalog) warn but stay.
+ */
+function resolveEfforts(config: WitanConfig): void {
+  if (!config.participants || typeof config.participants !== 'object') return;
+  for (const [id, p] of Object.entries(config.participants)) {
+    if (!p || typeof p !== 'object' || typeof p.reasoning_effort !== 'string') continue;
+    const r = resolveReasoningEffort(p.transport, p.model, p.reasoning_effort);
+    if (r.state === 'invalid') {
+      console.error(`[witan] participant "${id}": ${r.warning}`);
+      delete p.reasoning_effort;
+    } else if (r.state === 'unverified') {
+      console.error(`[witan] participant "${id}": ${r.warning}`);
+    }
+  }
 }
 
 /**
@@ -96,10 +118,13 @@ export function validateConfig(config: WitanConfig): void {
     if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'].includes(p.transport)) {
       throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
-    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group'] as const) {
+    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort'] as const) {
       if (p[field] !== undefined && typeof p[field] !== 'string') {
         throw new Error(`Participant "${id}": ${field} must be a string`);
       }
+    }
+    if (p.free_tier !== undefined && typeof p.free_tier !== 'boolean') {
+      throw new Error(`Participant "${id}": free_tier must be a boolean`);
     }
     if (p.quota_group !== undefined && !p.quota_group.trim()) throw new Error(`Participant "${id}": quota_group must be non-empty`);
   }

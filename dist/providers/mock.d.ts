@@ -1,7 +1,7 @@
 /** Mock provider for unit tests. Deterministic, no network. */
 import type { AIProvider, ChatMessage, ProviderStatus } from './types.js';
 export interface MockBehavior {
-    replies?: string[] | ((callIndex: number, messages: ChatMessage[]) => string);
+    replies?: string[] | ((callIndex: number, messages: ChatMessage[], systemPrompt?: string) => string);
     available?: boolean;
     unavailableReason?: string;
     failOnCall?: Set<number>;

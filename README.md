@@ -12,11 +12,12 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 | --- | --- |
 | Protocol v1 | 已实现盲答、交叉质疑、总结、核验、决策；冻结维护；completed/partial/blocked 三态 |
 | Protocol v2 | 已实现六阶段共识与结构化行动包；仍有预算、审计及部分协议校验的已知限制，见[台账](docs/reviews/status.md) |
-| CLI 与 MCP | init/doctor/deliberate/mcp 已实现；MCP 为 stdio 异步 job，不提供持久任务存储 |
+| CLI 与 MCP | init/doctor/models/deliberate/mcp 已实现；MCP 为 stdio 异步 job，不提供持久任务存储 |
 | Provider | 审议可用路径为 openai-compatible、gemini-api 与 mock；CLI 适配器存在，但当前不能通过零工具审议准入 |
 | 默认 embedding | 保守 null adapter，不接真实 embedding 模型，默认不执行语义合并 |
 | 端到端证据 | 现有离线回归可验证；保留的真实模型记录是 partial，不能宣称真实 E2E 全面通过 |
-| 规划能力 | 模型发现/多选、presets、Executor、阶段持久化、HIL 和网关专用适配尚未实现 |
+| 配置与交接 | Provider presets、`witan models` 模型发现/多选、Host 行动交接与回执对账已实现（PR #6–#12） |
+| 规划能力 | 通用 Executor、阶段持久化、HIL 和网关专用适配尚未实现 |
 
 架构边界见[总览](docs/architecture/overview.md)，准确 transport 矩阵见[Provider 指南](docs/guides/providers.md)，未来安排见 [ROADMAP](ROADMAP.md)。
 
@@ -45,7 +46,7 @@ node dist/cli.js mcp -c "$HOME/.witan/config.yaml"
 | MCP deliberate | Protocol v1 |
 | Host `/deliberate` 命令文档 | Protocol v2，显式传给 CLI |
 
-v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.3.2`，CLI 与 MCP 从它读取；该版本尚未打 Tag 或发布。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
+v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.4.0`，CLI 与 MCP 从它读取；该版本尚未打 Tag 或发布，计划在合入 main 后创建 Tag `v0.4.0`。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
 
 ## 文档入口
 

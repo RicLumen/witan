@@ -205,6 +205,7 @@ it.skipIf(process.platform !== 'linux')('preserves the primary error and reports
   }).catch((error: AggregateError) => error);
   expect(injected).toBe(true);
   expect(error).toBeInstanceOf(AggregateError);
+  if (!(error instanceof AggregateError) || !(error.cause instanceof Error)) throw new Error('Expected cleanup error with a cause');
   expect(error.cause.message).toBe('Request timed out: initialize');
   expect(error.message).toMatch(/Request timed out: initialize.*cleanup:.*injected kill EPERM/);
   assertClean(join(directory, 'server.pid'));

@@ -39,10 +39,96 @@ export interface McpServerOptions {
   onLog?: (msg: string) => void;
   /** Called during shutdown; use to cancel/reap work the server doesn't own. */
   onShutdown?: () => void | Promise<void>;
+  /**
+   * P2-4: current persistence mode, read at the unified response
+   * layer so EVERY tool error (validation, unknown job, failed-state
+   * refusal) carries it — no handler needs to mutate its error.
+   */
+  persistenceAnnotation?: () => 'volatile' | 'failed' | undefined;
 }
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SHUTDOWN_GRACE_MS = 8000;
+
+/**
+ * P2-4: build the tools/call error payload. The persistence mode is
+ * read at the unified response layer so EVERY tool error (validation,
+ * unknown job, failed-state refusal) carries it; a stale per-error
+ * attachment is only a fallback.
+ */
+export function toolErrorPayload(
+  err: unknown,
+  persistenceAnnotation?: () => 'volatile' | 'failed' | undefined,
+): Record<string, unknown> {
+  const ann = persistenceAnnotation?.() ?? (err as { persistence?: unknown }).persistence;
+  return {
+    error: (err as Error).message,
+    ...(typeof ann === 'string' ? { persistence: ann } : {}),
+  };
+}
+
+/**
+ * Round-3 P2: the tools/call dispatch as a pure, testable unit — the
+ * single place where a tool handler's throw becomes an MCP error
+ * response. Exported so tests can verify the COMPLETE response object
+ * (isError + annotated payload), not just the payload builder.
+ */
+export async function dispatchToolCall(
+  opts: Pick<McpServerOptions, 'persistenceAnnotation'>,
+  tool: { definition: ToolDefinition; handler: ToolHandler },
+  args: Record<string, unknown>,
+): Promise<{ content: { type: string; text: string }[]; isError?: true }> {
+  try {
+    const output = await tool.handler(args);
+    return { content: [{ type: 'text', text: JSON.stringify(output, null, 2) }] };
+  } catch (err) {
+    return {
+      content: [{ type: 'text', text: JSON.stringify(toolErrorPayload(err, opts.persistenceAnnotation)) }],
+      isError: true,
+    };
+  }
+}
+
+// Bound each unfinished stdio frame to 16 MiB, including UTF-8 bytes.
+export const MAX_INPUT_FRAME_BYTES = 16 * 1024 * 1024;
+
+/** Incremental newline framing; discard an oversized frame through its delimiter. */
+export class InputFrameParser {
+  private buffer = '';
+  private bytes = 0;
+  private discarding = false;
+
+  get bufferedBytes(): number { return this.bytes; }
+
+  constructor(private readonly onFrame: (line: string) => void, private readonly onError: (response: { jsonrpc: '2.0'; id: null; error: { code: number; message: string } }) => void) {}
+
+  push(chunk: string): void {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf('\n', start);
+      const end = newline < 0 ? chunk.length : newline;
+      const part = chunk.slice(start, end);
+      if (!this.discarding) {
+        const size = Buffer.byteLength(part, 'utf8');
+        if (this.bytes + size > MAX_INPUT_FRAME_BYTES) {
+          this.buffer = '';
+          this.bytes = 0;
+          this.discarding = true;
+          this.onError({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Input frame exceeds ${MAX_INPUT_FRAME_BYTES} bytes` } });
+        } else {
+          this.buffer += part;
+          this.bytes += size;
+        }
+      }
+      if (newline < 0) break;
+      if (!this.discarding) this.onFrame(this.buffer.trim());
+      this.buffer = '';
+      this.bytes = 0;
+      this.discarding = false;
+      start = newline + 1;
+    }
+  }
+}
 
 /** Validate a parsed JSON value as a JSON-RPC request/notification (R04). Exported for testing. */
 export function asRequest(value: unknown): { ok: true; req: JsonRpcRequest } | { ok: false; error: string } {
@@ -161,17 +247,8 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
           replyError(req.id as string | number, -32602, `Unknown tool: ${name}`);
           return;
         }
-        try {
-          const output = await tool.handler((args ?? {}) as Record<string, unknown>);
-          reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify(output, null, 2) }],
-          });
-        } catch (err) {
-          reply(req.id as string | number, {
-            content: [{ type: 'text', text: JSON.stringify({ error: (err as Error).message }) }],
-            isError: true,
-          });
-        }
+        const response = await dispatchToolCall(opts, tool, (args ?? {}) as Record<string, unknown>);
+        reply(req.id as string | number, response);
         return;
       }
       default:
@@ -179,41 +256,36 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
     }
   }
 
-  let buffer = '';
+  const parser = new InputFrameParser((line) => {
+    if (!line) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // -32700 Parse error, no id to reply to.
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    const checked = asRequest(parsed);
+    if (!checked.ok) {
+      // -32600 Invalid Request. No usable id → null.
+      const rawId = (parsed as Record<string, unknown>)?.id;
+      const id = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId)) ? rawId : null;
+      replyError(id, -32600, `Invalid request: ${checked.error}`);
+      return;
+    }
+    const req = checked.req;
+    void handleRequest(req).catch((err) => {
+      log(`handler error: ${(err as Error).message}`);
+      // req is validated here, so req.id access is safe (R04).
+      if (req.id !== undefined && req.id !== null) {
+        replyError(req.id, -32603, `Internal error: ${(err as Error).message}`);
+      }
+    });
+  }, send);
   process.stdin.setEncoding('utf-8');
   const onData = (chunk: string) => {
-    if (shuttingDown) return;
-    buffer += chunk;
-    let idx: number;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        // -32700 Parse error, no id to reply to.
-        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-        continue;
-      }
-      const checked = asRequest(parsed);
-      if (!checked.ok) {
-        // -32600 Invalid Request. No usable id → null.
-        const rawId = (parsed as Record<string, unknown>)?.id;
-        const id = typeof rawId === 'string' || (typeof rawId === 'number' && Number.isSafeInteger(rawId)) ? rawId : null;
-        replyError(id, -32600, `Invalid request: ${checked.error}`);
-        continue;
-      }
-      const req = checked.req;
-      void handleRequest(req).catch((err) => {
-        log(`handler error: ${(err as Error).message}`);
-        // req is validated here, so req.id access is safe (R04).
-        if (req.id !== undefined && req.id !== null) {
-          replyError(req.id, -32603, `Internal error: ${(err as Error).message}`);
-        }
-      });
-    }
+    if (!shuttingDown) parser.push(chunk);
   };
 
   const onEnd = () => { void shutdown('stdin EOF'); };

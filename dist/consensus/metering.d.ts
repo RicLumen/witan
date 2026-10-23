@@ -7,7 +7,7 @@
  *     最多 3 次尝试）按因子 3 计入；超 budget_cap_tokens → 零调用直接
  *     blocked(budget_exhausted)。
  *  2. 执行层：每次实际尝试单独预留 (input_est + output_cap)，完成后按
- *     实际（估算）usage 结算，多退少不补——预留不足直接阻断，不发出
+ *     实际（估算）usage 结算，超额完整记账——预留不足直接阻断，不发出
  *     未预留请求。无法取消的在途请求（超时）不结算，全额计入已消费。
  *
  * token 估算：estimateTokens = ceil(chars/4) 是启发式（非账单口径），
@@ -32,8 +32,7 @@ export declare const PROVIDER_RETRY_FACTOR = 3;
 export type CallClass = 'phase1' | 'phase2' | 'tiebreak' | 'gray' | 'advocate' | 'critic' | 'fix4' | 'fixReview4' | 'substitute' | 'select' | 'authorize' | 'riskDisposition' | 'confirm' | 'revise6' | 'revise6Review';
 /**
  * 协议固定的每类输出 token 上限（R-01"固定输出上限"）。
- * 超出记入 parseErrors/审计（ providers 不提供输出截断时无法硬截，
- * 故按上界计费，见 §7.3 "usage 缺失按上界计入"）。
+ * 超出视为失败尝试，实际估算用量完整计入账本。
  */
 export declare const OUTPUT_CAPS: Record<CallClass, number>;
 export interface ClassSpec {
@@ -71,7 +70,7 @@ export declare class TokenBudget {
         cls: CallClass;
         amount: number;
     };
-    /** 结算：按实际（估算）usage 多退少不补。 */
+    /** 结算：按实际（估算）usage，包括超额输出。 */
     settle(res: {
         cls: CallClass;
         amount: number;

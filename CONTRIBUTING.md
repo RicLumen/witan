@@ -26,6 +26,8 @@ main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push �
 
 实现必须忠于约定；发现偏离先说明并更新 Spec。小修、文案或回归补充可直接执行相应质量门。历史设计要求不自动等于当前已验证实现，差异必须记录。
 
+新功能的完整动作清单（分支命名、代码/文档放哪里、质量门、PR）见[新功能脚手架清单](docs/development/new-feature.md)，AI 照着做。
+
 ## 5. 质量门
 
 在另一份干净检出的仓库根执行（npm ci 会清空该目录的 node_modules）：
@@ -72,4 +74,4 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 产品 Tag 在 main 上表示发布里程碑，例如 v0.1.0、v0.2.0、v0.3.0、v0.3.1；不修改或重打历史 Tag。产品版本、协议 v1/v2、设计修订和 Review 轮次分别维护。
 
-package.json.version 是当前产品版本的单一来源，CLI/MCP 从它读取，lock 与 dist 同步。当前 0.3.2 已由负责人确认，仍未发布。按[发布流程](docs/development/release-process.md)、[CHANGELOG](CHANGELOG.md)和 [PR 模板](.github/pull_request_template.md)准备证据；CI 通过不构成发布授权，不自动推送、打 Tag 或创建 Release。
+package.json.version 是当前产品版本的单一来源，CLI/MCP 从它读取，lock 与 dist 同步。当前 0.4.0 已由负责人确认，仍未发布。按[发布流程](docs/development/release-process.md)、[CHANGELOG](CHANGELOG.md)和 [PR 模板](.github/pull_request_template.md)准备证据；CI 通过不构成发布授权，不自动推送、打 Tag 或创建 Release。
