@@ -1,3 +1,5 @@
+import { originalReasoningEffort } from '../config/loader.js';
+import { diagnoseReasoningEffort } from '../models/catalog.js';
 import { CodexCliProvider } from './cli/codex.js';
 import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
@@ -26,28 +28,60 @@ export async function withProviderScope(fn, onDisposeError) {
         }
     });
 }
-export function createProvider(id, cfg) {
+/**
+ * Per-instance reasoning_effort diagnostics, frozen at construction
+ * (= run preparation). The snapshot for a run is the set of records for
+ * its participants; reporting surfaces read them from here (spec §2/§5).
+ */
+const effortDiagnostics = new WeakMap();
+export function getEffortDiagnostic(provider) {
+    return effortDiagnostics.get(provider);
+}
+/**
+ * Runtime resolution boundary (spec §2): EVERY provider construction
+ * resolves the participant's reasoning_effort here — against the FINAL
+ * model the transport will actually use (factory defaults applied
+ * first) and the ORIGINAL configured value (`requestedEffort`, which
+ * the loader sidecar preserves past load-time stripping). The resolved
+ * effective value is bound immutably at construction; transports
+ * without an encoding channel yet simply carry the diagnostic.
+ */
+export function createProvider(id, cfg, requestedEffort) {
+    const requested = requestedEffort ?? cfg.reasoning_effort;
+    const finalModel = cfg.transport === 'gemini-api' ? (cfg.model ?? 'gemini-3.8-flash')
+        : cfg.transport === 'openai-compatible' ? (cfg.model || undefined)
+            : cfg.transport === 'mock' ? 'mock'
+                : cfg.model;
+    const diagnostic = diagnoseReasoningEffort(id, cfg.transport, finalModel ?? null, requested);
+    const effective = diagnostic.effective ?? undefined;
+    let provider;
     switch (cfg.transport) {
         case 'codex-cli':
-            return new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model });
+            provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective });
+            break;
         case 'claude-code':
-            return new ClaudeCodeProvider({ name: id, binary: 'claude', model: cfg.model });
+            provider = new ClaudeCodeProvider({ name: id, binary: 'claude', model: cfg.model });
+            break;
         case 'gemini-api':
-            return new GeminiApiProvider({
+            provider = new GeminiApiProvider({
                 name: id,
                 apiKey: cfg.api_key ?? '',
                 model: cfg.model ?? 'gemini-3.8-flash',
                 baseURL: cfg.base_url,
             });
+            break;
         case 'openai-compatible':
-            return new OpenAICompatibleProvider({
+            provider = new OpenAICompatibleProvider({
                 name: id,
                 apiKey: cfg.api_key ?? '',
                 model: cfg.model ?? '',
                 baseURL: cfg.base_url,
+                effectiveReasoningEffort: effective,
             });
+            break;
         case 'mock':
-            return new MockProvider(id);
+            provider = new MockProvider(id);
+            break;
         // Explicitly unsupported: fail loudly instead of silently misrouting (R19).
         case 'anthropic-api':
             throw new Error(`Participant "${id}": transport "anthropic-api" is not implemented. ` +
@@ -58,6 +92,8 @@ export function createProvider(id, cfg) {
         default:
             throw new Error(`Unknown transport "${cfg.transport}" for participant "${id}"`);
     }
+    effortDiagnostics.set(provider, diagnostic);
+    return provider;
 }
 /** Build providers for the given ids and check each one's availability. */
 export async function resolveParticipants(ids, participants, create = createProvider, options = {}) {
@@ -68,7 +104,10 @@ export async function resolveParticipants(ids, participants, create = createProv
         const cfg = participants[id];
         if (!cfg)
             throw new Error(`Unknown participant "${id}"`);
-        const provider = create(id, cfg);
+        // The ORIGINAL configured effort (loader sidecar) feeds runtime
+        // resolution, so a load-time-stripped invalid value still reports
+        // as requested instead of degrading to unset (spec §2).
+        const provider = create(id, cfg, originalReasoningEffort(participants, id));
         providerScopes.getStore()?.add(provider);
         options.onProvider?.(provider);
         let status;

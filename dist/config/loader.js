@@ -39,6 +39,20 @@ export function loadConfig(explicitPath) {
     return expanded;
 }
 /**
+ * Sidecar carrying each participant's ORIGINAL reasoning_effort (as
+ * configured, before load-time stripping) keyed by the participants
+ * record object itself. Runtime resolution (spec §2 merge rule) reads
+ * the original from here so an invalid value stripped from the
+ * effective config is still reported as requested, never as unset.
+ * WeakMap: no fields are added to the config object, so nothing here
+ * can leak into a YAML write-back.
+ */
+const loadEffortRequests = new WeakMap();
+/** The participant's reasoning_effort as originally configured, if any. */
+export function originalReasoningEffort(participants, id) {
+    return loadEffortRequests.get(participants)?.get(id) ?? participants[id]?.reasoning_effort;
+}
+/**
  * Catalog-check every participant's reasoning_effort at load time.
  * Invalid values warn (stderr) and are removed from the EFFECTIVE config
  * so they can never be passed through silently; the raw file is not
@@ -47,9 +61,11 @@ export function loadConfig(explicitPath) {
 function resolveEfforts(config) {
     if (!config.participants || typeof config.participants !== 'object')
         return;
+    const originals = new Map();
     for (const [id, p] of Object.entries(config.participants)) {
         if (!p || typeof p !== 'object' || typeof p.reasoning_effort !== 'string')
             continue;
+        originals.set(id, p.reasoning_effort);
         const r = resolveReasoningEffort(p.transport, p.model, p.reasoning_effort);
         if (r.state === 'invalid') {
             console.error(`[witan] participant "${id}": ${r.warning}`);
@@ -59,6 +75,8 @@ function resolveEfforts(config) {
             console.error(`[witan] participant "${id}": ${r.warning}`);
         }
     }
+    if (originals.size > 0)
+        loadEffortRequests.set(config.participants, originals);
 }
 /**
  * Validate role assignments and protocol preconditions BEFORE any model

@@ -113,6 +113,7 @@ export class CliProviderBase {
     // admission rejects them; vendor flags below are only additional hygiene.
     toolPolicy = 'unknown';
     binary;
+    effectiveReasoningEffort;
     cwd;
     timeoutMs;
     ownsCwd;
@@ -124,6 +125,7 @@ export class CliProviderBase {
         this.name = opts.name;
         this.binary = opts.binEnvVar && process.env[opts.binEnvVar] ? process.env[opts.binEnvVar] : opts.binary;
         this.model = opts.model ?? '';
+        this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
         this.ownsCwd = opts.cwd === undefined;
         this.cwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'witan-delib-'));
         this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;

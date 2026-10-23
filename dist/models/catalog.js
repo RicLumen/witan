@@ -68,11 +68,19 @@ export function catalogModelsForTransport(transport) {
         .filter((k) => k.startsWith(`${transport}:`))
         .map((k) => k.slice(transport.length + 1));
 }
-/**
- * Resolve a participant's configured reasoning_effort against the catalog.
- * Invalid values are never passed through silently: the effective setting
- * falls back to omitting the parameter (provider default).
- */
+/** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
+export function diagnoseReasoningEffort(participant, transport, model, requested) {
+    const r = resolveReasoningEffort(transport, model ?? undefined, requested);
+    switch (r.state) {
+        case 'unset':
+            return { participant, transport, model, requested: null, effective: null, state: 'unset' };
+        case 'ok':
+        case 'unverified':
+            return { participant, transport, model, requested: r.requested, effective: r.effective, state: r.state };
+        case 'invalid':
+            return { participant, transport, model, requested: r.requested, effective: null, state: 'invalid' };
+    }
+}
 export function resolveReasoningEffort(transport, model, requested) {
     if (requested === undefined)
         return { state: 'unset' };
