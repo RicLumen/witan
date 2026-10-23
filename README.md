@@ -46,7 +46,7 @@ node dist/cli.js mcp -c "$HOME/.witan/config.yaml"
 | MCP deliberate | Protocol v1 |
 | Host `/deliberate` 命令文档 | Protocol v2，显式传给 CLI |
 
-v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。当前 package.json 的产品版本为 `0.4.0`，CLI 与 MCP 从它读取；该版本已于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0）。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
+v1/v2 可在同一个产品版本共存，不将 v2 称为产品 2.0.0。产品版本以 package.json 为单一来源，CLI 与 MCP 从它读取；发布里程碑（日期、Tag 与 GitHub Release）见 CHANGELOG 的发布记录。已有历史 Tag `v0.1.0`～`v0.3.1` 保持原样，不能据此推断旧 npm 包的版本。Spec 修订和 Review 轮次也各自独立编号。
 
 ## 文档入口
 

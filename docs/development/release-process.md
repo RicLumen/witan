@@ -2,7 +2,7 @@
 
 package.json.version 是当前产品版本的单一来源；CLI `--version` 与 MCP `initialize.serverInfo.version` 读取它。
 package-lock.json 的顶层及根包版本必须同步，dist 继续被跟踪。协议 v1/v2、Spec 修订和 Review 轮次独立编号。
-当前版本为负责人确认的 **0.4.0**（定稿见 [CHANGELOG](../../CHANGELOG.md) 的 [0.4.0] 条目）；Tag 与 GitHub Release 按第 4 节在发布授权后创建。
+当前版本为负责人确认的值（以 package.json 为准，定稿见 [CHANGELOG](../../CHANGELOG.md) 的最新发布条目）；Tag 与 GitHub Release 按第 4 节在发布授权后创建。
 
 ## 1. 准备候选版本与变更
 
