@@ -1,6 +1,6 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
 last_verified_at: 2026-10-23
 applies_to: release/v0.5
