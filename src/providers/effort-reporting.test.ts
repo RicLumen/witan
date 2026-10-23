@@ -494,4 +494,57 @@ describe('config → generation integration (acceptance §9)', () => {
     const second = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
     expect(second.get(started.id)?.runtime_metadata).toEqual(frozenCopy);
   }, 60000);
+
+  it('§11 a job that fails AFTER preparation persists the frozen snapshot', async () => {
+    const cap = await startCaptureServer({ delayMs: 300 });
+    const dir = mkdtempSync(join(tmpdir(), 'witan-effort-fail-'));
+    const path = join(dir, 'jobs.json');
+    const cfg: WitanConfig = {
+      version: 1,
+      participants: {
+        alice: httpParticipant(cap.port, 'alice', 'xhigh'),
+        bob: httpParticipant(cap.port, 'bob'),
+        carol: httpParticipant(cap.port, 'carol', 'max'),
+        dave: httpParticipant(cap.port, 'dave'),
+        eve: httpParticipant(cap.port, 'eve'),
+      },
+      roles: { deliberators: ['alice', 'bob'], decider: 'carol', summarizer: 'dave', verifier: 'eve' },
+      deliberation: { max_rounds: 1 },
+    };
+    const manager = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
+    try {
+      const started = manager.start({ question: '注定失败的问题', protocol: 'v1', effort: 'quick' });
+      // Wait until the snapshot is frozen: preparation is complete,
+      // generation is still in flight against the delayed server.
+      const deadline = Date.now() + 10000;
+      let frozen: EffortDiagnostic[] | undefined;
+      for (;;) {
+        const job = manager.get(started.id);
+        if (job?.runtime_metadata) { frozen = structuredClone(job.runtime_metadata); break; }
+        if (Date.now() > deadline) throw new Error('snapshot never froze');
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      if (!frozen) throw new Error('unreachable: snapshot loop exited without a snapshot');
+      expect(frozen.map((d) => d.participant)).toEqual(['alice', 'bob', 'carol', 'dave', 'eve']);
+      expect(frozen[0]).toMatchObject({ requested: 'xhigh', effective: 'xhigh', state: 'ok' });
+      // Fail the job AFTER preparation: the manager's shutdown abort
+      // is observed by the v1 protocol at its phase boundaries, so the
+      // run throws with the snapshot already frozen on the job. The
+      // terminal 'failed' record must carry it to disk and back.
+      await manager.shutdown();
+      const finished = await waitTerminal(manager, started.id, 15000);
+      expect(finished.status).toBe('failed');
+      expect(finished.error).toMatch(/shutting down/);
+      expect(finished.runtime_metadata).toEqual(frozen);
+      const raw = JSON.parse(readFileSync(path, 'utf8')) as { jobs: Record<string, unknown>[] };
+      expect(raw.jobs.find((j) => j.id === started.id)?.runtime_metadata).toEqual(frozen);
+      const second = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
+      const restored = second.get(started.id);
+      expect(restored?.status).toBe('failed');
+      expect(restored?.runtime_metadata).toEqual(frozen);
+      expect(jobToResult(restored!).runtime_metadata).toEqual(frozen);
+    } finally {
+      await cap.close();
+    }
+  }, 30000);
 });
