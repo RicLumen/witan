@@ -371,7 +371,7 @@ describe('openai-compatible encoding (final HTTP body capture)', () => {
         count += 1;
         strictBodies.push(JSON.parse(raw));
         res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning_effort', type: 'invalid_request_error' } }));
+        res.end(JSON.stringify({ error: { message: 'Unknown parameter: reasoning_effort', type: 'invalid_request_error', param: 'reasoning_effort' } }));
       });
     });
     await new Promise<void>((resolve) => strict.listen(0, '127.0.0.1', resolve));
@@ -386,6 +386,10 @@ describe('openai-compatible encoding (final HTTP body capture)', () => {
       expect(err).toBeInstanceOf(Error);
       expect((err as Error).message).toContain('Unknown parameter: reasoning_effort');
       expect((err as Error).message).toContain('not retried without it');
+      // The ORIGINAL SDK error object survives: class-derived
+      // structured fields are still readable, not flattened away.
+      expect((err as { status?: number }).status).toBe(400);
+      expect((err as { param?: string }).param).toBe('reasoning_effort');
       expect(count).toBe(1); // one attempt, sent WITH the value
       expect(strictBodies[0].reasoning_effort).toBe('max');
     } finally {
@@ -444,8 +448,9 @@ describe('gemini encoding (final HTTP body via fetch capture)', () => {
   });
 
   it('strict 400: single attempt, original error preserved with the hint', async () => {
+    const details = [{ '@type': 'type.googleapis.com/google.rpc.DebugInfo', detail: 'stub-detail' }];
     const calls = stubFetch(() => new Response(
-      JSON.stringify({ error: { code: 400, message: 'Invalid thinkingLevel value', status: 'INVALID_ARGUMENT' } }),
+      JSON.stringify({ error: { code: 400, message: 'Invalid thinkingLevel value', status: 'INVALID_ARGUMENT', details } }),
       { status: 400, headers: { 'content-type': 'application/json' } },
     ));
     const p = createProvider('g', { transport: 'gemini-api', model: 'gemini-custom-x', api_key: 'k', reasoning_effort: 'extreme' });
@@ -454,6 +459,10 @@ describe('gemini encoding (final HTTP body via fetch capture)', () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain('Invalid thinkingLevel value');
     expect((err as Error).message).toContain('not retried without it');
+    // The ORIGINAL SDK error object survives: status and errorDetails
+    // are still readable on the rethrown error.
+    expect((err as { status?: number }).status).toBe(400);
+    expect((err as { errorDetails?: unknown }).errorDetails).toEqual(details);
     expect(calls).toHaveLength(1);
     expect(genConfig(calls[0].body).thinkingConfig).toEqual({ thinkingLevel: 'extreme' });
   });

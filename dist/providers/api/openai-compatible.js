@@ -54,13 +54,18 @@ export class OpenAICompatibleProvider {
             result = await client.chat.completions.create(params, { signal });
         }
         catch (err) {
-            // Unverified-failure policy (spec §4): the original error is
-            // preserved and the request is NEVER retried without the value;
-            // a 400 may only gain a hint that the sent value could be related.
+            // Unverified-failure policy (spec §4): the ORIGINAL error object
+            // is rethrown — only a hint is appended to its message, so the
+            // SDK error's class and structured fields (status, param, ...)
+            // survive for callers. The request is NEVER retried without the
+            // value.
             if (this.effectiveReasoningEffort !== undefined && err.status === 400) {
-                throw new Error(`${err.message} [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent ` +
-                    `with this request; a strict endpoint may have rejected it. ` +
-                    `The request was not retried without it.]`);
+                const original = err;
+                if (!original.message.includes('[witan note:')) {
+                    original.message +=
+                        ` [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent with this request; ` +
+                            `a strict endpoint may have rejected it. The request was not retried without it.]`;
+                }
             }
             throw err;
         }
