@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { appendLineSync, truncateToSync } from './durable-fs.js';
 const KINDS = new Set([
     'handoff_created', 'host_action_added', 'disposition_recorded', 'receipt_recorded',
+    'human_assignment_created', 'human_assignment_closed',
 ]);
 function structuralError(lineNo, detail) {
     return new Error(`handoffs.jsonl: corrupt event at line ${lineNo} (${detail}); refusing to start — the file was not modified`);

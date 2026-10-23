@@ -1,4 +1,4 @@
-import type { Handoff, HandoffAction, StoredDisposition, StoredReceipt } from '../handoff/types.js';
+import type { Handoff, HandoffAction, StoredAssignment, StoredClosure, StoredDisposition, StoredReceipt } from '../handoff/types.js';
 export type HandoffEvent = {
     v: 1;
     seq_global: number;
@@ -33,6 +33,24 @@ export type HandoffEvent = {
     payload: {
         handoff_id: string;
         receipt: StoredReceipt;
+    };
+} | {
+    v: 1;
+    seq_global: number;
+    at: string;
+    kind: 'human_assignment_created';
+    payload: {
+        handoff_id: string;
+        assignment: StoredAssignment;
+    };
+} | {
+    v: 1;
+    seq_global: number;
+    at: string;
+    kind: 'human_assignment_closed';
+    payload: {
+        handoff_id: string;
+        closure: StoredClosure;
     };
 };
 export interface CommittedLog {

@@ -78,6 +78,6 @@ describe('zero-execution runtime guard', () => {
     await expect(call('report_receipt', { ...rec, outcome: 'failed' })).rejects.toThrow(/different payload/);
     await expect(call('create_handoff', { job_id: 'job-missing' })).rejects.toThrow(/unknown job_id/);
     const st = (await call('handoff_status', { handoff_id: hid })) as { rollup: { counts: unknown } };
-    expect(st.rollup.counts).toEqual({ actions: 2, reported_actions: 1, receipts: 1, dispositions: 1 });
+    expect(st.rollup.counts).toEqual({ actions: 2, reported_actions: 1, receipts: 1, dispositions: 1, assignments: 0, open_assignments: 0, overdue_assignments: 0 });
   });
 });
