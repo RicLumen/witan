@@ -7,7 +7,7 @@
  */
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, afterEach } from 'vitest';
@@ -371,6 +371,22 @@ describe('config → generation integration (acceptance §9)', () => {
     expect(snapshot?.find((d) => d.participant === 'alice')).toMatchObject({ requested: 'xhigh', effective: 'xhigh', state: 'ok' });
     expect(snapshot?.find((d) => d.participant === 'carol')).toMatchObject({ requested: 'max', effective: 'max', state: 'ok' });
     expect(snapshot?.find((d) => d.participant === 'bob')).toMatchObject({ requested: null, effective: null, state: 'unset' });
+
+    // Native-shape regression (§11, round-1 P2): the REAL v1 result
+    // carries exactly the pre-slice field set — not just the MCP
+    // projection — and projecting it neither mutates nor re-shapes it.
+    expect(Object.keys(result).sort()).toEqual([
+      'actionItems', 'callsMade', 'decision', 'degraded', 'finishedAt', 'parseErrors',
+      'participants', 'rounds', 'startedAt', 'stages', 'status', 'summaryMarkdown',
+      'summaryStatus', 'topic', 'verification',
+    ].sort());
+    const beforeV1 = JSON.stringify(result);
+    const projectedV1 = jobToResult({
+      id: 'shape-v1', status: 'completed', startedAt: result.startedAt, finishedAt: result.finishedAt,
+      progress: [], result, runtime_metadata: snapshot,
+    });
+    expect(JSON.stringify(result)).toBe(beforeV1);
+    expect(projectedV1.runtime_metadata).toEqual(snapshot);
   }, 30000);
 
   it('v2: admitted API transport carries the resolved effort through the consensus phases', async () => {
@@ -390,7 +406,28 @@ describe('config → generation integration (acceptance §9)', () => {
     expect(result.status).toBe('completed');
     expect(result.consensus_level).toBe('unanimous');
     expect(result.action_items).toHaveLength(2);
+    expect(result.parseErrors).toEqual([]);
     expect(cap.unmatched).toEqual([]);
+
+    // Native-shape regression (§11, round-1 P2): the REAL completed
+    // v2 result carries exactly its pre-slice field set (the base
+    // fields + the completed-variant fields; `authorized` is
+    // materialized on every completed result, null unless the
+    // plurality_decider path set it), and projecting it through
+    // jobToResult leaves it untouched, by identity.
+    expect(Object.keys(result).sort()).toEqual([
+      'action_items', 'audit', 'authorized', 'callsMade', 'confidence', 'confirmation', 'consensus_level',
+      'conclusion', 'decision_rationale', 'degraded', 'dissent', 'finishedAt', 'material_hash',
+      'material_version', 'parseErrors', 'participants', 'phases', 'protocol_version', 'quorum',
+      'risks', 'selected_direction_id', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic',
+    ].sort());
+    const beforeV2 = JSON.stringify(result);
+    const projectedV2 = jobToResult({
+      id: 'shape-v2', status: 'completed', startedAt: result.startedAt, finishedAt: result.finishedAt,
+      progress: [], resultV2: result, protocol: 'v2', runtime_metadata: snapshot,
+    });
+    expect(JSON.stringify(result)).toBe(beforeV2);
+    expect(projectedV2.v2_result).toBe(result);
 
     expect(bodiesFor(cap, 'alice').length).toBeGreaterThan(0);
     for (const b of bodiesFor(cap, 'alice')) expect(b.reasoning_effort).toBe('high');
@@ -428,14 +465,33 @@ describe('config → generation integration (acceptance §9)', () => {
       if (Date.now() > deadline) throw new Error('snapshot was not readable while the job was in timeout');
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(active.runtime_metadata?.map((d) => d.participant)).toEqual(['alice', 'bob', 'carol']);
-    expect(active.runtime_metadata?.[0]).toMatchObject({ requested: 'high', effective: 'high', state: 'ok' });
-    expect(jobToResult(active).runtime_metadata).toEqual(active.runtime_metadata);
+    // Independent copy, taken NOW (round-1 P2): every later
+    // comparison runs against this copy, never against the live job
+    // object — a mid-run replacement of the snapshot would otherwise
+    // compare the object with itself and pass silently.
+    const frozenCopy = structuredClone(active.runtime_metadata);
+    expect(frozenCopy?.map((d) => d.participant)).toEqual(['alice', 'bob', 'carol']);
+    expect(frozenCopy?.[0]).toMatchObject({ requested: 'high', effective: 'high', state: 'ok' });
+    expect(jobToResult(active).runtime_metadata).toEqual(frozenCopy);
+    // The terminal-only persistence contract, observed WHILE ACTIVE:
+    // the store must not contain this job at all yet. (A wrongful
+    // mid-run write later overwritten by the terminal write would be
+    // invisible to a post-hoc check — so the check happens now.)
+    expect(new FileJobStore(path).load().map((j) => j.id)).not.toContain(started.id);
+    if (existsSync(path)) {
+      const rawNow = JSON.parse(readFileSync(path, 'utf8')) as { jobs: { id: string }[] };
+      expect(rawNow.jobs.map((j) => j.id)).not.toContain(started.id);
+    }
+    // Still active after the disk check: the absence above was
+    // observed against a genuinely non-terminal job, not a vacuous one.
+    expect(manager.get(started.id)?.status).toBe('timeout');
 
     const finished = await waitTerminal(manager, started.id, 45000);
     expect(finished.status).toBe('completed');
-    expect(finished.runtime_metadata).toEqual(active.runtime_metadata);
+    expect(finished.runtime_metadata).toEqual(frozenCopy);
+    const rawDone = JSON.parse(readFileSync(path, 'utf8')) as { jobs: Record<string, unknown>[] };
+    expect(rawDone.jobs.find((j) => j.id === started.id)?.runtime_metadata).toEqual(frozenCopy);
     const second = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
-    expect(second.get(started.id)?.runtime_metadata).toEqual(active.runtime_metadata);
+    expect(second.get(started.id)?.runtime_metadata).toEqual(frozenCopy);
   }, 60000);
 });
