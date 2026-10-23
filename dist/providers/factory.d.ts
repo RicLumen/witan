@@ -25,6 +25,15 @@ export interface ResolvedParticipant {
     provider: AIProvider;
     status: ProviderStatus;
 }
+/**
+ * Transports with a reasoning_effort encoding channel (spec §3).
+ * A participant on any OTHER transport whose configured value survives
+ * resolution (unverified: catalog-external model) cannot be served:
+ * witan has no way to send the value, and silently dropping it while
+ * reporting it as effective is forbidden (spec §4). Such participants
+ * fail explicitly at run preparation, before any generation.
+ */
+export declare const EFFORT_ENCODING_CHANNELS: Set<string>;
 /** Build providers for the given ids and check each one's availability. */
 export declare function resolveParticipants(ids: string[], participants: Record<string, ParticipantConfig>, create?: (id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider, options?: {
     signal?: AbortSignal;

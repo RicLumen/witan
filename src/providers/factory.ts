@@ -80,6 +80,7 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
         apiKey: cfg.api_key ?? '',
         model: cfg.model ?? 'gemini-3.8-flash',
         baseURL: cfg.base_url,
+        effectiveReasoningEffort: effective,
       });
       break;
     case 'openai-compatible':
@@ -118,6 +119,16 @@ export interface ResolvedParticipant {
   status: ProviderStatus;
 }
 
+/**
+ * Transports with a reasoning_effort encoding channel (spec §3).
+ * A participant on any OTHER transport whose configured value survives
+ * resolution (unverified: catalog-external model) cannot be served:
+ * witan has no way to send the value, and silently dropping it while
+ * reporting it as effective is forbidden (spec §4). Such participants
+ * fail explicitly at run preparation, before any generation.
+ */
+export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api']);
+
 /** Build providers for the given ids and check each one's availability. */
 export async function resolveParticipants(
   ids: string[],
@@ -139,7 +150,17 @@ export async function resolveParticipants(
     options.onProvider?.(provider);
     let status: ProviderStatus;
     try {
-      if (options.requireZeroTools && provider.toolPolicy !== 'disabled') {
+      const diag = getEffortDiagnostic(provider);
+      if (diag && diag.effective !== null && !EFFORT_ENCODING_CHANNELS.has(provider.transport)) {
+        status = {
+          available: false,
+          reason: 'no_effort_channel',
+          detail:
+            `transport "${provider.transport}" has no reasoning_effort encoding channel, but participant "${id}" ` +
+            `configured reasoning_effort "${diag.requested}" for model "${diag.model ?? '(default)'}" (catalog state: unverified). ` +
+            `Witan cannot send the value and will not silently drop it; remove reasoning_effort or use a transport with an encoding channel.`,
+        };
+      } else if (options.requireZeroTools && provider.toolPolicy !== 'disabled') {
         status = {
           available: false,
           reason: 'tool_policy',

@@ -19,6 +19,7 @@ export class GeminiApiProvider {
     toolPolicy = 'disabled';
     model;
     apiKey;
+    effectiveReasoningEffort;
     client = null;
     constructor(opts) {
         if (opts.baseURL) {
@@ -28,6 +29,7 @@ export class GeminiApiProvider {
         this.name = opts.name;
         this.model = opts.model;
         this.apiKey = opts.apiKey ?? '';
+        this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     }
     getClient() {
         if (!this.apiKey)
@@ -40,8 +42,12 @@ export class GeminiApiProvider {
         const signal = currentSignal(options?.signal);
         throwIfAborted(signal);
         const client = this.getClient();
+        const generationConfig = this.effectiveReasoningEffort !== undefined
+            ? { thinkingConfig: { thinkingLevel: this.effectiveReasoningEffort } }
+            : undefined;
         const model = client.getGenerativeModel({
             model: this.model,
+            generationConfig: generationConfig,
             systemInstruction: systemPrompt ? { role: 'user', parts: [{ text: systemPrompt }] } : undefined,
         });
         const history = messages.slice(0, -1).map((m) => ({
@@ -57,6 +63,22 @@ export class GeminiApiProvider {
         let result;
         try {
             result = await abortable(chat.sendMessage(last.content, { signal: generationSignal }), generationSignal);
+        }
+        catch (err) {
+            // Unverified-failure policy (spec §4): the ORIGINAL error object
+            // is rethrown — only a hint is appended to its message, so the
+            // SDK error's class and structured fields (status, errorDetails)
+            // survive for callers. The request is NEVER retried without the
+            // value.
+            if (this.effectiveReasoningEffort !== undefined && err.status === 400) {
+                const original = err;
+                if (!original.message.includes('[witan note:')) {
+                    original.message +=
+                        ` [witan note: reasoning_effort "${this.effectiveReasoningEffort}" was sent with this request ` +
+                            `as thinkingLevel; a strict endpoint may have rejected it. The request was not retried without it.]`;
+                }
+            }
+            throw err;
         }
         finally {
             clearTimeout(timer);
