@@ -99,15 +99,15 @@ export type EffortResolution =
  * claim that a server applied it.
  */
 export interface EffortDiagnostic {
-  participant: string;
-  transport: string;
+  readonly participant: string;
+  readonly transport: string;
   /** Final constructed model; null when the transport defaults externally or no model is set. */
-  model: string | null;
+  readonly model: string | null;
   /** Value in the user's original configuration (before any load-time stripping); null when never configured. */
-  requested: string | null;
+  readonly requested: string | null;
   /** Resolved value used to build requests; null = parameter omitted. */
-  effective: string | null;
-  state: 'unset' | 'ok' | 'unverified' | 'invalid';
+  readonly effective: string | null;
+  readonly state: 'unset' | 'ok' | 'unverified' | 'invalid';
 }
 
 /** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
@@ -118,14 +118,17 @@ export function diagnoseReasoningEffort(
   requested: string | undefined,
 ): EffortDiagnostic {
   const r = resolveReasoningEffort(transport, model ?? undefined, requested);
+  // Frozen at creation: a snapshot that callers could mutate would let
+  // the reported record drift from the value actually bound into the
+  // provider's requests.
   switch (r.state) {
     case 'unset':
-      return { participant, transport, model, requested: null, effective: null, state: 'unset' };
+      return Object.freeze({ participant, transport, model, requested: null, effective: null, state: 'unset' });
     case 'ok':
     case 'unverified':
-      return { participant, transport, model, requested: r.requested, effective: r.effective, state: r.state };
+      return Object.freeze({ participant, transport, model, requested: r.requested, effective: r.effective, state: r.state });
     case 'invalid':
-      return { participant, transport, model, requested: r.requested, effective: null, state: 'invalid' };
+      return Object.freeze({ participant, transport, model, requested: r.requested, effective: null, state: 'invalid' });
   }
 }
 

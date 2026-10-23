@@ -55,15 +55,15 @@ export type EffortResolution = {
  * claim that a server applied it.
  */
 export interface EffortDiagnostic {
-    participant: string;
-    transport: string;
+    readonly participant: string;
+    readonly transport: string;
     /** Final constructed model; null when the transport defaults externally or no model is set. */
-    model: string | null;
+    readonly model: string | null;
     /** Value in the user's original configuration (before any load-time stripping); null when never configured. */
-    requested: string | null;
+    readonly requested: string | null;
     /** Resolved value used to build requests; null = parameter omitted. */
-    effective: string | null;
-    state: 'unset' | 'ok' | 'unverified' | 'invalid';
+    readonly effective: string | null;
+    readonly state: 'unset' | 'ok' | 'unverified' | 'invalid';
 }
 /** Merge rule (spec §2): resolve the ORIGINAL request against the FINAL model. */
 export declare function diagnoseReasoningEffort(participant: string, transport: string, model: string | null, requested: string | undefined): EffortDiagnostic;

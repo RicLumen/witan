@@ -14,7 +14,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from './factory.js';
 import { CodexCliProvider, tomlBasicString } from './cli/codex.js';
-import { loadConfig } from '../config/loader.js';
+import { loadConfig, originalReasoningEffort } from '../config/loader.js';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import type { AIProvider } from './types.js';
 
 const disposables: AIProvider[] = [];
@@ -79,6 +80,26 @@ describe('runtime resolution + factory binding (diagnostics)', () => {
     expect(getEffortDiagnostic(p)).toMatchObject({ model: 'mock', requested: 'high', effective: null, state: 'invalid' });
     await expect(p.chat([{ role: 'user', content: 'hi' }])).resolves.toBe('mock reply');
   });
+
+  it('diagnostics are frozen snapshots: mutation cannot desync them from the bound request', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-effort-frozen-'));
+    const fake = join(dir, 'fake-codex.mjs');
+    writeFileSync(fake, FAKE_CODEX);
+    chmodSync(fake, 0o755);
+    const argvFile = join(dir, 'argv.json');
+    vi.stubEnv('CODEX_BIN', fake);
+    vi.stubEnv('WITAN_FAKE_ARGV', argvFile);
+    const p = createProvider('c', { transport: 'codex-cli', model: 'gpt-6.1-sol', reasoning_effort: 'xhigh' });
+    disposables.push(p);
+    const diag = getEffortDiagnostic(p)!;
+    expect(Object.isFrozen(diag)).toBe(true);
+    expect(() => { (diag as { effective: string | null }).effective = 'low'; }).toThrow(TypeError);
+    expect(getEffortDiagnostic(p)!.effective).toBe('xhigh');
+    // The actually-sent request still carries the originally bound value.
+    await p.chat([{ role: 'user', content: 'hi' }]);
+    const args = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    expect(args[args.indexOf('-c') + 1]).toBe('model_reasoning_effort="xhigh"');
+  });
 });
 
 describe('loader sidecar: original request survives load-time stripping', () => {
@@ -105,6 +126,89 @@ describe('loader sidecar: original request survives load-time stripping', () => 
     expect(getEffortDiagnostic(resolved.provider)).toMatchObject({
       requested: 'bogus', effective: null, state: 'invalid',
     });
+  });
+
+  it('canonical example 2 (joint): load -> resolve -> SAME instance generates without the field', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const chatBodies: Record<string, unknown>[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === 'GET') { res.writeHead(404); res.end('{}'); return; }
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        chatBodies.push(JSON.parse(raw));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: 'x', object: 'chat.completion', created: 0, model: 'gpt-6.1-sol',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const path = writeConfig([
+        'version: 1',
+        'participants:',
+        `  m1: { transport: openai-compatible, model: gpt-6.1-sol, api_key: 'test-key', base_url: 'http://127.0.0.1:${port}/v1', reasoning_effort: bogus }`,
+        'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+        '',
+      ]);
+      const cfg = loadConfig(path);
+      const [resolved] = await resolveParticipants(['m1'], cfg.participants);
+      disposables.push(resolved.provider);
+      expect(resolved.status.available).toBe(true); // soft probe: /models 404 still admits
+      expect(getEffortDiagnostic(resolved.provider)).toMatchObject({
+        requested: 'bogus', effective: null, state: 'invalid',
+      });
+      await expect(resolved.provider.chat([{ role: 'user', content: 'hi' }])).resolves.toBe('hello');
+      expect(chatBodies).toHaveLength(1);
+      expect('reasoning_effort' in chatBodies[0]).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('canonical example 1 (joint): load -> runtime resolution -> generation request carries no thinking config', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const path = writeConfig([
+      'version: 1',
+      'participants:',
+      "  g: { transport: gemini-api, api_key: 'test-key', reasoning_effort: ultra }",
+      'roles: { deliberators: [g], decider: g, summarizer: g, verifier: g }',
+      '',
+    ]);
+    const cfg = loadConfig(path);
+    // The exact construction resolveParticipants performs internally
+    // (resolveParticipants itself would also run gemini's real-network
+    // availability probe, which is orthogonal to effort resolution).
+    const provider = createProvider('g', cfg.participants.g, originalReasoningEffort(cfg.participants, 'g'));
+    disposables.push(provider);
+    expect(getEffortDiagnostic(provider)).toEqual({
+      participant: 'g', transport: 'gemini-api', model: 'gemini-3.8-flash',
+      requested: 'ultra', effective: null, state: 'invalid',
+    });
+    // Capture at the request-construction boundary (the gemini
+    // transport hardcodes the official endpoint and rejects base_url,
+    // so this SDK seam is where slice 2's thinkingConfig will land):
+    // the invalid value must produce NO thinking configuration at all.
+    const modelParams: unknown[] = [];
+    const chatParams: unknown[] = [];
+    vi.spyOn(GoogleGenerativeAI.prototype, 'getGenerativeModel').mockImplementation((params) => {
+      modelParams.push(params);
+      return {
+        startChat: (p: unknown) => {
+          chatParams.push(p);
+          return { sendMessage: async () => ({ response: { text: () => 'hello' } }) };
+        },
+      } as unknown as ReturnType<GoogleGenerativeAI['getGenerativeModel']>;
+    });
+    await expect(provider.chat([{ role: 'user', content: 'hi' }])).resolves.toBe('hello');
+    expect(modelParams).toHaveLength(1);
+    const serialized = JSON.stringify([modelParams, chatParams]);
+    expect(serialized).not.toContain('thinking');
+    expect(serialized).not.toContain('ultra');
   });
 
   it('a valid value flows from YAML to an ok diagnostic', async () => {
