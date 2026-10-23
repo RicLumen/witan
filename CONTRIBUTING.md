@@ -74,4 +74,4 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 产品 Tag 在 main 上表示发布里程碑，例如 v0.1.0、v0.2.0、v0.3.0、v0.3.1；不修改或重打历史 Tag。产品版本、协议 v1/v2、设计修订和 Review 轮次分别维护。
 
-package.json.version 是当前产品版本的单一来源，CLI/MCP 从它读取，lock 与 dist 同步。当前 0.4.0 已由负责人确认，仍未发布。按[发布流程](docs/development/release-process.md)、[CHANGELOG](CHANGELOG.md)和 [PR 模板](.github/pull_request_template.md)准备证据；CI 通过不构成发布授权，不自动推送、打 Tag 或创建 Release。
+package.json.version 是当前产品版本的单一来源，CLI/MCP 从它读取，lock 与 dist 同步。当前 0.4.0 已由负责人确认并于 2026-10-23 发布（Tag `v0.4.0`，GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.4.0）。按[发布流程](docs/development/release-process.md)、[CHANGELOG](CHANGELOG.md)和 [PR 模板](.github/pull_request_template.md)准备证据；CI 通过不构成发布授权，不自动推送、打 Tag 或创建 Release。
