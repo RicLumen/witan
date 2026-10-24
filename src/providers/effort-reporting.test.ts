@@ -60,6 +60,7 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     const out = jobToResult(job);
     expect(Object.keys(out).sort()).toEqual([
       ...baseKeys, 'action_items', 'calls_made', 'conclusion', 'confidence', 'dissent',
+      'gaps_block_conclusion', 'information_gaps',
       'parse_errors', 'participants', 'protocol', 'stages', 'topic', 'verification_status',
     ].sort());
     expect(out.runtime_metadata).toEqual(META);
@@ -71,10 +72,36 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     const job: Job = { id: 'j2', status: 'completed', startedAt: 't0', finishedAt: 't1', progress: [], resultV2: v2, protocol: 'v2', runtime_metadata: META };
     const out = jobToResult(job);
     expect(Object.keys(out).sort()).toEqual([
-      ...baseKeys, 'consensus_level', 'protocol', 'protocol_version', 'status_v2', 'v2_result',
+      ...baseKeys, 'consensus_level', 'gaps_block_conclusion', 'information_gaps',
+      'protocol', 'protocol_version', 'status_v2', 'v2_result',
     ].sort());
     expect(out.v2_result).toBe(v2); // byte-identical passthrough, not a copy
     expect(out.runtime_metadata).toEqual(META);
+  });
+
+  it('v1: gap fields pass through by value (flagged run)', () => {
+    const gaps = [{ id: 'gap-1', question: 'QPS 上限是多少？', why_needed: '容量方案无法取舍' }];
+    const job: Job = {
+      id: 'j5', status: 'partial', startedAt: 't0', finishedAt: 't1', progress: [],
+      result: { ...v1Result(), informationGaps: gaps, gapsBlockConclusion: true } as unknown as DeliberationResult,
+    };
+    const out = jobToResult(job);
+    expect(out.information_gaps).toEqual(gaps);
+    expect(out.gaps_block_conclusion).toBe(true);
+  });
+
+  it('v2: gap fields surface top-level and v2_result still passes through by identity', () => {
+    const gaps = [{ id: 'gap-1', question: '预算多少？', why_needed: '方案成本未知' }];
+    const v2 = {
+      protocol_version: 2, status: 'completed', consensus_level: 'unanimous',
+      informationGaps: gaps, gapsBlockConclusion: false,
+    } as unknown as ConsensusResultV2;
+    const out = jobToResult({
+      id: 'j6', status: 'completed', startedAt: 't0', finishedAt: 't1', progress: [], resultV2: v2, protocol: 'v2',
+    });
+    expect(out.information_gaps).toEqual(gaps);
+    expect(out.gaps_block_conclusion).toBe(false);
+    expect(out.v2_result).toBe(v2);
   });
 
   it('unrecorded jobs expose null — never fabricated records', () => {

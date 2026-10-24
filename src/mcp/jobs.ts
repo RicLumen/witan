@@ -424,6 +424,10 @@ export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Reco
       protocol_version: v2.protocol_version,
       status_v2: v2.status,
       consensus_level: v2.consensus_level,
+      // 缺口字段顶层透传（与 v1 同名），host 不必钻进 v2_result 才看得到；
+      // 完整原生结果仍在 v2_result 内。
+      information_gaps: v2.informationGaps,
+      gaps_block_conclusion: v2.gapsBlockConclusion,
       v2_result: v2,
     };
   }
@@ -442,6 +446,10 @@ export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Reco
     calls_made: r.callsMade,
     parse_errors: r.parseErrors,
     verification_status: r.verification.status,
+    // 缺口字段（切片 1 加入 DeliberationResult 后，此处曾漏透传；
+    // MCP 默认走 v1，漏了它 host 就无法闭环）。
+    information_gaps: r.informationGaps,
+    gaps_block_conclusion: r.gapsBlockConclusion,
   };
 }
 
