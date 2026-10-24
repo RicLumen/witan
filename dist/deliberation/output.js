@@ -159,8 +159,10 @@ export function parseDecision(raw, errors) {
                     gapErrors.push(`decision.information_gaps[${i}].question: expected non-empty string`);
                     continue;
                 }
-                if (g.why_needed !== undefined && typeof g.why_needed !== 'string') {
-                    gapErrors.push(`decision.information_gaps[${i}].why_needed: expected string`);
+                // why_needed is required (spec: every gap must say why it is needed,
+                // otherwise the host cannot act on it) — missing/empty is dropped.
+                if (typeof g.why_needed !== 'string' || !g.why_needed.trim()) {
+                    gapErrors.push(`decision.information_gaps[${i}].why_needed: expected non-empty string`);
                     continue;
                 }
                 if (g.suggested_source !== undefined && typeof g.suggested_source !== 'string') {
@@ -170,7 +172,7 @@ export function parseDecision(raw, errors) {
                 informationGaps.push({
                     id: `gap-${informationGaps.length + 1}`,
                     question: g.question.trim(),
-                    why_needed: typeof g.why_needed === 'string' ? g.why_needed : '',
+                    why_needed: g.why_needed.trim(),
                     ...(typeof g.suggested_source === 'string' ? { suggested_source: g.suggested_source } : {}),
                 });
             }

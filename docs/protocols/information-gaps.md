@@ -65,22 +65,22 @@ interface InformationGap {
 ### 解析纪律
 
 - 字段缺失 = 空数组（不改变无缺口时的行为）。
-- 条目格式非法（缺 question / 非字符串）⇒ 记入 `parseErrors` 并丢弃该条，**绝不因此判整个决策失败**（缺口是附加回执，不是决策本身）。
+- 条目格式非法（缺 question 或 why_needed / 非字符串 / 空字符串）⇒ 记入 `parseErrors` 并丢弃该条，**绝不因此判整个决策失败**（缺口是附加回执，不是决策本身）。question 与 why_needed 均为必填：缺口若不说明为什么需要，host 无法据此补料。
 - 上限 10 条：超出部分丢弃并记 `parseErrors` 一笔——缺口超过 10 条说明简报本身太薄，清单再长也不可执行（此数值为首版约定，实现期可调，见待决策）。
 
 ### 结果字段与结论语义
 
-- **v1**：`DeliberationResult` 新增**必填**字段 `information_gaps: InformationGap[]`（无缺口时为 `[]`）与 `gaps_block_conclusion: boolean`（无缺口时为 false；flag 必须随结果暴露，host 才能据此决定是否补料——实现期核对发现单字段不足以承载，故为两个字段）。注意：v1 结果字段集由 exact-key 测试锁定（现为 15 字段），本项使其变为 17 字段，测试同步更新——字段「恒存在」而非「有时存在」，与 v2 `authorized` 字段的先例一致。
-- **v2**：三个结果变体（completed / blocked / deadlock）各新增必填字段 `information_gaps` 与 `gaps_block_conclusion`（completed 变体字段集由 26 变 28，其余变体同步）。**不新增结果状态**：v2 结果是 status 判别的 union，加状态是侵入式变更；缺口以字段承载，状态词汇不动。
-- **`gaps_block_conclusion` 的语义**：为 true 时，结论因缺料不可信——此时 `actionItems` 强制为空（与 verification unknown 时清零同一保守方向：不可信的结论不许产出可执行动作）。为 false 且缺口非空时，结论成立、缺口仅为改进建议，host 自决是否补料。
+- **v1**：`DeliberationResult` 新增**必填**字段 `informationGaps: InformationGap[]`（无缺口时为 `[]`）与 `gapsBlockConclusion: boolean`（无缺口时为 false；flag 必须随结果暴露，host 才能据此决定是否补料——实现期核对发现单字段不足以承载，故为两个字段）。命名约定：decider JSON 字段与缺口对象内字段均为 snake_case（`information_gaps` / `gaps_block_conclusion` / `why_needed` / `suggested_source`，与既有 decider JSON 的 `approved_actions` 一致）；结果顶层字段为 camelCase（与既有 `actionItems` / `parseErrors` 一致），两者不要混用。注意：v1 结果字段集由 exact-key 测试锁定（现为 15 字段），本项使其变为 17 字段，测试同步更新——字段「恒存在」而非「有时存在」，与 v2 `authorized` 字段的先例一致。
+- **v2**：三个结果变体（completed / blocked / deadlock）各新增必填字段 `informationGaps` 与 `gapsBlockConclusion`（completed 变体字段集由 26 变 28，其余变体同步）。**不新增结果状态**：v2 结果是 status 判别的 union，加状态是侵入式变更；缺口以字段承载，状态词汇不动。
+- **`gapsBlockConclusion` 的语义**：为 true 时，结论因缺料不可信——此时 `actionItems` 强制为空（与 verification unknown 时清零同一保守方向：不可信的结论不许产出可执行动作）。为 false 且缺口非空时，结论成立、缺口仅为改进建议，host 自决是否补料。
 - 字段恒存在于终态 job 记录中（随现有终态落盘），host 事后可审计「这场会报过哪些缺」。
 
 ### Host 闭环（Phase 1，推荐）
 
-1. host 读结果：`gaps_block_conclusion` 为 true ⇒ 进入补料。
+1. host 读结果：`gapsBlockConclusion` 为 true ⇒ 进入补料。
 2. host 按清单取材（项目内检索、查文档）或问用户（缺口 question 可直接转问）。
 3. host 用 enriched 简报重新 `deliberate`：原 question + 补料内容 + 前次缺口清单附注（使新一局知道上次缺过什么）；新 job、新 job id。原 job 的缺口随原 job 记录留档，形成可审计的补料链。
-4. 新一局的 `information_gaps` 为空 ⇒ 闭环完成；仍有缺口 ⇒ 循环（host 自决循环次数上限，不由 witan 强制）。
+4. 新一局的 `informationGaps` 为空 ⇒ 闭环完成；仍有缺口 ⇒ 循环（host 自决循环次数上限，不由 witan 强制）。
 
 ### Phase 2（后续，可选）
 
@@ -89,7 +89,7 @@ interface InformationGap {
 ## 切片（实现顺序，每片独立 PR + astra 评审）
 
 1. **v1**：decider 提示词 + 解析（`information_gaps` / `gaps_block_conclusion`）+ 结果字段（15→17）+ `gaps_block_conclusion` 时 actionItems 清零 + 测试（mock decider 输出缺口 / 格式非法 / 上限）。
-2. **v2**：Phase 6 提示词 + 解析 + 三变体字段（26→27 等）+ 测试。
+2. **v2**：Phase 6 提示词 + 解析 + 三变体字段（26→28）+ 测试。
 3. **文档与收尾**：本 spec 状态改 implemented、指南、`/deliberate` 命令补充缺料闭环说明、host 闭环演示（gap job → 补料 → 新 job completed 且 gaps 为空）。
 
 ## 验收标准
@@ -97,7 +97,7 @@ interface InformationGap {
 1. mock decider 输出 2 条缺口且 `gaps_block_conclusion` 为 true ⇒ 结果含结构化缺口（id 稳定、字段齐全）、`actionItems` 为空。
 2. mock decider 输出缺口且 flag 为 false ⇒ 结论与行动项照常，缺口仅作建议字段。
 3. 缺口格式非法 ⇒ 该条丢弃并记 `parseErrors`，决策本身不受影响；超过 10 条 ⇒ 截断并记一笔。
-4. 无缺口时 `information_gaps` 为 `[]`，既有行为与测试全绿（exact-key 测试按新字段数更新）。
+4. 无缺口时 `informationGaps` 为 `[]`，既有行为与测试全绿（exact-key 测试按新字段数更新）。
 5. host 闭环演示：gap job → 补料 → 新 job completed 且新结果 gaps 为空；原 job 的缺口记录可查。
 
 ## 待决策（对齐后动手实现）

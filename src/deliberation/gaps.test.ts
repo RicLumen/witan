@@ -104,6 +104,24 @@ describe('parseDecision information gaps', () => {
     expect(errors).toEqual([]);
   });
 
+  it('drops entries missing why_needed (required, not optional)', () => {
+    const errors: string[] = [];
+    const parsed = parseDecision({
+      ...base,
+      information_gaps: [
+        { question: '预算多少？' },
+        { question: 'QPS 上限？', why_needed: '  ' },
+        { question: '好的缺口', why_needed: '需要它' },
+      ],
+    }, errors);
+    expect(parsed.valid).toBe(true);
+    expect(parsed.informationGaps).toHaveLength(1);
+    expect(parsed.informationGaps[0]).toEqual({ id: 'gap-1', question: '好的缺口', why_needed: '需要它' });
+    expect(parsed.gapErrors).toHaveLength(2);
+    expect(parsed.gapErrors[0]).toMatch(/why_needed: expected non-empty string/);
+    expect(errors).toEqual([]);
+  });
+
   it('caps at 10 gaps and rejects a non-boolean flag', () => {
     const errors: string[] = [];
     const parsed = parseDecision({
