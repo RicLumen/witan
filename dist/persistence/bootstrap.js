@@ -11,7 +11,7 @@ import { ensureStateDir, tightenFileMode } from './durable-fs.js';
 import { HandoffLog, readCommittedLog } from './handoff-log.js';
 import { PersistenceHealth } from './health.js';
 import { StateLock, resolveStateDir } from './state-dir.js';
-import { FileJobStore, FileQuotaStore } from './stores.js';
+import { FileCheckpointStore, FileJobStore, FileQuotaStore } from './stores.js';
 export function openDurableState(onDiagnostic = () => { }) {
     const dir = resolveStateDir();
     ensureStateDir(dir);
@@ -20,14 +20,16 @@ export function openDurableState(onDiagnostic = () => { }) {
         const health = new PersistenceHealth('durable');
         const quotaStore = new FileQuotaStore(join(dir, 'quota.json'), health);
         const jobStore = new FileJobStore(join(dir, 'jobs.json'), health);
+        const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'), health);
         // P2-5: tighten pre-existing state files before serving; a file we
         // did not create may carry loose permissions.
-        for (const f of ['quota.json', 'jobs.json', 'handoffs.jsonl'])
+        for (const f of ['quota.json', 'jobs.json', 'checkpoints.json', 'handoffs.jsonl'])
             tightenFileMode(join(dir, f));
-        // Validate everything before serving: quota + jobs parse/version,
-        // then the full semantic replay of the handoff history.
+        // Validate everything before serving: quota + jobs + checkpoints
+        // parse/version, then the full semantic replay of the handoff history.
         quotaStore.load();
         jobStore.load();
+        checkpointStore.load();
         const handoffPath = join(dir, 'handoffs.jsonl');
         // P2-2: the complete history (framing AND semantics) is validated
         // read-only BEFORE HandoffLog.open truncates a torn tail — a
@@ -36,7 +38,7 @@ export function openDurableState(onDiagnostic = () => { }) {
         HandoffStore.fromEvents(readCommittedLog(handoffPath).events);
         const { log, committed } = HandoffLog.open(handoffPath, onDiagnostic);
         HandoffStore.fromEvents(committed.events);
-        return { dir, health, lock, quotaStore, jobStore, handoffLog: log, handoffEvents: committed.events };
+        return { dir, health, lock, quotaStore, jobStore, checkpointStore, handoffLog: log, handoffEvents: committed.events };
     }
     catch (err) {
         lock.release();

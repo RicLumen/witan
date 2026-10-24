@@ -1,4 +1,5 @@
 import { readFileIfExists, writeFileAtomicSync } from './durable-fs.js';
+import { validateCheckpoint } from '../deliberation/checkpoint.js';
 export const SCHEMA_VERSION = 1;
 function isPlainObject(v) {
     return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -58,6 +59,48 @@ export class FileJobStore {
         catch (err) {
             throw this.health ? this.health.fail('jobs save', err) : err;
         }
+    }
+}
+// ----------------------------------------------------------- checkpoints
+export class FileCheckpointStore {
+    path;
+    health;
+    constructor(path, health) {
+        this.path = path;
+        this.health = health;
+    }
+    /** Load all checkpoints (one per job, latest only) in file order. Throws on corruption/version. */
+    load() {
+        const text = readFileIfExists(this.path);
+        if (text === undefined)
+            return [];
+        const parsed = parseVersioned(text, 'checkpoints.json');
+        if (!Array.isArray(parsed.checkpoints)) {
+            throw new Error('checkpoints.json: corrupt state file ("checkpoints" is not an array); refusing to start from empty state');
+        }
+        return parsed.checkpoints.map((raw, i) => {
+            try {
+                return validateCheckpoint(raw);
+            }
+            catch (err) {
+                throw new Error(`checkpoints.json: corrupt state file (checkpoints[${i}]: ${err.message}); refusing to start from empty state`);
+            }
+        });
+    }
+    /** Persist the full checkpoint set (one entry per job). */
+    save(checkpoints) {
+        this.health?.assertWritable('checkpoints save');
+        try {
+            writeFileAtomicSync(this.path, JSON.stringify({ schema_version: SCHEMA_VERSION, checkpoints }));
+        }
+        catch (err) {
+            throw this.health ? this.health.fail('checkpoints save', err) : err;
+        }
+    }
+    /** Delete one job's checkpoint (no-op when absent). Persists the trimmed set. */
+    delete(jobId) {
+        const kept = this.load().filter((c) => c.job_id !== jobId);
+        this.save(kept);
     }
 }
 export function emptyQuotaSnapshot() {

@@ -43,17 +43,30 @@ export class JobManager {
     controllers = new Map();
     tasks = new Map();
     jobStore;
+    checkpointStore;
     health;
     constructor(getConfig, opts = {}) {
         this.getConfig = getConfig;
         this.ledger = opts.ledger ?? new QuotaLedger();
         this.jobStore = opts.jobStore;
+        this.checkpointStore = opts.checkpointStore;
         this.health = opts.health;
         if (this.jobStore) {
             // Restore terminal jobs (array order = insertion order, which is
             // also the eviction tie-break). Running jobs are never persisted:
             // after a restart they honestly do not exist.
             const restored = this.jobStore.load().filter((j) => TERMINAL.has(j.status));
+            // Item 4: reconcile checkpoints against the FULL loaded terminal
+            // set BEFORE any trim — a checkpoint whose job is terminal must
+            // never survive to resurrect it. Corrupt checkpoints fail
+            // startup, like corrupt jobs/quota (never serve from empty state).
+            if (this.checkpointStore) {
+                const terminalIds = new Set(restored.map((j) => j.id));
+                const checkpoints = this.checkpointStore.load();
+                if (checkpoints.some((c) => terminalIds.has(c.job_id))) {
+                    this.checkpointStore.save(checkpoints.filter((c) => !terminalIds.has(c.job_id)));
+                }
+            }
             for (const job of restored.slice(-MAX_FINISHED_JOBS))
                 this.jobs.set(job.id, job);
         }
@@ -81,6 +94,30 @@ export class JobManager {
         catch {
             // Already recorded by health.fail inside the store.
         }
+    }
+    /**
+     * Item 4: like persistFinished, but reports whether the save was
+     * confirmed. A disabled writer or a failed save is NOT a success —
+     * the caller must not delete checkpoints on an unconfirmed save.
+     */
+    persistFinishedConfirmed() {
+        if (!this.jobStore || this.writesDisabled)
+            return false;
+        const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
+        try {
+            this.jobStore.save(finished);
+            return true;
+        }
+        catch {
+            return false; // Already recorded by health.fail inside the store.
+        }
+    }
+    /** Oldest terminal jobs beyond the cap, in eviction order (memory only). */
+    evictionCandidates() {
+        const finished = [...this.jobs.values()]
+            .filter((j) => TERMINAL.has(j.status))
+            .sort((a, b) => (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt));
+        return finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS));
     }
     /** Permanently stop this manager (and its quota ledger) from writing. */
     disableWrites() {
@@ -284,12 +321,22 @@ export class JobManager {
                 ...config.deliberation,
                 max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
             };
+            const checkpointStore = this.checkpointStore;
             const result = await deliberate(topic, config, {
                 onEvent: push,
                 // Shared ledger: rpm/rpd enforced across jobs (R02).
                 scheduler,
                 signal,
                 onEffortDiagnostics,
+                // Item 4 slice 1: boundary checkpoints (sync writes; a sink
+                // failure fails the run per fail-stop discipline). Volatile
+                // mode has no checkpoint store and never checkpoints.
+                checkpointJobId: checkpointStore ? job.id : undefined,
+                onCheckpoint: checkpointStore ? (cp) => {
+                    job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
+                    const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
+                    checkpointStore.save([...kept, cp]);
+                } : undefined,
             });
             throwIfAborted(signal);
             clearTimeout(budgetTimer);
@@ -308,12 +355,43 @@ export class JobManager {
             push(`failed: ${job.error}`);
         }
         finally {
-            this.evictFinished();
+            // Item 4 settlement order (P1-4): (1) evict only jobs whose
+            // checkpoints are confirmed deleted — a checkpoint must never
+            // outlive its job's durable terminal record, or a later eviction
+            // could leave a stale checkpoint to resurrect a terminal job;
+            // (2) clear this job's checkpoint summary and save the terminal
+            // set with confirmation; (3) only then delete this job's
+            // checkpoint. A delete failure here is covered by startup
+            // reconciliation (the job stays in the durable terminal set).
             // P1-1: settlement + persistence share one boundary, inside the
             // task and before provider-scope teardown. By the time the outer
             // promise settles, the terminal snapshot is already durable.
-            if (TERMINAL.has(job.status))
-                this.persistFinished();
+            if (this.checkpointStore) {
+                for (const candidate of this.evictionCandidates()) {
+                    try {
+                        this.checkpointStore.delete(candidate.id);
+                        this.jobs.delete(candidate.id);
+                    }
+                    catch {
+                        // Retain the candidate: its checkpoint still exists, so it
+                        // must stay in the durable set.
+                    }
+                }
+            }
+            else {
+                this.evictFinished();
+            }
+            if (TERMINAL.has(job.status)) {
+                job.checkpoint = undefined;
+                if (this.persistFinishedConfirmed() && this.checkpointStore) {
+                    try {
+                        this.checkpointStore.delete(job.id);
+                    }
+                    catch {
+                        // Startup reconciliation deletes it (job is terminal on disk).
+                    }
+                }
+            }
         }
     }
 }

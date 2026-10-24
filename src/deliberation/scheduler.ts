@@ -190,6 +190,15 @@ export class QuotaLedger {
 
 export interface SchedulerOptions extends RetryOptions {
   quotaGroups?: Record<string, string>;
+  /**
+   * Resume seed (spec: checkpoint-resume): the checkpoint's calls_made.
+   * Initializes totalCalls so the call budget continues across resume
+   * instead of resetting. The seed itself triggers no charge, and a
+   * seed equal to the cap still permits restoring saved outputs —
+   * only new attempts are budget-refused. Must be an integer within
+   * [0, maxTotalCalls].
+   */
+  initialCallsMade?: number;
 }
 
 export class QuotaScheduler {
@@ -200,7 +209,15 @@ export class QuotaScheduler {
     private readonly maxTotalCalls: number = 200,
     private readonly ledger: QuotaLedger = new QuotaLedger(),
     private readonly options: SchedulerOptions = {}
-  ) {}
+  ) {
+    const seed = options.initialCallsMade;
+    if (seed !== undefined) {
+      if (!Number.isInteger(seed) || seed < 0 || seed > maxTotalCalls) {
+        throw new Error(`QuotaScheduler: initialCallsMade must be an integer within [0, ${maxTotalCalls}]`);
+      }
+      this.totalCalls = seed;
+    }
+  }
 
   async schedule<T>(participant: string, quota: QuotaConfig | undefined, fn: () => Promise<T>, signal = currentSignal(this.options.signal)): Promise<T> {
     const groups = this.options.quotaGroups;

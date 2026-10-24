@@ -234,7 +234,7 @@ program
             health = state.health;
             lock = state.lock;
             const ledger = new QuotaLedger({ persistence: state.quotaStore, health });
-            manager = new JobManager(() => loadConfig(configPath), { jobStore: state.jobStore, health, ledger });
+            manager = new JobManager(() => loadConfig(configPath), { jobStore: state.jobStore, checkpointStore: state.checkpointStore, health, ledger });
             handoffStore = HandoffStore.fromEvents(state.handoffEvents, {
                 health,
                 appendEvent: (ev) => state.handoffLog.append(ev),
