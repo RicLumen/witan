@@ -542,7 +542,10 @@ describe('v2 phase-6 confirm deadline vs caller abort (item 4 slice 3, review ro
       const base = m.chat.bind(m);
       m.chat = async (messages, systemPrompt) => {
         const text = messages.map((x) => x.content).join('\n');
-        if (text.includes('[witan-v2:phase-6-confirm]')) return new Promise<string>(() => {});
+        if (text.includes('[witan-v2:phase-6-confirm]')) {
+          m.calls.push({ messages, systemPrompt });
+          return new Promise<string>(() => {});
+        }
         return base(messages, systemPrompt);
       };
     }
@@ -554,7 +557,16 @@ describe('v2 phase-6 confirm deadline vs caller abort (item 4 slice 3, review ro
     });
     // Resolved, not thrown: deadline is not abort. All confirms absent
     // means no unanimous confirmation (deadlock/partial/blocked), never
-    // an abort error.
+    // an abort error. And the run genuinely reached confirm: confirms
+    // were called, timed out (deadline entries), and phase6 exists —
+    // a pre-confirm exit with one of these statuses would not satisfy
+    // these assertions.
+    const confirmCalls = Object.values(mocks).flatMap((m) =>
+      m.calls.filter((c) => c.messages.map((x) => x.content).join('\n').includes('[witan-v2:phase-6-confirm]')),
+    );
+    expect(confirmCalls.length).toBeGreaterThanOrEqual(3);
+    expect(result.phases.some((p) => p.phase === 'phase6')).toBe(true);
+    expect(result.parseErrors.some((e) => e.includes('timed out after 1000ms'))).toBe(true);
     expect(['partial', 'blocked', 'deadlock']).toContain(result.status);
   }, 120000);
 });

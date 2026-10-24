@@ -559,3 +559,75 @@ describe('review-round-2 fixes (item 4 slice 3)', () => {
     }
   }, 30000);
 });
+
+describe('review-round-3 fixes (item 4 slice 3)', () => {
+  function fakeRunningJob(
+    manager: JobManager,
+    id: string,
+    holder?: { current: import('../deliberation/checkpoint.js').PendingStage | undefined },
+  ): void {
+    const job: Job = { id, status: 'running', startedAt: new Date().toISOString(), progress: [] };
+    manager['jobs'].set(id, job);
+    manager['controllers'].set(id, new AbortController());
+    manager['tasks'].set(id, new Promise(() => {}));
+    if (holder) manager['pendingHolders'].set(id, holder);
+  }
+
+  it('a flush that throws a throwing-Proxy still aborts and reports unknown error', async () => {
+    const cp = await captureV1Checkpoint('witan-flush-proxy');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const throwingStores = {
+      ...stores,
+      checkpointStore: {
+        ...stores.checkpointStore,
+        save: () => {
+          // instanceof itself throws on this value (getPrototypeOf trap).
+          throw new Proxy({}, { getPrototypeOf() { throw new Error('prototype boom'); } });
+        },
+      },
+    };
+    const manager = new JobManager(v1Config, throwingStores);
+    try {
+      fakeRunningJob(manager, 'witan-flush-proxy', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      const controller = manager['controllers'].get('witan-flush-proxy')!;
+      await expect(manager.shutdown(50)).rejects.toThrow(/unknown error/);
+      expect(controller.signal.aborted).toBe(true);
+    } finally {
+      await manager.shutdown().catch(() => {});
+    }
+  }, 30000);
+
+  it('resume seeds the call budget from the flushed checkpoint, end to end', async () => {
+    // Stored checkpoint with calls_made edited to 199: the resumed run
+    // may dispatch exactly one more call under the 200 cap. If resume
+    // ignored the seed (started at 0), the result total would be small.
+    const cp = await captureV1Checkpoint('witan-budget-seed');
+    const stores = memStores();
+    stores.checkpointStore.save([{ ...cp, calls_made: 199 }]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      const resumed = manager.resume({ job_id: 'witan-budget-seed' });
+      await waitTerminal(resumed);
+      expect(['completed', 'partial', 'blocked']).toContain(resumed.status);
+      expect(resumed.result?.callsMade).toBe(200);
+    } finally {
+      await manager.shutdown();
+    }
+    // Control: natural seed → small total.
+    const cp2 = await captureV1Checkpoint('witan-budget-seed-ctl');
+    const stores2 = memStores();
+    stores2.checkpointStore.save([cp2]);
+    const manager2 = new JobManager(v1Config, stores2);
+    try {
+      const resumed2 = manager2.resume({ job_id: 'witan-budget-seed-ctl' });
+      await waitTerminal(resumed2);
+      expect(['completed', 'partial', 'blocked']).toContain(resumed2.status);
+      expect(resumed2.result?.callsMade).toBeLessThan(50);
+    } finally {
+      await manager2.shutdown();
+    }
+  }, 60000);
+});

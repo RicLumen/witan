@@ -680,5 +680,18 @@ describe('v2 phase-2 pending consumption, review-round-2 fixes', () => {
       expect(events[i].prev).toBe(events[i - 1].hash);
     }
     expect(resumed.audit.chain_head).toBe(events[events.length - 1].hash);
+    // Shape (review round 3): restored ballots' OUTCOME events are
+    // re-recorded by phase-2 processing, but restored calls add no
+    // ATTEMPT events (restore skips meteredCall); only the fresh
+    // ballot attempts. The log is continuous but not a replay of the
+    // paused run's interrupted phase — boundary semantics, same as a
+    // crash mid-phase (full replayability is the deferred R-19).
+    const ofKind = (kind: string, pred: (data: Record<string, unknown>) => boolean) =>
+      events.filter((e) => e.kind === kind && pred(e.data));
+    expect(ofKind('valid_ballot', (d) => d.voter === 'alice').length).toBeGreaterThanOrEqual(1);
+    expect(ofKind('valid_ballot', (d) => d.voter === 'bob').length).toBeGreaterThanOrEqual(1);
+    expect(ofKind('attempt_start', (d) => d.what === 'phase2:alice')).toHaveLength(0);
+    expect(ofKind('attempt_start', (d) => d.what === 'phase2:bob')).toHaveLength(0);
+    expect(ofKind('attempt_start', (d) => d.what === 'phase2:carol').length).toBeGreaterThanOrEqual(1);
   }, 30000);
 });

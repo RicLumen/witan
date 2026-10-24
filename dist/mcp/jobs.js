@@ -214,15 +214,25 @@ export class JobManager {
                 this.flushPauseCheckpoint(job);
             }
             catch (err) {
-                // Item 4 slice 3 fix (astra round 2 P2): normalizing the error
-                // must never throw itself — `(err as Error).message` throws a
-                // TypeError when the store throws null/undefined, re-breaking
-                // the shutdown this collection exists to protect.
-                const message = err instanceof Error
-                    ? err.message
-                    : typeof err === 'string' && err
-                        ? err
-                        : 'unknown error';
+                // Item 4 slice 3 fix (astra round 2 P2, hardened round 3):
+                // normalizing the error must never throw itself — `(err as
+                // Error).message` throws on null/undefined, and even
+                // `instanceof Error` can throw on a Proxy with a throwing
+                // getPrototypeOf trap (or a throwing message getter). The
+                // normalization therefore gets its own try/catch: no thrown
+                // value, however adversarial, may escape this branch and skip
+                // the controller aborts below.
+                let message;
+                try {
+                    message = err instanceof Error
+                        ? err.message
+                        : typeof err === 'string' && err
+                            ? err
+                            : 'unknown error';
+                }
+                catch {
+                    message = 'unknown error';
+                }
                 flushErrors.push({ job: job.id, message });
             }
         }
