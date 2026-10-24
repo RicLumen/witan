@@ -1,0 +1,137 @@
+/**
+ * 调优运行器：对同一任务集跑“轮数 × 思考强度”网格。
+ * 每次运行 = 一次 deliberate()（v1），其余配置固定；运行间隔离
+ * （独立调度器与 provider 实例）。单任务失败记为该格点的一次失败，
+ * 不中断整网。
+ */
+import { deliberate } from '../deliberation/protocol.js';
+import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import type { AIProvider } from '../providers/types.js';
+import { checkTask } from './checker.js';
+import { meteredProvider, meteredTokens, type MeteredCall } from './metering.js';
+import { buildObservations } from './report.js';
+import type { TuningCell, TuningGrid, TuningReport, TuningTask, TuningTaskRow } from './types.js';
+
+export interface TuningRunnerOptions {
+  tasks: TuningTask[];
+  grid: TuningGrid;
+  baseConfig: WitanConfig;
+  createProvider: (id: string, cfg: ParticipantConfig) => AIProvider;
+  corpusVersion: string;
+  witanVersion?: string;
+}
+
+/** 校验任务集：id 唯一、mustContain 非空；否则 fail-fast。 */
+export function validateTasks(tasks: TuningTask[]): void {
+  const seen = new Set<string>();
+  const bad: string[] = [];
+  for (const task of tasks) {
+    if (seen.has(task.id)) bad.push(`${task.id} (duplicate id)`);
+    seen.add(task.id);
+    if (task.mustContain.length === 0) bad.push(`${task.id} (empty mustContain)`);
+  }
+  if (bad.length) throw new Error(`invalid tuning tasks: ${bad.join(', ')}`);
+}
+
+function cellConfig(base: WitanConfig, maxRounds: number, effort: string | undefined): WitanConfig {
+  const config = JSON.parse(JSON.stringify(base)) as WitanConfig;
+  config.deliberation = { ...(config.deliberation ?? {}), max_rounds: maxRounds };
+  for (const participant of Object.values(config.participants)) {
+    if (effort === undefined) delete participant.reasoning_effort;
+    else participant.reasoning_effort = effort;
+  }
+  return config;
+}
+
+function decisionTextOf(result: Awaited<ReturnType<typeof deliberate>>): string {
+  const actions = result.actionItems.map((a) => `${a.title}\n${a.detail}`).join('\n');
+  return `${result.decision.conclusion}\n${actions}`;
+}
+
+export async function runTuningGrid(options: TuningRunnerOptions): Promise<TuningReport> {
+  const { tasks, grid, baseConfig, createProvider, corpusVersion } = options;
+  validateTasks(tasks);
+  const roster = [...baseConfig.roles.deliberators];
+  const models: Record<string, string> = {};
+  for (const [id, cfg] of Object.entries(baseConfig.participants)) {
+    models[id] = cfg.model ?? '(default)';
+  }
+  const cells: TuningCell[] = [];
+  for (const maxRounds of grid.maxRounds) {
+    for (const effort of grid.efforts) {
+      const rows: TuningTaskRow[] = [];
+      for (const task of tasks) {
+        const calls: MeteredCall[] = [];
+        const config = cellConfig(baseConfig, maxRounds, effort);
+        const started = Date.now();
+        let row: TuningTaskRow;
+        try {
+          const result = await deliberate(task.topic, config, {
+            createProvider: (id, cfg) => meteredProvider(createProvider(id, cfg), calls),
+          });
+          const outcome = checkTask(decisionTextOf(result), task);
+          row = {
+            taskId: task.id,
+            correct: outcome.correct,
+            matched: outcome.matched,
+            missed: outcome.missed,
+            forbiddenHit: outcome.forbiddenHit,
+            status: result.status,
+            callsMade: result.callsMade,
+            estimatedTokens: meteredTokens(calls),
+            wallMs: Date.now() - started,
+            verificationPassed: result.verification.status === 'passed',
+            parseErrorCount: result.parseErrors.length,
+            actionItemsEmpty: result.actionItems.length === 0,
+          };
+        } catch (err) {
+          // 单任务失败不中断整网：记为失败行（accuracy 计 0）。
+          row = {
+            taskId: task.id,
+            correct: false,
+            matched: [],
+            missed: [...task.mustContain],
+            forbiddenHit: [],
+            status: 'error',
+            callsMade: 0,
+            estimatedTokens: meteredTokens(calls),
+            wallMs: Date.now() - started,
+            verificationPassed: false,
+            parseErrorCount: 1,
+            actionItemsEmpty: true,
+          };
+          void err;
+        }
+        rows.push(row);
+      }
+      const n = rows.length;
+      const mean = (xs: number[]) => (n === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / n);
+      cells.push({
+        maxRounds,
+        effort,
+        taskCount: n,
+        accuracy: n === 0 ? 0 : rows.filter((r) => r.correct).length / n,
+        verificationPassedRate: mean(rows.map((r) => (r.verificationPassed ? 1 : 0))),
+        parseErrorRate: mean(rows.map((r) => (r.parseErrorCount > 0 ? 1 : 0))),
+        blockedRate: mean(rows.map((r) => (r.status === 'blocked' || r.status === 'error' ? 1 : 0))),
+        actionItemsEmptyRate: mean(rows.map((r) => (r.actionItemsEmpty ? 1 : 0))),
+        meanCallsMade: mean(rows.map((r) => r.callsMade)),
+        totalCallsMade: rows.reduce((a, r) => a + r.callsMade, 0),
+        meanEstimatedTokens: mean(rows.map((r) => r.estimatedTokens)),
+        totalEstimatedTokens: rows.reduce((a, r) => a + r.estimatedTokens, 0),
+        meanWallMs: mean(rows.map((r) => r.wallMs)),
+        rows,
+      });
+    }
+  }
+  return {
+    generatedAt: new Date().toISOString(),
+    corpusVersion,
+    witanVersion: options.witanVersion ?? 'dev',
+    grid,
+    roster,
+    models,
+    cells,
+    observations: buildObservations(cells),
+  };
+}
