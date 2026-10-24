@@ -43,6 +43,10 @@ export class JobManager {
     writesDisabled = false;
     controllers = new Map();
     tasks = new Map();
+    /** Item 4 slice 3: set by shutdown(); runs that observe the abort take the pause path, never the failed path. */
+    pausing = false;
+    /** Item 4 slice 3: in-flight pending per running job (v1 only; v2 has no holder yet). Registered before the engine call, dropped in run()'s finally. */
+    pendingHolders = new Map();
     jobStore;
     checkpointStore;
     health;
@@ -140,10 +144,49 @@ export class JobManager {
      * never overwrite the lock successor's snapshot. Resolves (never
      * rejects on timeout) once no further disk write is possible.
      */
+    /**
+     * Item 4 slice 3: attach a job's in-flight pending to its latest stored
+     * boundary checkpoint and re-save it. No stored checkpoint or no
+     * pending ⇒ no-op (the boundary checkpoint already on disk is the
+     * recovery point). Guarded by the shutdown write-disable flag: after
+     * a timed-out shutdown, the older boundary still stands. updated_at
+     * is bumped because this IS a new write of the record.
+     */
+    flushPauseCheckpoint(job) {
+        if (!this.checkpointStore || this.writesDisabled)
+            return;
+        const stored = this.checkpointStore.load().find((c) => c.job_id === job.id);
+        if (!stored)
+            return;
+        const pending = this.pendingHolders.get(job.id)?.current;
+        if (!pending)
+            return;
+        const kept = this.checkpointStore.load().filter((c) => c.job_id !== job.id);
+        this.checkpointStore.save([...kept, { ...stored, pending, updated_at: new Date().toISOString() }]);
+    }
     shutdown(timeoutMs = 5000) {
         this.closing = true;
+        // Item 4 slice 3 (pause semantics, working decision): running jobs
+        // are paused, not failed. This whole sequence runs synchronously
+        // before the first await, so no engine emission can interleave
+        // between the flush and the abort: each live job's latest boundary
+        // checkpoint is flushed with its in-flight pending (v1 holder; v2
+        // has no holder yet, so the boundary checkpoint stands as the
+        // recovery point). Jobs deliberately STAY in the map: a job that
+        // completes normally despite the abort still settles terminal and
+        // persists its result; deleting it first would lose the result and
+        // let settlement delete the flushed checkpoint. Runs that observe
+        // the abort take the pause path in their catch (no failed marking,
+        // no terminal settlement), and after the process exits the restart
+        // sees only the flushed checkpoint (running jobs are never
+        // persisted). A job with no checkpoint yet simply has no recovery
+        // point (same as a crash before preflight).
+        this.pausing = true;
+        for (const job of [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status))) {
+            this.flushPauseCheckpoint(job);
+        }
         for (const controller of this.controllers.values())
-            controller.abort(new Error('Server is shutting down'));
+            controller.abort(new Error('Server is shutting down; job paused for resume'));
         return this.shutdownTask ??= new Promise((resolve) => {
             const timer = setTimeout(() => {
                 this.disableWrites();
@@ -366,12 +409,18 @@ export class JobManager {
                 max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
             };
             const checkpointStore = this.checkpointStore;
+            // Item 4 slice 3: the holder exposes this run's in-flight pending
+            // so shutdown() can flush it (pause semantics). Registered before
+            // the call, dropped in the finally below.
+            const pendingHolder = { current: undefined };
+            this.pendingHolders.set(job.id, pendingHolder);
             const result = await deliberate(topic, config, {
                 onEvent: push,
                 // Shared ledger: rpm/rpd enforced across jobs (R02).
                 scheduler,
                 signal,
                 onEffortDiagnostics,
+                pendingHolder,
                 // Item 4 slice 1: boundary checkpoints (sync writes; a sink
                 // failure fails the run per fail-stop discipline). Volatile
                 // mode has no checkpoint store and never checkpoints.
@@ -398,12 +447,22 @@ export class JobManager {
         }
         catch (err) {
             clearTimeout(budgetTimer);
-            job.status = 'failed';
-            job.finishedAt = new Date().toISOString();
-            job.error = err.message?.slice(0, 500) ?? 'unknown error';
-            push(`failed: ${job.error}`);
+            // Pause path: shutdown() already flushed this job's checkpoint.
+            // Never mark it failed, never settle it as terminal — the finally
+            // below sees a non-terminal status and skips terminal settlement
+            // (eviction of other jobs still runs).
+            if (this.pausing && signal.aborted) {
+                push('paused for resume');
+            }
+            else {
+                job.status = 'failed';
+                job.finishedAt = new Date().toISOString();
+                job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                push(`failed: ${job.error}`);
+            }
         }
         finally {
+            this.pendingHolders.delete(job.id);
             this.settleJob(job);
         }
     }
@@ -549,8 +608,10 @@ export class JobManager {
             }
             // v1 resume: frozen max_rounds from the checkpoint governs; the
             // current config's deliberation.max_rounds is NOT overridden.
-            // pendingHolder is fresh (slice 3 vertical 2 stores it for the
-            // shutdown-pause flush); the engine only observes through it.
+            // The holder is registered like a fresh run's, so a shutdown
+            // during the resumed run pauses it the same way.
+            const pendingHolder = { current: undefined };
+            this.pendingHolders.set(job.id, pendingHolder);
             const result = await deliberate(cp.topic, config, {
                 onEvent: push,
                 scheduler,
@@ -559,7 +620,7 @@ export class JobManager {
                 resumeFrom: cp,
                 checkpointJobId: job.id,
                 onCheckpoint,
-                pendingHolder: { current: undefined },
+                pendingHolder,
             });
             throwIfAborted(signal);
             clearTimeout(budgetTimer);
@@ -571,12 +632,20 @@ export class JobManager {
         }
         catch (err) {
             clearTimeout(budgetTimer);
-            job.status = 'failed';
-            job.finishedAt = new Date().toISOString();
-            job.error = err.message?.slice(0, 500) ?? 'unknown error';
-            push(`failed: ${job.error}`);
+            // Pause path (same contract as run()'s catch): shutdown() already
+            // flushed this job's checkpoint; never mark it failed.
+            if (this.pausing && signal.aborted) {
+                push('paused for resume');
+            }
+            else {
+                job.status = 'failed';
+                job.finishedAt = new Date().toISOString();
+                job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                push(`failed: ${job.error}`);
+            }
         }
         finally {
+            this.pendingHolders.delete(job.id);
             this.settleJob(job);
         }
     }

@@ -11,7 +11,7 @@
  * the FileCheckpointStore path), never hand-built fixtures.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { JobManager } from './jobs.js';
+import { JobManager, type Job } from './jobs.js';
 import { deliberate } from '../deliberation/protocol.js';
 import { deliberateV2 } from '../consensus/protocol.js';
 import { MockProvider } from '../providers/mock.js';
@@ -209,4 +209,90 @@ describe('resume_deliberation + checkpointed view (item 4 slice 3)', () => {
       await manager.shutdown();
     }
   }, 30000);
+});
+
+describe('shutdown pause (item 4 slice 3)', () => {
+  /** A live job mid-phase, without depending on real engine timing. */
+  function fakeRunningJob(
+    manager: JobManager,
+    id: string,
+    holder?: { current: import('../deliberation/checkpoint.js').PendingStage | undefined },
+  ): void {
+    const job: Job = { id, status: 'running', startedAt: new Date().toISOString(), progress: [] };
+    manager['jobs'].set(id, job);
+    manager['controllers'].set(id, new AbortController());
+    manager['tasks'].set(id, new Promise(() => {}));
+    if (holder) manager['pendingHolders'].set(id, holder);
+  }
+
+  it('flushes pending into the boundary checkpoint and never fails the job', async () => {
+    const cp = await captureV1Checkpoint('witan-pause-1');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      fakeRunningJob(manager, 'witan-pause-1', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      await manager.shutdown(50);
+      // Not failed, no terminal record persisted...
+      expect(manager.get('witan-pause-1')?.status).toBe('running');
+      expect(stores.jobStore.load()).toEqual([]);
+      // ...and the stored checkpoint now carries the pending.
+      const stored = stores._getCps().find((c) => c.job_id === 'witan-pause-1')!;
+      expect(stored.phase).toBe('round:1');
+      expect(stored.pending).toEqual({
+        phase: 'round:2',
+        responses: { alice: { ok: true, text: 'alice round2' } },
+      });
+      expect(stored.updated_at).not.toBe(cp.updated_at);
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+
+  it('leaves a boundary checkpoint untouched when nothing is in flight', async () => {
+    const cp = await captureV1Checkpoint('witan-pause-2');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      fakeRunningJob(manager, 'witan-pause-2');
+      await manager.shutdown(50);
+      const stored = stores._getCps().find((c) => c.job_id === 'witan-pause-2')!;
+      expect(stored.pending).toBeUndefined();
+      expect(stored.updated_at).toBe(cp.updated_at);
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+
+  it('a paused job shows checkpointed after restart and resumes to terminal', async () => {
+    const cp = await captureV1Checkpoint('witan-pause-3');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      fakeRunningJob(manager, 'witan-pause-3', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      await manager.shutdown(50);
+      // Simulate restart: a fresh manager over the same stores.
+      const manager2 = new JobManager(v1Config, stores);
+      try {
+        expect(manager2.get('witan-pause-3')).toBeUndefined();
+        const view = manager2.checkpointedView('witan-pause-3');
+        expect(view?.status).toBe('checkpointed');
+        expect(view?.phase).toBe('round:1');
+        const resumed = manager2.resume({ job_id: 'witan-pause-3' });
+        await waitTerminal(resumed);
+        expect(['completed', 'partial', 'blocked']).toContain(resumed.status);
+        expect(stores._getCps().some((c) => c.job_id === 'witan-pause-3')).toBe(false);
+      } finally {
+        await manager2.shutdown();
+      }
+    } finally {
+      await manager.shutdown();
+    }
+  }, 60000);
 });

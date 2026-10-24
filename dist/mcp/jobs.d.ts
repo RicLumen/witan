@@ -83,6 +83,10 @@ export declare class JobManager {
     private writesDisabled;
     private readonly controllers;
     private readonly tasks;
+    /** Item 4 slice 3: set by shutdown(); runs that observe the abort take the pause path, never the failed path. */
+    private pausing;
+    /** Item 4 slice 3: in-flight pending per running job (v1 only; v2 has no holder yet). Registered before the engine call, dropped in run()'s finally. */
+    private readonly pendingHolders;
     private readonly jobStore?;
     private readonly checkpointStore?;
     private readonly health?;
@@ -117,6 +121,15 @@ export declare class JobManager {
      * never overwrite the lock successor's snapshot. Resolves (never
      * rejects on timeout) once no further disk write is possible.
      */
+    /**
+     * Item 4 slice 3: attach a job's in-flight pending to its latest stored
+     * boundary checkpoint and re-save it. No stored checkpoint or no
+     * pending ⇒ no-op (the boundary checkpoint already on disk is the
+     * recovery point). Guarded by the shutdown write-disable flag: after
+     * a timed-out shutdown, the older boundary still stands. updated_at
+     * is bumped because this IS a new write of the record.
+     */
+    private flushPauseCheckpoint;
     shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
     static validateArgs(raw: unknown): DeliberateArgs;
