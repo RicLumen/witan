@@ -2,6 +2,7 @@ import { createProvider, getEffortDiagnostic, resolveParticipants } from '../pro
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
+import { abortError, currentSignal } from '../utils/cancellation.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
@@ -679,9 +680,66 @@ export async function deliberateV2(topic, config, opts = {}) {
             admission: restored ? { ...restored.admission } : null,
             startedAt,
         };
-        const call = (cls, providerId, provider, prompt, what, extra = {}) => meteredCall(ctx, cls, providerId, provider, prompt, what, {
-            scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
-        });
+        // Item 4 slice 3: graceful-pause pending (v1 pattern, phase-keyed).
+        // The holder's current pending is replaced at each phase start and
+        // filled as that phase's calls settle; a resumed run restores
+        // recorded calls verbatim (no charge, no new attempt, no audit
+        // record) and re-issues only the absent ones. Restored failures stay
+        // failures: a settled null is a settled outcome, not a retry ticket.
+        // `what` keys are phase-prefixed by construction, so a stale pending
+        // can never match a later phase's calls even if the phase gate below
+        // were skipped.
+        const resumePending = resume?.pending;
+        /**
+         * Item 4 slice 3 fix (astra round 1 P1): phase-2 ballot keys whose
+         * restored response must NOT be reused because the frozen label map
+         * is missing or invalid. Restoring ranks under a fresh shuffle
+         * would silently re-target them; suppressing re-issues fresh.
+         */
+        const suppressedRestores = new Set();
+        let pendingPhase = '';
+        const setPhasePending = (phase) => {
+            // Tracked unconditionally: restore gating is engine state (which
+            // phase is executing), not holder state — a holder-less caller
+            // (direct deliberateV2) must still restore, it just cannot pause.
+            pendingPhase = phase;
+            if (!opts.pendingHolder)
+                return;
+            const restored = resumePending?.phase === phase ? resumePending : undefined;
+            opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+        };
+        const recordPending = (what, resp) => {
+            const cur = opts.pendingHolder?.current;
+            if (cur && cur.phase === pendingPhase) {
+                cur.responses = { ...(cur.responses ?? {}), [what]: resp };
+            }
+        };
+        const call = async (cls, providerId, provider, prompt, what, extra = {}) => {
+            const restored = resumePending?.phase === pendingPhase && !suppressedRestores.has(what)
+                ? resumePending.responses?.[what]
+                : undefined;
+            if (restored) {
+                return restored.ok ? (restored.text ?? null) : null;
+            }
+            const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
+                scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
+            });
+            // Caller abort stops the run (v1 rule): meteredCall absorbs an
+            // abort as a per-call null, but a cancelled run must NOT degrade
+            // through the remaining phases into a blocked result — that would
+            // terminal-settle (and delete) the very pause checkpoint shutdown
+            // just flushed. Throw so the outer catch rethrows (below) and the
+            // caller (JobManager) pause-marks instead of settling.
+            if (currentSignal()?.aborted)
+                throw abortError(currentSignal());
+            // Record settled outcomes only: an abort-cancelled call is NOT a
+            // settled failure — it must be re-issued on resume. (Unreachable
+            // after the throw above, kept as defense in depth.)
+            if (!currentSignal()?.aborted) {
+                recordPending(what, text !== null ? { ok: true, text } : { ok: false, error: 'provider call failed' });
+            }
+            return text;
+        };
         // ---- Cross-phase products (restored or built by their phase) ----
         // Definite-assignment is honest here, not a shortcut: the validator
         // guarantees each completed phase's products, and the phase guards
@@ -1143,6 +1201,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             };
             // ---- Phase 1：独立发言 ----
             if (!completed('phase1')) {
+                setPhasePending('phase1');
                 emit('phase 1/6: independent proposals (blind)');
                 const p1 = await Promise.all(deliberators.map(async ({ id, provider }) => {
                     const text = await call('phase1', id, provider, PHASE1_PROMPT(topic), `phase1:${id}`);
@@ -1195,17 +1254,67 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 2：摘要盲投 ----
             if (!completed('phase2')) {
+                setPhasePending('phase2');
                 emit('phase 2/6: blind ballot on summaries');
+                // Item 4 slice 3: the anonymized label mapping is per-voter
+                // randomness that ballot interpretation depends on. A resumed run
+                // must reuse the paused run's maps (for every voter, restored or
+                // not — all ballots of one run are interpreted under one map set),
+                // or re-shuffling would silently re-target restored voters' ranked
+                // labels. Maps are computed once here and frozen into the holder,
+                // so a second pause during the resumed phase 2 keeps them. Fresh
+                // prompts are byte-identical to before: labels are assigned in
+                // LABELS order over the shuffled ids, and materials iterate in
+                // label order, which is the same sequence as the old code.
+                const labelMaps = new Map();
+                for (const p of proposals) {
+                    const key = `phase2:${p.author}`;
+                    const reused = resumePending?.phase === 'phase2' ? resumePending.labelMaps?.[p.author] : undefined;
+                    const restoredResp = resumePending?.phase === 'phase2' ? resumePending.responses?.[key] : undefined;
+                    const mapping = new Map();
+                    // A frozen map is usable only if it covers exactly the current
+                    // proposal set, bijectively. Anything else (missing, truncated,
+                    // or pointing at unknown proposals) cannot interpret a saved
+                    // ballot: suppress the restore and re-issue fresh under a new
+                    // shuffle instead of silently re-targeting the saved ranks.
+                    // (Proposals are restored from the checkpoint, so the current
+                    // set IS the paused run's set; the check is exact, not fuzzy.)
+                    const pids = new Set(proposals.map((x) => x.proposal_id));
+                    const vals = reused ? Object.values(reused) : [];
+                    const validMap = reused !== undefined
+                        && vals.length === pids.size
+                        && vals.every((v) => pids.has(v))
+                        && new Set(vals).size === vals.length;
+                    if (validMap) {
+                        for (const [label, pid] of Object.entries(reused))
+                            mapping.set(label, pid);
+                    }
+                    else {
+                        if (restoredResp) {
+                            suppressedRestores.add(key);
+                            // Drop the seeded copy from the holder too, or a second
+                            // pause would re-flush the saved text paired with this run's
+                            // fresh map — the same mismatch, one pause later.
+                            const cur = opts.pendingHolder?.current;
+                            if (cur && cur.phase === 'phase2' && cur.responses?.[key] !== undefined) {
+                                delete cur.responses[key];
+                            }
+                        }
+                        const others = shuffled(proposals.map((x) => x.proposal_id));
+                        others.forEach((pid, i) => mapping.set(LABELS[i], pid));
+                    }
+                    labelMaps.set(p.author, mapping);
+                }
+                if (opts.pendingHolder?.current?.phase === 'phase2') {
+                    opts.pendingHolder.current.labelMaps = Object.fromEntries([...labelMaps.entries()].map(([voter, m]) => [voter, Object.fromEntries(m)]));
+                }
                 const ballotResults = await Promise.all(proposals.map(async (p) => {
-                    // 每人独立的匿名标签映射（含自己；prompt 禁止自投）
-                    const others = shuffled(proposals.map((x) => x.proposal_id));
-                    const labelToProposal = new Map();
-                    others.forEach((pid, i) => labelToProposal.set(LABELS[i], pid));
+                    const labelToProposal = labelMaps.get(p.author);
                     const ownLabel = [...labelToProposal.entries()].find(([, pid]) => pid === p.proposal_id)[0];
-                    const materials = others.map((pid) => {
+                    const materials = [...labelToProposal.entries()].map(([label, pid]) => {
                         const env = proposalById.get(pid);
                         return {
-                            label: [...labelToProposal.entries()].find(([, v]) => v === pid)[0],
+                            label,
                             summary: env.data.summary,
                             keyRisks: env.data.key_risks.map((r) => `${r.text} (${r.severity})`).join('; ') || '无',
                             appliesWhen: env.data.applies_when || '未声明',
@@ -1312,6 +1421,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 3：去重合并 ----
             if (!completed('phase3')) {
+                setPhasePending('phase3');
                 emit('phase 3/6: dedup & merge');
                 const embedding = opts.embedding ?? new NullEmbeddingProvider();
                 const embSpec = embedding.describe();
@@ -1578,6 +1688,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 4：定向精修 ----
             if (!completed('phase4')) {
+                setPhasePending('phase4');
                 emit(`phase 4/6: refine ${directions.length} direction(s)`);
                 refined = new Map();
                 directionBlocked = new Set();
@@ -1834,6 +1945,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 5：收敛判定 ----
             if (!completed('phase5')) {
+                setPhasePending('phase5');
                 emit('phase 5/6: convergence');
                 mergedIds = new Set();
                 for (const d of directions)
@@ -2063,6 +2175,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 6：最终确认 ----
             if (!completed('phase6')) {
+                setPhasePending('phase6');
                 emit('phase 6/6: final confirmation');
                 const selectedDir = dirById.get(selectedDirectionId);
                 const authorSet = selectedDir.authorSet;
@@ -2407,6 +2520,12 @@ export async function deliberateV2(topic, config, opts = {}) {
             });
         }
         catch (err) {
+            // A cancelled run is not a result: rethrow so the caller sees the
+            // abort (JobManager pause-marks) instead of a blocked settlement
+            // that would delete the pause checkpoint. No terminal audit event:
+            // the run is paused, not terminal.
+            if (currentSignal()?.aborted)
+                throw err;
             if (err instanceof BudgetExceeded) {
                 audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
                 // 注意：此时可能零调用（准入失败）—— frozenE 可能为空，属正常

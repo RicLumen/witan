@@ -355,9 +355,13 @@ describe('job persistence (acceptance 1, 6, 7)', () => {
       await manager.shutdown(50);
       expect(existsSync(path)).toBe(false);
       // The old task settles late (its provider call finally returns).
+      // Item 4 slice 3: a shutdown-aborted run pauses instead of failing —
+      // it never reaches a terminal state, so wait for the pause marker.
       release();
-      const finished = await waitTerminal(manager, started.id);
-      expect(['completed', 'failed', 'partial', 'blocked']).toContain(finished.status);
+      await vi.waitFor(() => {
+        if (!manager.get(started.id)?.progress.includes('paused for resume')) throw new Error('not paused yet');
+      }, { timeout: 5000, interval: 10 });
+      expect(manager.get(started.id)?.status).toBe('running');
       // P1-2: the late settlement must not have written anything.
       expect(existsSync(path)).toBe(false);
       expect(health.mode).toBe('durable'); // no failed write was even attempted
@@ -1477,11 +1481,14 @@ describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', 
       await ready; // task is hanging in round 1 before shutdown is called
       await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
       release();
-      const finished = await waitTerminal(manager, started.id);
-      expect(finished.status).toBe('failed'); // aborted by shutdown
+      // Item 4 slice 3: the aborted run pauses instead of failing.
+      await vi.waitFor(() => {
+        if (!manager.get(started.id)?.progress.includes('paused for resume')) throw new Error('not paused yet');
+      }, { timeout: 5000, interval: 10 });
+      expect(manager.get(started.id)?.status).toBe('running');
       // Nothing was written after the timeout: jobs file untouched,
       // the eviction candidate's checkpoint still present, and the
-      // failed job's preflight checkpoint (written while enabled) stays
+      // paused job's preflight checkpoint (written while enabled) stays
       // because its settlement delete is gated too.
       expect(new FileJobStore(path).load().map((j) => j.id)).toHaveLength(101);
       expect(checkpointStore.load().map((c) => c.job_id)).toContain('j1');
@@ -1520,8 +1527,12 @@ describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', 
       await enteredGate; // task is hanging in summarize; round:2 already checkpointed
       await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
       release();
-      const finished = await waitTerminal(manager, started.id);
-      expect(finished.status).toBe('failed'); // aborted by shutdown at the verify stage
+      // Item 4 slice 3: the aborted run pauses at the verify stage
+      // instead of failing.
+      await vi.waitFor(() => {
+        if (!manager.get(started.id)?.progress.includes('paused for resume')) throw new Error('not paused yet');
+      }, { timeout: 5000, interval: 10 });
+      expect(manager.get(started.id)?.status).toBe('running');
       // The sink saw the post-shutdown summarize checkpoint and dropped
       // it: the store keeps one checkpoint per job (latest only), so the
       // on-disk entry stays at the last pre-disable boundary (round:2)

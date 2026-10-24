@@ -1,8 +1,8 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
-last_verified_at: 2026-10-24
+last_verified_at: 2026-10-25
 applies_to: main
 ---
 
@@ -153,6 +153,8 @@ interface PendingStage {
 
 1. **已完成阶段绝不重跑**：断点 state 原样装回引擎，下一阶段从断点 phase 的下一个边界开始。已完成阶段的模型输出、票面、stages、parseErrors 逐字保留。
 2. **阶段内重发规则**：续跑进入一个阶段时，该阶段内断点 pending 中已有的调用输出保留（轮次 responses 的成功与真实失败、单调用 result 的成功与失败都算已结算），只对缺失的调用发新请求（v1 轮次：pending 中没有的 deliberator；v2 阶段：缺失的 ballot/proposal）。重发调用的输入复用 pending.views（轮次开始时一次算好的匿名视图），不重新随机打乱——R02 只保证同轮调用相互独立，不保证重发请求相同，视图冻结才是输入一致的依据。无 pending 的崩溃续跑：当前阶段全部调用重发（阶段内输出已丢，无可保留）。
+
+   **v2 pending 消费（切片 3）**：v2 引擎的 `call` 包装按阶段前缀的 `what` 键恢复已结算调用（成功文本与失败 null 都算已结算，不重发、不扣账、不记新审计事件），缺失的才发新请求；恢复门控只看当前执行阶段（`pendingPhase`，与 holder 有无无关——无 holder 的直接调用方也能恢复，只是不能暂停）。phase 2 的匿名标签映射与轮次视图同理冻结：阶段开始时一次算好每位投票者的 label→proposal 映射、存入 pending 的 `labelMaps`，续跑复用（重洗会把已恢复选票的 ranked 标签指到错的提案上）；映射缺失或阶段不匹配的陈旧 pending（如 phase6 组装尾巴期间暂停）按形状校验通过、消费时安全忽略，不拒绝整个断点。被 caller abort 取消的调用永不记入 pending（取消 ≠ 失败），且 abort 会抛错中断 run——见「关闭路径的行为变更」。
 3. **quota 不重收（区分恢复与重发）**：已完成调用在 v0.4 纪律下早已记账（quota.json durable）。恢复已保存输出时**不调 scheduler、不产生新调用、不扣账**；重发丢失输出是新尝试，**正常走 scheduler 扣账**。`callsMade` 是报告口径：续跑时新 scheduler 以 `SchedulerOptions.initialCallsMade`（断点 `calls_made`，校验非负整数及预算边界）初始化 `totalCalls`、`reservations` 清零、复用共享 ledger，种子本身不触发 charge（200 次预算跨恢复延续）；种子等于上限时仍可恢复已有输出，仅新尝试被预算拒绝。**口径声明**：「200 次跨恢复」限制的是种子报告口径；崩溃前未进断点的尝试不在种子内，实际总尝试可能超 200——真总尝试上限需逐 job 耐久尝试计数，另立项。**如实声明的例外**：崩溃时在途调用（已扣账、输出已丢）重发时会在账本级再扣一次——quota 账本按账户/日期聚合、无调用标识，无法事后对冲；「不重收」承诺覆盖恢复的输出，不覆盖在途调用的账本级重复扣账。
 4. **审计只追加**：续跑产生的新审计事件序号接在断点前缀之后；前缀事件（v2）不重写、不重排、不删除。断点恢复时先校验前缀摘要，不匹配 ⇒ 拒绝续跑并报错（不以损坏断点续跑）。
 5. **配置冻结**：续跑用断点的 `frozen_roster`：请求配置与成员资格用冻结值，**仅凭据读取当前来源**。用户改了配置后，旧断点仍按冻结 roster 续跑；如需新配置，正确动作是新开审议，不是续跑。
@@ -166,11 +168,11 @@ interface PendingStage {
 - 新 MCP 工具 `resume_deliberation`：参数 `{ job_id }`；校验：断点存在、摘要匹配、协议版本支持、**该 job 无运行中任务**（同一断点并发执行必须拒绝；拒绝须在首个异步操作前占用该 job，且包含仍在执行的 `timeout` 态）；成功后该 job 回到 running，后续 `deliberation_status` 照常轮询。断点不存在 / 已终态 / 摘要不匹配 / 已有运行任务 ⇒ 明确报错（不静默新开审议——新开与续跑是两种动作，绝不混淆）。
 - CLI：首版不加 `witan resume`（MCP 先行；CLI 续跑为后续切片，由用户定优先级）。
 
-### 关闭路径的行为变更（需用户拍板的唯一决策）
+### 关闭路径的行为变更（已采纳，切片 3 落地）
 
-现状：`JobManager.shutdown()` abort 全部控制器 → 进行中 job 在阶段边界失败（failed）。本项提议改为：**shutdown 时正在跑的 job 先暂停**——把最新断点（含内存 pending）刷盘，job 以 checkpointed 派生视图存在（内存中移除，`Job.status` 不赋值），server 退出；重启后 host 可 `resume_deliberation` 续跑。
+`JobManager.shutdown()` 不再让进行中 job 失败：**shutdown 时正在跑的 job 先暂停**——把最新断点（含内存 pending）刷盘，job 以 checkpointed 派生视图存在（`Job.status` 不新增 `paused` 值），server 退出；重启后 host 可 `resume_deliberation` 续跑。这是行为变更：原来「关闭 = 进行中 job 失败」变成「关闭 = 进行中 job 可续跑」。
 
-这是对关闭语义的**行为变更**，不是纯新增：原来「关闭 = 进行中 job 失败」变成「关闭 = 进行中 job 可续跑」。提议采纳（否则断点只覆盖崩溃路径，收益减半），但需用户明确拍板；若不采纳，退回「shutdown 仍失败、断点只用于崩溃恢复」的保守口径。
+实现要点（切片 3）：暂停刷盘在首个 await 前同步完成（closing → pausing → 逐 job 刷盘 → abort 控制器）；job 故意留在内存 map 里不删除——恰好此时自然跑完的任务仍能在原对象上终态结算（删 map 会丢结果并让结算删掉刚刷的断点）；run 的 catch 在 pausing + signal aborted 时记 `paused for resume` 而非失败；停写态（shutdown 超时）下刷盘与结算写盘均被 sink 门禁拦下，旧边界仍是合法恢复点。v2 的 abort 语义与 v1 对齐：caller abort 时 `call` 包装抛错、外层 catch 对 abort 直接重抛——被取消的 run 不是一个结果，绝不劣化成 blocked 终态结算并删掉暂停断点。
 
 ### 失效与清理
 
@@ -183,7 +185,7 @@ interface PendingStage {
 
 1. **断点存储 + v1 引擎重进**：`checkpoints.json` 存储（含原子替换、版本门、摘要校验）+ v1 引擎的断点写入点与重进路径 + 阶段内重发规则 + 单元/集成测试（kill -9 模拟、阶段内重发、quota 不重收）。
 2. **v2 引擎重进 + 审计前缀**：v2 六阶段的断点写入点、审计前缀摘要与追加规则、frozen 名单与映射的恢复。
-3. **接口与收尾**：`resume_deliberation` 工具、`deliberation_status` 的 checkpointed 视图、关闭路径暂停行为（以拍板为准）、文档（本 spec 状态改 implemented、ROADMAP 第 4 项标注、CLI/MCP 指南）与验收。
+3. **接口与收尾**：`resume_deliberation` 工具、`deliberation_status` 的 checkpointed 视图、关闭路径暂停行为、v2 pending 消费、文档（本 spec 状态改 implemented、ROADMAP 第 4 项标注、CLI/MCP 指南）与验收。
 
 ## 验收标准
 
@@ -192,11 +194,11 @@ interface PendingStage {
 3. **审计前缀**：v2 断点续跑后，审计事件序列 = 前缀（逐字）+ 续跑新事件；前缀事件无重写、无重排；前缀摘要不匹配时续跑被拒。
 4. **配置冻结**：断点后改 config.yaml（换 deliberator 的 model/prompt/quota）→ 续跑仍用冻结 roster 完成，不读新配置的请求字段，仅凭据读当前来源；删除旧 deliberator id → 续跑明确失败（不静默换人）。
 5. **终态优先与失效**：job 终态后断点已删；伪造/损坏断点（摘要不匹配、版本过高）续跑被拒且不断点不被自动删除。
-6. **关闭路径**：按拍板口径——若采纳暂停语义：graceful shutdown 后 job 为 checkpointed、可续跑；若保守口径：shutdown 后 job 仍失败，断点仅用于崩溃恢复。
+6. **关闭路径**：已采纳暂停语义——graceful shutdown 后 job 为 checkpointed、可续跑（切片 3 落地，见「关闭路径的行为变更」）。
 7. **全量门禁**：既有测试全绿（576 基线不回退）；新增测试用真实临时目录跑文件实现，不以 mock 文件系统冒充；断点写延迟实测（阶段边界写 vs 审议分钟级耗时）记录在实现 PR 中。
 
 ## 待决策（对齐后动手实现）
 
-- [ ] 关闭路径：shutdown 暂停（推荐）vs shutdown 仍失败（保守）。
+- [x] 关闭路径：已采纳 shutdown 暂停（切片 3 落地）。
 - [ ] CLI `witan resume` 是否与 MCP 同批，还是后续切片。
-- [ ] v2 断点 state 的精确字段集（以实现期对照 `Ctx` 类型冻结为准，本 spec 只定类别）。
+- [x] v2 断点 state 的精确字段集：切片 2 实现期对照 `Ctx` 类型冻结（见 `validateV2CheckpointState`）。

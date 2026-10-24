@@ -530,3 +530,48 @@ describe('v2 阶段边界续跑', () => {
     expect(final.day_counts['group:g-new']).toBeUndefined();
   }, 120000);
 });
+
+describe('v2 phase-6 confirm deadline vs caller abort (item 4 slice 3, review round 2)', () => {
+  it('confirm deadline is a settled absence: the run resolves, never throws', async () => {
+    // Golden mocks reach phase 6 unanimously; here every confirm hangs
+    // forever, so the confirm window must turn each one into a settled
+    // absence (null) — the deadline path — not into an abort throw.
+    // (Contrast: the pending.test.ts abort test throws on caller abort.)
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      const base = m.chat.bind(m);
+      m.chat = async (messages, systemPrompt) => {
+        const text = messages.map((x) => x.content).join('\n');
+        if (text.includes('[witan-v2:phase-6-confirm]')) {
+          m.calls.push({ messages, systemPrompt });
+          return new Promise<string>(() => {});
+        }
+        return base(messages, systemPrompt);
+      };
+    }
+    const config = e2eConfig();
+    config.consensus_v2 = { K_select: 1, confirm_window_ms: 1000 };
+    const result = await deliberateV2(TOPIC, config, {
+      createProvider: (id) => mocks[id],
+      checkpointJobId: 'confirm-deadline',
+    });
+    // Resolved, not thrown: deadline is not abort. All confirms absent
+    // means no unanimous confirmation (deadlock/partial/blocked), never
+    // an abort error. And the run genuinely reached confirm: confirms
+    // were called, timed out (deadline entries), and phase6 exists —
+    // a pre-confirm exit with one of these statuses would not satisfy
+    // these assertions.
+    const confirmCalls = Object.values(mocks).flatMap((m) =>
+      m.calls.filter((c) => c.messages.map((x) => x.content).join('\n').includes('[witan-v2:phase-6-confirm]')),
+    );
+    expect(confirmCalls.length).toBeGreaterThanOrEqual(3);
+    expect(result.phases.some((p) => p.phase === 'phase6')).toBe(true);
+    expect(result.parseErrors.some((e) => e.includes('timed out after 1000ms'))).toBe(true);
+    // Per-voter binding, not just a substring somewhere: each voter's
+    // first-round confirm timed out (deadline recorded per call key).
+    for (const voter of ['alice', 'bob', 'carol']) {
+      expect(result.parseErrors.some((e) => e.includes(`phase6:${voter}:r1: timed out after 1000ms`))).toBe(true);
+    }
+    expect(['partial', 'blocked', 'deadlock']).toContain(result.status);
+  }, 120000);
+});

@@ -126,6 +126,18 @@ function validatePending(v) {
         }
         pending.views = views;
     }
+    if (v.labelMaps !== undefined) {
+        if (!isObj(v.labelMaps))
+            fail('pending.labelMaps must be an object');
+        const labelMaps = {};
+        for (const [voter, map] of Object.entries(v.labelMaps)) {
+            if (!isObj(map) || Object.values(map).some((pid) => typeof pid !== 'string')) {
+                fail(`pending.labelMaps[${voter}] must be an object of label → proposal_id strings`);
+            }
+            labelMaps[voter] = map;
+        }
+        pending.labelMaps = labelMaps;
+    }
     if (v.result !== undefined) {
         if (!isObj(v.result) || typeof v.result.ok !== 'boolean')
             fail('pending.result.ok must be a boolean');
@@ -954,13 +966,11 @@ export function validateCheckpoint(v) {
     }
     // v2: state shape + mandatory audit prefix digest.
     validateV2CheckpointState(v.state, base.phase);
-    // Slice 2 consumes boundary checkpoints only: a v2 checkpoint
-    // carrying pending (graceful-pause output, slice 3's scope) must not
-    // be silently resumed as a boundary checkpoint — its settled
-    // in-phase outputs would be dropped and the phase fully re-run.
-    // Refuse now; slice 3 lifts this once pending consumption lands.
-    if (pending !== undefined)
-        fail('v2 pending is not consumable by this build (graceful-pause resume arrives in slice 3)');
+    // Item 4 slice 3: v2 pending is consumable now (graceful-pause resume).
+    // Shape is validated by validatePending above; the engine consumes it
+    // phase-gated (only the in-flight phase's calls restore), so a stale
+    // pending (e.g. a pause during the phase6 assembly tail) is safely
+    // ignored rather than rejected.
     if (!isObj(v.audit_digest))
         fail('v2 audit_digest is required');
     if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {
@@ -978,6 +988,7 @@ export function validateCheckpoint(v) {
             summarizer: v.roles.summarizer !== undefined ? reqString(v.roles.summarizer, 'roles.summarizer') : undefined,
             verifier: v.roles.verifier !== undefined ? reqString(v.roles.verifier, 'roles.verifier') : undefined,
         },
+        pending,
         audit_digest: v.audit_digest,
         runtime_metadata,
     };

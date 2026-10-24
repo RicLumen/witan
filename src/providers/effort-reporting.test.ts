@@ -555,14 +555,15 @@ describe('config → generation integration (acceptance §9)', () => {
       if (!frozen) throw new Error('unreachable: snapshot loop exited without a snapshot');
       expect(frozen.map((d) => d.participant)).toEqual(['alice', 'bob', 'carol', 'dave', 'eve']);
       expect(frozen[0]).toMatchObject({ requested: 'xhigh', effective: 'xhigh', state: 'ok' });
-      // Fail the job AFTER preparation: the manager's shutdown abort
-      // is observed by the v1 protocol at its phase boundaries, so the
-      // run throws with the snapshot already frozen on the job. The
-      // terminal 'failed' record must carry it to disk and back.
-      await manager.shutdown();
+      // Fail the job AFTER preparation: abort this job's own controller
+      // (not a shutdown — item 4 slice 3 pauses shutdown-aborted runs
+      // instead of failing them). The run throws with the snapshot
+      // already frozen on the job. The terminal 'failed' record must
+      // carry it to disk and back.
+      manager['controllers'].get(started.id)?.abort(new Error('job aborted (injected)'));
       const finished = await waitTerminal(manager, started.id, 15000);
       expect(finished.status).toBe('failed');
-      expect(finished.error).toMatch(/shutting down/);
+      expect(finished.error).toMatch(/aborted/);
       expect(finished.runtime_metadata).toEqual(frozen);
       const raw = JSON.parse(readFileSync(path, 'utf8')) as { jobs: Record<string, unknown>[] };
       expect(raw.jobs.find((j) => j.id === started.id)?.runtime_metadata).toEqual(frozen);

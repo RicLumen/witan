@@ -142,7 +142,8 @@ describe('R03 shutdown cancels business work and all managed trees', () => {
     const pending = manager.shutdown();
     expect(() => manager.start({ question: 'later' })).toThrow(/shutting down/);
     await pending;
-    expect(job.status).toBe('failed'); expect(job.error).toMatch(/shutting down/);
+    // Item 4 slice 3: a shutdown-aborted run pauses instead of failing.
+    expect(job.status).toBe('running'); expect(job.progress).toContain('paused for resume');
   });
 });
 

@@ -79,6 +79,15 @@ export interface PendingStage {
         ok: false;
         error: string;
     };
+    /**
+     * v2 phase 2 only: per-voter anonymized label mapping (voter →
+     * label → proposal_id), frozen once at phase start. Ballot
+     * interpretation depends on it, so a resumed run must reuse the
+     * paused run's maps for restored voters — re-shuffling would
+     * silently re-target their ranked labels (v1's frozen-views rule,
+     * same problem). Absent = no phase-2 mapping frozen yet.
+     */
+    labelMaps?: Record<string, Record<string, string>>;
 }
 /** v1 engine state at a completed phase boundary. */
 export interface V1CheckpointState {
