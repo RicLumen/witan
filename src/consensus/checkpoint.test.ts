@@ -9,6 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import { validateCheckpoint, V2_CALL_CLASSES } from '../deliberation/checkpoint.js';
 import { CALL_CLASSES } from './metering.js';
+import { materialHash } from './host.js';
 
 const HEX64 = 'a'.repeat(64);
 const HEX64B = 'b'.repeat(64);
@@ -27,11 +28,21 @@ const proposalData = (direction: string) => ({
   summary: `${direction}摘要。`,
 });
 
+const riskRec = (id: string, origin: string, text: string) => ({
+  source_risk_id: id,
+  risk_key: '0123456789abcdef',
+  text,
+  severity: 'major',
+  status: 'open',
+  origin,
+});
+
 const proposal = (id: string, author: string, direction: string) => ({
   proposal_id: id,
   author,
   data: proposalData(direction),
-  risks: [],
+  // 与全局 risks 表同一值（fresh 局里是同一对象；fixture 用等值副本）。
+  risks: [riskRec(`r-${id}-1`, id, id === 'p-01' ? '缓存穿透' : '队列堆积')],
 });
 
 const frozenC2 = () => ({
@@ -76,6 +87,18 @@ const direction = (id: string, member: string, author: string) => ({
 
 const action = (id: string) => ({ id, text: `行动 ${id}`, owner: 'executor', risk_refs: [] });
 
+const dissentD02 = () => ({
+  direction_id: 'd-02',
+  strongest_argument_ref: 'ev:p-02:1',
+  rejected_because: 'top1 低于胜选方向。',
+});
+
+const dissentD01 = () => ({
+  direction_id: 'd-01',
+  strongest_argument_ref: 'ev:p-01:1',
+  rejected_because: '与胜选方向重复。',
+});
+
 /** 累积产物：phase 参数决定装到哪一层（phase1..phase6 全量合法）。 */
 const stateFor = (phase: string): Record<string, unknown> => {
   const phases = ['phase1', 'phase2', 'phase3', 'phase4', 'phase5', 'phase6']
@@ -94,7 +117,7 @@ const stateFor = (phase: string): Record<string, unknown> => {
     calls: { phase1: 2 },
     tokens: { consumed: 100, bound: 200 },
     usage: [],
-    risks: [],
+    risks: [riskRec('r-p-01-1', 'p-01', '缓存穿透'), riskRec('r-p-02-1', 'p-02', '队列堆积')],
     pendingRisks: [],
     finalGaps: [],
     finalGapsBlock: false,
@@ -127,22 +150,25 @@ const stateFor = (phase: string): Record<string, unknown> => {
     viable: ['d-01'],
   });
   if (phase === 'phase4') return s;
+  // d-02 的 top1（1）≥ 0.7 × 胜选方向 top1（1），属 required dissent，
+  // 故合法 fixture 必须带 d-02 的异议；哈希必须重算，不能写假值。
+  const snapshot = {
+    version: 1,
+    selected_direction_id: 'd-01',
+    conclusion: '缓存优先',
+    action_items: [action('a-01')],
+    key_constraints: { goal: '降低系统 P99 延迟', constraints: ['不丢失数据'], numeric_conditions: ['TTL=60s'] },
+    risks: [],
+    dissent: [dissentD02()],
+  };
   Object.assign(s, {
     selectedDirectionId: 'd-01',
     decisionRationale: '缓存方向 top1 且无阻断风险。',
     finalPkg: { conclusion: '缓存优先', actions: [action('a-01')], confidence: 'high' },
-    dissentItems: [],
+    dissentItems: [dissentD02()],
     mergedIds: [],
-    snapshot: {
-      version: 1,
-      selected_direction_id: 'd-01',
-      conclusion: '缓存优先',
-      action_items: [action('a-01')],
-      key_constraints: { goal: '降低系统 P99 延迟', constraints: ['不丢失数据'], numeric_conditions: ['TTL=60s'] },
-      risks: [],
-      dissent: [],
-    },
-    material_hash: `sha256:${HEX64B}`,
+    snapshot,
+    material_hash: materialHash(1, snapshot),
     materialVersion: 1,
   });
   if (phase === 'phase5') return s;
@@ -289,5 +315,97 @@ describe('v2 断点校验', () => {
 
   it('调用类表与 metering 导出一致（防本地复制漂移）', () => {
     expect([...V2_CALL_CLASSES].sort()).toEqual([...CALL_CLASSES].sort());
+  });
+});
+
+describe('v2 断点校验（第 2 轮：评审 findings 回归）', () => {
+  it('P1-1：finalPkg 行动被改、快照与哈希原样，拒绝', () => {
+    const s = stateFor('phase5');
+    (s.finalPkg as { actions: { text: string }[] }).actions[0].text = '被篡改的行动';
+    expect(() => validateCheckpoint(envelope('phase5', s))).toThrow(/snapshot.action_items must equal finalPkg.actions/);
+  });
+
+  it('P1-1：snapshot 行动被改，哈希对不上，拒绝', () => {
+    const s = stateFor('phase5');
+    (s.snapshot as { action_items: { text: string }[] }).action_items[0].text = '被篡改的行动';
+    expect(() => validateCheckpoint(envelope('phase5', s))).toThrow(/material_hash must equal/);
+  });
+
+  it('P1-1：material_hash 被换成另一合法格式哈希，拒绝', () => {
+    const s = stateFor('phase5');
+    s.material_hash = `sha256:${'c'.repeat(64)}`;
+    expect(() => validateCheckpoint(envelope('phase5', s))).toThrow(/material_hash must equal/);
+  });
+
+  it('P1-1：dissentItems 与 snapshot.dissent 不一致，拒绝', () => {
+    const s = stateFor('phase5');
+    s.dissentItems = [dissentD01()];
+    expect(() => validateCheckpoint(envelope('phase5', s))).toThrow(/snapshot.dissent must equal dissentItems/);
+  });
+
+  it('P1-2：accepts 为空却称 unanimous，拒绝', () => {
+    const s = stateFor('phase6');
+    s.accepts = [];
+    s.finalA = 0;
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/recomputed consensus level/);
+  });
+
+  it('P1-2：phase6 缺 final_validation，拒绝', () => {
+    const s = stateFor('phase6');
+    s.phases = (s.phases as { phase: string }[]).filter((p) => p.phase !== 'final_validation');
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/must end with final_validation/);
+  });
+
+  it('P1-2：accepts 重复，拒绝', () => {
+    const s = stateFor('phase6');
+    s.accepts = ['alice', 'alice'];
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/accepts must be unique/);
+  });
+
+  it('P1-2：authorized 为 refuse 却带 phase6 断点，拒绝', () => {
+    const s = stateFor('phase6');
+    s.authorized = 'refuse';
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/must be null or "authorize"/);
+  });
+
+  it('P1-2：无独立支持却称 supermajority，拒绝', () => {
+    const s = stateFor('phase6');
+    // d-01 的作者是 alice；仅 alice accept 即无独立支持。
+    s.accepts = ['alice'];
+    s.finalA = 1;
+    s.level = 'supermajority';
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/recomputed consensus level/);
+  });
+
+  it('P2-3：phase1 断点夹带 directions，拒绝', () => {
+    const s = stateFor('phase1');
+    (s as Record<string, unknown>).directions = [];
+    expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/must not appear before phase "phase3"/);
+  });
+
+  it('P2-3：phase1 断点夹带 confirmRound，拒绝', () => {
+    const s = stateFor('phase1');
+    (s as Record<string, unknown>).confirmRound = 1;
+    expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/must not appear before phase "phase6"/);
+  });
+
+  it('P2-4：全局 risks 被清空、proposal 风险残留，拒绝', () => {
+    const s = stateFor('phase1');
+    s.risks = [];
+    expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/has no matching global risk record/);
+  });
+
+  it('P2-4：全局 risks 出现重复 id，拒绝', () => {
+    const s = stateFor('phase1');
+    const risks = s.risks as unknown[];
+    risks.push(risks[0]);
+    expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/duplicate source_risk_id/);
+  });
+
+  it('P2-4：proposal 风险内容与全局记录不一致，拒绝', () => {
+    const s = stateFor('phase1');
+    const proposals = s.proposals as { risks: { text: string }[] }[];
+    proposals[0].risks[0].text = '被篡改的风险文本';
+    expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/differs from its global risk record/);
   });
 });

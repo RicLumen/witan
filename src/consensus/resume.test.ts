@@ -106,6 +106,13 @@ const confirmAcceptReply = () =>
     '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [] }),
   });
 
+/** 确认时报告一个新风险：进 pendingRisks，不进快照（R-15）。 */
+const confirmAcceptWithRiskReply = () =>
+  scripted({
+    '[witan-v2:phase-6-confirm]': () =>
+      json({ vote: 'accept', risk_refs: [], new_risks: [{ text: '确认中发现的新风险', severity: 'major' }] }),
+  });
+
 function combine(...fns: ((i: number, m: ChatMessage[]) => string)[]) {
   return (i: number, m: ChatMessage[]) => {
     for (const fn of fns) {
@@ -271,6 +278,93 @@ describe('v2 阶段边界续跑', () => {
     expect(ev.prev).toBe(phase6.audit_digest!.tail);
     expect(result.audit.chain_head).toBe(ev.hash);
   }, 60000);
+
+  it('从 phase6 续跑：非空 pendingRisks 在 tail 并入（不改快照哈希）', async () => {
+    // golden 变体：确认轮每人报告一个新风险 → phase6 断点 pendingRisks 非空。
+    const riskMocks = makeMocks();
+    for (const id of ['alice', 'bob', 'carol']) {
+      riskMocks[id] = new MockProvider(id, {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => phase1[id as 'alice' | 'bob' | 'carol'] }),
+          ballotReply(
+            id === 'alice' ? 'SUMMARY-A' : id === 'bob' ? 'SUMMARY-B' : 'SUMMARY-C',
+            id === 'alice' ? 'SUMMARY-B' : 'SUMMARY-A',
+            id === 'alice' ? 'SUMMARY-C' : id === 'bob' ? 'SUMMARY-C' : 'SUMMARY-B',
+          ),
+          advocateReply('r-p-01-1'),
+          criticPassReply(),
+          confirmAcceptWithRiskReply()
+        ),
+      });
+    }
+    let riskCp: Checkpoint | undefined;
+    let riskGolden: Awaited<ReturnType<typeof deliberateV2>> | undefined;
+    riskGolden = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => riskMocks[id],
+      checkpointJobId: 'risk-golden',
+      onCheckpoint: (cp) => { if (cp.phase === 'phase6') riskCp = roundTrip(cp); },
+    });
+    expect(riskGolden.status).toBe('completed');
+    expect(riskCp).toBeDefined();
+    const pending = (riskCp!.state as unknown as { pendingRisks: { source_risk_id: string }[] }).pendingRisks;
+    expect(pending.length).toBeGreaterThan(0);
+
+    const mocks = makeMocks();
+    const result = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: riskCp!,
+      checkpointJobId: 'risk-golden',
+    });
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed' || riskGolden.status !== 'completed') throw new Error('Expected completed results');
+    // 快照未被并入改写：哈希与 golden 一致。
+    expect(result.material_hash).toBe(riskGolden.material_hash);
+    // tail 先把每条 pending 风险记为附注，再写 terminal。
+    const kinds = result.audit.events.map((e) => e.kind);
+    expect(kinds).toEqual([...pending.map(() => 'risk_retained_as_note'), 'terminal']);
+    const noted = result.audit.events.slice(0, pending.length)
+      .map((e) => (e.data as { risk_id: string }).risk_id);
+    expect(noted).toEqual(pending.map((p) => p.source_risk_id));
+  }, 120000);
+
+  it('降级 roster 续跑：冻结人数（3）小于配置人数（4）仍能完成', async () => {
+    // 评审 checklist 的疑问：fresh 的 N0 取配置人数，续跑取冻结人数，
+    // 降级时二者不同是否误拒？剩余阶段的调用量只随冻结 roster 伸缩
+    // （方向数 ≤ 冻结提案数、确认数 ≤ 冻结选民数），故冻结 N0 恰好
+    // 是正确上界；本用例以实证确认。
+    const degradedConfig = e2eConfig();
+    degradedConfig.participants.dave = { transport: 'mock' };
+    degradedConfig.roles.deliberators = ['alice', 'bob', 'carol', 'dave'];
+    // 4 人配置的准入上界（T_upper）超默认 205000 预算，与降级无关，
+    // 故放宽本用例的预算；冻结 c2 会把该值带进断点。
+    degradedConfig.consensus_v2 = { K_select: 1, confirm_window_ms: 5000, budget_cap_tokens: 400000 };
+    const goldenMocks = makeMocks();
+    (goldenMocks as Record<string, MockProvider>).dave =
+      new MockProvider('dave', { available: false });
+    let degradedCp: Checkpoint | undefined;
+    const golden = await deliberateV2(TOPIC, degradedConfig, {
+      createProvider: (id) => goldenMocks[id],
+      checkpointJobId: 'degraded-golden',
+      onCheckpoint: (cp) => { if (cp.phase === 'phase3') degradedCp = roundTrip(cp); },
+    });
+    expect(golden.status).toBe('completed');
+    expect(degradedCp).toBeDefined();
+    expect(degradedCp!.frozen_roster.deliberators).toEqual(['alice', 'bob', 'carol']);
+
+    const mocks = makeMocks();
+    const result = await deliberateV2(TOPIC, degradedConfig, {
+      createProvider: ((id: string) => {
+        if (id === 'dave') throw new Error('degraded participant must not be recreated on resume');
+        return mocks[id];
+      }) as ConsensusOptions['createProvider'],
+      resumeFrom: degradedCp!,
+      checkpointJobId: 'degraded-golden',
+    });
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed' || golden.status !== 'completed') throw new Error('Expected completed results');
+    expect(result.material_hash).toBe(golden.material_hash);
+  }, 120000);
 
   it('审计链跨崩溃连续（phase3 与 phase5 续跑）', async () => {
     for (const from of ['phase3', 'phase5']) {

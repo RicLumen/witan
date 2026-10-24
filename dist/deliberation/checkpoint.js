@@ -1,3 +1,7 @@
+// Runtime imports from host.js are cycle-free (host imports only
+// node:crypto and type-only modules); the validator recomputes the
+// material hash and the consensus level instead of trusting them.
+import { canonicalize, computeConsensusLevel, materialHash, requiredDissentIds, sha256Hex, } from '../consensus/host.js';
 // ------------------------------------------------------- frozen projection
 const USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/;
 /**
@@ -431,6 +435,15 @@ export function validateV2CheckpointState(v, phase) {
     const core = trailingFinal ? phaseNames.slice(0, -1) : phaseNames;
     if (trailingFinal && phase !== 'phase6')
         fail('v2 state.phases must not contain final_validation before phase6');
+    // A phase6 checkpoint is emitted only after final_validation, so the
+    // marker is mandatory there (not merely permitted) and must be ok.
+    if (phase === 'phase6' && trailingFinal !== 1)
+        fail('v2 state.phases must end with final_validation for phase "phase6" (the checkpoint is emitted only after final validation)');
+    if (trailingFinal) {
+        const last = v.phases[v.phases.length - 1];
+        if (last.status !== 'ok')
+            fail('v2 state.phases final_validation must have status ok');
+    }
     if (core.length !== expected.length || core.some((n, i) => n !== expected[i])) {
         fail(`v2 state.phases must be exactly [${expected.join(', ')}] for phase "${phase}"`);
     }
@@ -481,6 +494,25 @@ export function validateV2CheckpointState(v, phase) {
     }
     if (typeof v.finalGapsBlock !== 'boolean')
         fail('v2 state.finalGapsBlock must be a boolean');
+    // ---- no products from phases beyond the boundary ----
+    // The restore path used to consume products by field presence: a
+    // phase1 checkpoint carrying a stray directions:[] passed validation
+    // and then crashed on candidateCatalog.map before any guard ran.
+    // Reject them here, so restore can rely on phase conditions alone.
+    const FUTURE_FIELDS = [
+        ['validBallots', 1], ['ranked', 1], ['selected', 1], ['K_eff', 1],
+        ['directions', 2], ['candidateCatalog', 2], ['dirIndex', 2], ['grayPairsUsed', 2],
+        ['refined', 3], ['directionBlocked', 3], ['viable', 3],
+        ['selectedDirectionId', 4], ['decisionRationale', 4], ['finalPkg', 4],
+        ['dissentItems', 4], ['mergedIds', 4], ['snapshot', 4], ['material_hash', 4], ['materialVersion', 4],
+        ['confirmRound', 5], ['revotesUsed', 5], ['finalA', 5], ['respondents', 5],
+        ['accepts', 5], ['level', 5], ['authorized', 5],
+    ];
+    for (const [field, minIdx] of FUTURE_FIELDS) {
+        if (phaseIdx < minIdx && v[field] !== undefined) {
+            fail(`v2 state.${field} must not appear before phase "${V2_PHASE_ORDER[minIdx]}" (checkpoint boundary is "${phase}")`);
+        }
+    }
     // ---- cumulative phase products ----
     // Phase 1: proposals; frozenE must be exactly the proposal authors in order.
     const proposalIds = new Set();
@@ -500,6 +532,33 @@ export function validateV2CheckpointState(v, phase) {
         const authors = v.proposals.map((p) => p.author);
         if (authors.length !== frozenE.length || authors.some((a, i) => a !== frozenE[i])) {
             fail('v2 state.frozenE must equal the proposal authors in proposal order');
+        }
+        // Proposal risks must resolve 1:1 to global risk records: phase 1
+        // pushes the same objects into both, so any divergence (or orphan)
+        // is corruption, not a legitimate state. Without this, a checkpoint
+        // with emptied global risks would pass validation and the restore
+        // re-link would silently drop the proposal risks from later
+        // processing (dirRisks reads the global table only).
+        const globalById = new Map();
+        for (const r of v.risks) {
+            const id = r.source_risk_id;
+            if (globalById.has(id))
+                fail(`v2 state.risks has duplicate source_risk_id "${id}"`);
+            globalById.set(id, r);
+        }
+        const seenProposalRiskIds = new Set();
+        for (const p of v.proposals) {
+            for (const r of p.risks) {
+                const id = r.source_risk_id;
+                if (seenProposalRiskIds.has(id))
+                    fail(`v2 state.proposals have duplicate risk "${id}"`);
+                seenProposalRiskIds.add(id);
+                const g = globalById.get(id);
+                if (g === undefined)
+                    fail(`v2 state.proposals risk "${id}" has no matching global risk record`);
+                if (canonicalize(g) !== canonicalize(r))
+                    fail(`v2 state.proposals risk "${id}" differs from its global risk record`);
+            }
         }
     }
     const directionIds = new Set();
@@ -687,6 +746,25 @@ export function validateV2CheckpointState(v, phase) {
             v.materialVersion !== snap.version) {
             fail('v2 state.materialVersion must be an integer >= 1 equal to snapshot.version');
         }
+        if (!v.directions.some((d) => d.direction_id === v.selectedDirectionId)) {
+            fail('v2 state.selectedDirectionId must be one of the directions (not only viable)');
+        }
+        // The snapshot is the confirmed material: its hash must recompute,
+        // and the package + dissent carried into assembly must equal the
+        // snapshot's copies — otherwise a tampered package could ride the
+        // original confirmation hash into the result.
+        if (materialHash(v.materialVersion, v.snapshot) !== v.material_hash) {
+            fail('v2 state.material_hash must equal materialHash(materialVersion, snapshot)');
+        }
+        if (snap.conclusion !== v.finalPkg.conclusion) {
+            fail('v2 state.snapshot.conclusion must equal finalPkg.conclusion');
+        }
+        if (canonicalize(snap.action_items) !== canonicalize(v.finalPkg.actions)) {
+            fail('v2 state.snapshot.action_items must equal finalPkg.actions');
+        }
+        if (canonicalize(snap.dissent) !== canonicalize(v.dissentItems)) {
+            fail('v2 state.snapshot.dissent must equal dissentItems');
+        }
     }
     if (phaseIdx >= 5) {
         if (typeof v.confirmRound !== 'number' || !Number.isInteger(v.confirmRound) || v.confirmRound < 1) {
@@ -719,6 +797,75 @@ export function validateV2CheckpointState(v, phase) {
         if (!('authorized' in v) ||
             !(['authorize', 'refuse', 'undecidable', null].includes(v.authorized))) {
             fail('v2 state.authorized must be present as authorize|refuse|undecidable|null for phase "phase6"');
+        }
+        // Terminal consistency, mirroring the fresh path's final validation
+        // (which a phase6 resume skips): the outcome must be derivable
+        // from the frozen roster, the selected direction's authors, and
+        // the vote counts — not merely well-typed.
+        const accepts = v.accepts;
+        if (new Set(accepts).size !== accepts.length)
+            fail('v2 state.accepts must be unique');
+        if (v.authorized === 'refuse' || v.authorized === 'undecidable') {
+            fail('v2 state.authorized must be null or "authorize" for phase "phase6" (refuse/undecidable end the run before final_validation)');
+        }
+        const selDir = v.directions.find((d) => d.direction_id === v.selectedDirectionId);
+        const independentSupport = accepts.some((a) => !selDir.authorSet.includes(a));
+        const recomputed = computeConsensusLevel({
+            acceptWeight: v.finalA,
+            frozenWeight: frozenE.length,
+            independentSupport,
+            deciderAuthorized: v.authorized === 'authorize',
+        });
+        if (recomputed !== v.level) {
+            fail(`v2 state.level must equal the recomputed consensus level (${recomputed ?? 'null'}) from finalA/frozenE/independent support/authorization`);
+        }
+        // Snapshot-scoped terminal invariants (fresh final validation):
+        // no open blockers, mitigated risks carry current handling
+        // evidence, action risk_refs resolve, dissent covers required ids.
+        const snap6 = v.snapshot;
+        const snapRiskList = snap6.risks;
+        const draftHash = sha256Hex(canonicalize(snap6.action_items));
+        const snapActionIds = new Set(snap6.action_items.map((a) => a.id));
+        const snapRiskIds = new Set(snapRiskList.map((r) => r.source_risk_id));
+        for (const r of snapRiskList) {
+            if (r.status === 'open' && r.severity === 'blocker') {
+                fail(`v2 state.snapshot.risks must not contain open blockers at phase6 (${r.source_risk_id})`);
+            }
+            if (r.status === 'mitigated') {
+                const linked = r.linked_actions ?? [];
+                if (typeof r.handling !== 'string' || !r.handling.trim() ||
+                    r.handling_draft_hash !== draftHash || r.review_draft_hash !== draftHash ||
+                    !linked.every((id) => snapActionIds.has(id))) {
+                    fail(`v2 state.snapshot.risks mitigated risk ${r.source_risk_id} must carry current handling evidence`);
+                }
+            }
+        }
+        for (const a of snap6.action_items) {
+            for (const ref of a.risk_refs ?? []) {
+                if (!snapRiskIds.has(ref))
+                    fail(`v2 state.snapshot.action_items risk_ref "${ref}" must resolve to a snapshot risk`);
+            }
+        }
+        {
+            const winnerTop1 = selDir.top1;
+            const filteredTop1 = new Map();
+            for (const d of v.candidateCatalog) {
+                if (d.direction_id !== v.selectedDirectionId)
+                    filteredTop1.set(d.direction_id, d.top1);
+            }
+            const need = new Set(requiredDissentIds({
+                filteredTop1,
+                winnerTop1,
+                finalRejected: v.viable.length > 1
+                    ? v.viable.filter((id) => id !== v.selectedDirectionId)
+                    : [],
+                mergedIds: new Set(v.mergedIds),
+            }));
+            const got = new Set(v.dissentItems.map((d) => d.direction_id));
+            for (const id of need) {
+                if (!got.has(id))
+                    fail(`v2 state.dissentItems is missing required dissent for direction "${id}"`);
+            }
         }
     }
     return v;

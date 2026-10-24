@@ -653,8 +653,10 @@ export async function deliberateV2(topic, config, opts = {}) {
         const tokens = new TokenBudget(c2.budget_cap_tokens);
         if (restored)
             tokens.restore(restored.tokens);
-        // A caller-supplied scheduler owns its own seeding (JobManager builds
-        // it with initialCallsMade); only an engine-built scheduler seeds here.
+        // A caller-supplied scheduler owns its own seeding: its caller must
+        // pass initialCallsMade (slice 3's JobManager wiring is the tracked
+        // follow-up for this obligation); only an engine-built scheduler
+        // seeds here.
         const scheduler = opts.scheduler ?? new QuotaScheduler(200, undefined, resume ? { initialCallsMade: resume.calls_made } : {});
         // Frozen participant lookup (resume only): request config comes from
         // the checkpoint, never from current config — same rule as v1.
@@ -759,21 +761,28 @@ export async function deliberateV2(topic, config, opts = {}) {
             // run's (stale handling on the envelope copy) even though the
             // deliberation outcome is identical.
             {
+                // Fail-closed: the validator already enforces the 1:1 mapping,
+                // so a miss here is corruption, never a case for a silent copy.
                 const byRiskId = new Map(risks.map((r) => [r.source_risk_id, r]));
                 for (const p of proposals) {
-                    p.risks = p.risks.map((r) => byRiskId.get(r.source_risk_id) ?? r);
+                    p.risks = p.risks.map((r) => {
+                        const g = byRiskId.get(r.source_risk_id);
+                        if (!g)
+                            throw new Error(`checkpoint: proposal risk "${r.source_risk_id}" has no global risk record`);
+                        return g;
+                    });
                 }
             }
             rebuildProposalIndex();
             E = [...restored.frozenE];
             W_E = E.length;
-            if (restored.validBallots !== undefined) {
+            if (resumePhaseIdx >= 1) {
                 validBallots = structuredClone(restored.validBallots);
                 ranked = structuredClone(restored.ranked);
                 selected = structuredClone(restored.selected);
                 K_eff = restored.K_eff;
             }
-            if (restored.directions !== undefined) {
+            if (resumePhaseIdx >= 2) {
                 const toDirection = (d) => ({ ...d, authorSet: new Set(d.authorSet) });
                 directions = restored.directions.map(toDirection);
                 candidateCatalog = restored.candidateCatalog.map(toDirection);
@@ -782,14 +791,14 @@ export async function deliberateV2(topic, config, opts = {}) {
                 grayPairsUsed = restored.grayPairsUsed;
                 phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
             }
-            if (restored.refined !== undefined) {
+            if (resumePhaseIdx >= 3) {
                 refined = new Map(restored.refined.map(([id, r]) => [id, {
                         actions: structuredClone(r.actions), conclusion: r.conclusion, peerReview: r.peerReview,
                     }]));
                 directionBlocked = new Set(restored.directionBlocked);
                 viable = restored.viable.map((id) => dirById.get(id));
             }
-            if (restored.selectedDirectionId !== undefined) {
+            if (resumePhaseIdx >= 4) {
                 selectedDirectionId = restored.selectedDirectionId;
                 decisionRationale = restored.decisionRationale;
                 finalPkg = structuredClone(restored.finalPkg);
@@ -799,7 +808,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                 material_hash = restored.material_hash;
                 materialVersion = restored.materialVersion;
             }
-            if (restored.confirmRound !== undefined) {
+            if (resumePhaseIdx >= 5) {
                 confirmRound = restored.confirmRound;
                 revotesUsed = restored.revotesUsed;
                 finalA = restored.finalA;

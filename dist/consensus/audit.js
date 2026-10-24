@@ -15,11 +15,12 @@ export class AuditLedger {
     /**
      * Checkpoint-resume seed (item 4 slice 2): audit events themselves
      * never enter a checkpoint — only the prefix digest { count, tail }.
-     * A resumed ledger continues the prefix chain: new events take seq
-     * count+1… and chain prev from the prefix tail, so the resumed run's
-     * events provably append after the prefix instead of restarting the
-     * chain. The prefix events themselves are NOT recovered (they live
-     * only in the crashed run's lost memory); the digest attests them.
+     * A resumed ledger continues from the GIVEN digest: new events take
+     * seq count+1… and chain prev from the given tail. That is appending
+     * relative to the supplied digest, not authentication of the lost
+     * prefix — the prefix events themselves are NOT recovered (they live
+     * only in the crashed run's lost memory), and a well-shaped but
+     * foreign digest would seed a chain that verifies against itself.
      * Unseeded ledgers behave exactly as before.
      */
     seed;
@@ -55,6 +56,8 @@ export class AuditLedger {
         let prev = this.seed?.tail ?? 'genesis';
         for (let i = 0; i < this.events.length; i++) {
             const e = this.events[i];
+            if (e.seq !== (this.seed?.count ?? 0) + i + 1)
+                return i;
             if (e.prev !== prev)
                 return i;
             const recomputed = sha256Hex(canonicalize({ seq: e.seq, t: e.t, kind: e.kind, prev: e.prev, data: e.data }));
