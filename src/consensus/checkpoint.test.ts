@@ -491,3 +491,27 @@ describe('v2 断点校验（第 3 轮：评审 findings 回归）', () => {
     expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/missing required dissent/);
   });
 });
+
+describe('v2 断点校验（第 4 轮：评审 findings 回归）', () => {
+  it('P2：candidateCatalog 出现重复 direction_id，拒绝（Map 取末条与 find 取首条的分歧）', () => {
+    const s = stateFor('phase6');
+    s.accepts = ['bob'];
+    s.finalA = 1;
+    s.authorized = 'authorize';
+    s.level = 'plurality_decider';
+    // 目录首条 d-01 authorSet ['alice']，追加同 id 记录 authorSet ['alice','bob']，
+    // directions 同步为后一份：此前一致性检查比末条、重算取首条，会算出不同结论。
+    const catalog = s.candidateCatalog as { direction_id: string; authorSet: string[] }[];
+    catalog.push({ ...catalog[0], authorSet: ['alice', 'bob'] });
+    const dirs = s.directions as { direction_id: string; authorSet: string[] }[];
+    dirs.find((d) => d.direction_id === 'd-01')!.authorSet = ['alice', 'bob'];
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/duplicate direction_id/);
+  });
+
+  it('P2：directions 出现重复 direction_id，拒绝', () => {
+    const s = stateFor('phase6');
+    const dirs = s.directions as Record<string, unknown>[];
+    dirs.push({ ...dirs[0] });
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/duplicate direction_id/);
+  });
+});

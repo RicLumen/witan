@@ -603,6 +603,10 @@ function validateConsensusV2Frozen(v: unknown): Required<ConsensusV2Config> {
 export function validateV2CheckpointState(v: unknown, phase: string): V2CheckpointState {
   if (!isObj(v)) fail('v2 state must be an object');
   const phaseIdx = V2_PHASE_ORDER.indexOf(phase);
+  // Uniqueness-validated catalog index (built in the phase>=2 branch,
+  // reused by the phase6 terminal recompute so validator and execution
+  // can never read different records for the same direction id).
+  let catalogById: Map<string, Record<string, unknown>> | undefined;
   if (phaseIdx < 0) fail(`v2 checkpoint phase "${phase}" is not a valid boundary (expected one of ${V2_PHASE_ORDER.join(', ')})`);
 
   // ---- base fields (every v2 checkpoint) ----
@@ -803,10 +807,16 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
     const dirIdSet = new Set<string>();
     (v.candidateCatalog as unknown[]).forEach((d, i) => {
       checkDirection(d, `v2 state.candidateCatalog[${i}]`);
-      dirIdSet.add((d as Record<string, unknown>).direction_id as string);
+      const id = (d as Record<string, unknown>).direction_id as string;
+      if (dirIdSet.has(id)) fail(`v2 state.candidateCatalog has duplicate direction_id "${id}"`);
+      dirIdSet.add(id);
     });
+    const directionsIdSet = new Set<string>();
     for (const d of v.directions as Record<string, unknown>[]) {
-      if (!dirIdSet.has(d.direction_id as string)) fail('v2 state.directions must be a subset of candidateCatalog');
+      const id = d.direction_id as string;
+      if (directionsIdSet.has(id)) fail(`v2 state.directions has duplicate direction_id "${id}"`);
+      directionsIdSet.add(id);
+      if (!dirIdSet.has(id)) fail('v2 state.directions must be a subset of candidateCatalog');
     }
     if (!Array.isArray(v.dirIndex)) fail('v2 state.dirIndex must be an array for phase "phase3" and later');
     for (let i = 0; i < (v.dirIndex as unknown[]).length; i++) {
@@ -824,7 +834,7 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
     // execution path reads the catalog copy (dirById), so any
     // divergence would let the validator recompute consensus from a
     // different authorSet/top1 than phase 6 actually uses.
-    const catalogById = new Map((v.candidateCatalog as Record<string, unknown>[]).map((d) => [d.direction_id as string, d]));
+    catalogById = new Map((v.candidateCatalog as Record<string, unknown>[]).map((d) => [d.direction_id as string, d]));
     for (const d of v.directions as Record<string, unknown>[]) {
       const c = catalogById.get(d.direction_id as string);
       if (c === undefined) fail(`v2 state.directions entry "${d.direction_id}" has no candidateCatalog record`);
@@ -965,8 +975,9 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
       fail('v2 state.authorized must be null or "authorize" for phase "phase6" (refuse/undecidable end the run before final_validation)');
     }
     // The execution path reads the catalog copy (dirById), so the
-    // recompute must too — the directions copy is no longer consulted.
-    const selDir = (v.candidateCatalog as Record<string, unknown>[]).find((d) => d.direction_id === v.selectedDirectionId);
+    // recompute reuses the uniqueness-validated catalog index — never
+    // a fresh find over a possibly duplicated table.
+    const selDir = catalogById?.get(v.selectedDirectionId as string);
     if (selDir === undefined) fail('v2 state.selectedDirectionId must be one of the candidateCatalog entries');
     const independentSupport = accepts.some((a) => !(selDir.authorSet as string[]).includes(a));
     const recomputed = computeConsensusLevel({
