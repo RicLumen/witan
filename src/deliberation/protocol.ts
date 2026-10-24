@@ -42,6 +42,7 @@ import {
   parseVerification,
   type DecisionRecord,
   type DeliberationResult,
+  type InformationGap,
   type RoundResponse,
   type RoundResult,
   type StageStatus,
@@ -166,6 +167,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     verification: { status: 'skipped', verifier: '', issues: [], verifiedConclusion: '', rawText: '' },
     decision: { decider: '', decidedBy: '', conclusion: '', confidence: 'unknown', dissent: [], approvedActions: [], rawText: '' },
     actionItems: [],
+    informationGaps: [],
+    gapsBlockConclusion: false,
     parseErrors,
     callsMade: scheduler.callsMade,
     startedAt,
@@ -324,6 +327,12 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   throwIfAborted(signal);
   emit('deciding');
   let decision: DecisionRecord;
+  // Information gaps (spec: information-gaps): captured from the decider's
+  // structured output; gap-format problems are audited separately and never
+  // affect the decision's own validity (see parseDecision's gapErrors).
+  let informationGaps: InformationGap[] = [];
+  let gapsBlockConclusion = false;
+  let decisionGapErrors: string[] = [];
   try {
     const decisionText = await call(roster.decider.id, () => roster.decider.provider.chat(
       [{
@@ -347,7 +356,14 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       approvedActions: parsed.approvedActions,
       rawText: decisionText,
     };
-    stages.push({ stage: 'decide', status: parsed.valid ? 'ok' : 'partial' });
+    informationGaps = parsed.informationGaps;
+    gapsBlockConclusion = parsed.gapsBlockConclusion;
+    decisionGapErrors = parsed.gapErrors;
+    stages.push({
+      stage: 'decide',
+      status: parsed.valid ? 'ok' : 'partial',
+      detail: gapsBlockConclusion ? 'conclusion blocked by information gaps' : undefined,
+    });
   } catch (err) {
     decision = {
       decider: config.roles.decider,
@@ -368,7 +384,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
 
   return {
     topic,
-    status: failedStages.length > 0 || partialStages.length > 0 || parseErrors.length > 0 ? 'partial' : 'completed',
+    status: failedStages.length > 0 || partialStages.length > 0 || parseErrors.length > 0 || gapsBlockConclusion ? 'partial' : 'completed',
     stages,
     participants: deliberators.map((d) => d.id),
     degraded,
@@ -378,8 +394,14 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     verification,
     decision,
     // R07: ONLY decider-approved actions. Never the summarizer draft.
-    actionItems: parseErrors.length === 0 && verification.status !== 'unknown' ? decision.approvedActions : [],
-    parseErrors,
+    // A conclusion blocked by information gaps yields no actions either.
+    actionItems: parseErrors.length === 0 && verification.status !== 'unknown' && !gapsBlockConclusion ? decision.approvedActions : [],
+    informationGaps,
+    gapsBlockConclusion,
+    // Gap-format problems are appended here, AFTER status/actionItems were
+    // computed from the decision's own parseErrors: they are audited, but
+    // must not downgrade the decision or zero its actions.
+    parseErrors: [...parseErrors, ...decisionGapErrors],
     callsMade: scheduler.callsMade,
     startedAt,
     finishedAt: new Date().toISOString(),

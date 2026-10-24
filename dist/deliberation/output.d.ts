@@ -17,6 +17,16 @@ export interface ActionItem {
     owner: 'executor' | 'user';
     verification: string;
 }
+export interface InformationGap {
+    /** Stable id assigned by witan at parse time (gap-1, gap-2, ...). */
+    id: string;
+    /** The missing information, phrased as a question. */
+    question: string;
+    /** Why the conclusion cannot be trusted without it. */
+    why_needed: string;
+    /** Model-suggested place to look; advisory only, the host decides. */
+    suggested_source?: string;
+}
 export interface DecisionRecord {
     decider: string;
     /** 'fallback' when the configured decider was unavailable and summarizer covered. Never silent. */
@@ -70,6 +80,10 @@ export interface DeliberationResult {
     decision: DecisionRecord;
     /** ONLY the decider-approved actions. Empty when none approved or parse failed. */
     actionItems: ActionItem[];
+    /** Structured information gaps reported by the decider; [] when none. Always present. */
+    informationGaps: InformationGap[];
+    /** True when the decider judges the gaps block the conclusion (actions then forced empty). */
+    gapsBlockConclusion: boolean;
     /** Machine-readable parse problems; empty when everything parsed cleanly. */
     parseErrors: string[];
     callsMade: number;
@@ -102,6 +116,18 @@ export interface ParsedDecision {
     confidence: 'high' | 'medium' | 'low' | 'unknown';
     dissent: string[];
     approvedActions: ActionItem[];
+    /** Leniently parsed gaps; malformed entries are dropped, never fatal. */
+    informationGaps: InformationGap[];
+    /** True only when the decider explicitly sets gaps_block_conclusion to true. */
+    gapsBlockConclusion: boolean;
+    /**
+     * Gap-format problems. Kept SEPARATE from the decision's parse errors:
+     * gap problems are audited but must never flip the decision's validity
+     * or zero its actions (spec: malformed gap entries are dropped, the
+     * decision itself is unaffected). The caller appends these to
+     * parseErrors only after status/actionItems are computed.
+     */
+    gapErrors: string[];
 }
 /** Strict decision parse. No substring guessing (R08). */
 export declare function parseDecision(raw: unknown, errors: string[]): ParsedDecision;

@@ -376,9 +376,9 @@ describe('config → generation integration (acceptance §9)', () => {
     // carries exactly the pre-slice field set — not just the MCP
     // projection — and projecting it neither mutates nor re-shapes it.
     expect(Object.keys(result).sort()).toEqual([
-      'actionItems', 'callsMade', 'decision', 'degraded', 'finishedAt', 'parseErrors',
-      'participants', 'rounds', 'startedAt', 'stages', 'status', 'summaryMarkdown',
-      'summaryStatus', 'topic', 'verification',
+      'actionItems', 'callsMade', 'decision', 'degraded', 'finishedAt', 'gapsBlockConclusion',
+      'informationGaps', 'parseErrors', 'participants', 'rounds', 'startedAt', 'stages',
+      'status', 'summaryMarkdown', 'summaryStatus', 'topic', 'verification',
     ].sort());
     const beforeV1 = JSON.stringify(result);
     const projectedV1 = jobToResult({
