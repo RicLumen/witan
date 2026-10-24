@@ -530,3 +530,31 @@ describe('v2 阶段边界续跑', () => {
     expect(final.day_counts['group:g-new']).toBeUndefined();
   }, 120000);
 });
+
+describe('v2 phase-6 confirm deadline vs caller abort (item 4 slice 3, review round 2)', () => {
+  it('confirm deadline is a settled absence: the run resolves, never throws', async () => {
+    // Golden mocks reach phase 6 unanimously; here every confirm hangs
+    // forever, so the confirm window must turn each one into a settled
+    // absence (null) — the deadline path — not into an abort throw.
+    // (Contrast: the pending.test.ts abort test throws on caller abort.)
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      const base = m.chat.bind(m);
+      m.chat = async (messages, systemPrompt) => {
+        const text = messages.map((x) => x.content).join('\n');
+        if (text.includes('[witan-v2:phase-6-confirm]')) return new Promise<string>(() => {});
+        return base(messages, systemPrompt);
+      };
+    }
+    const config = e2eConfig();
+    config.consensus_v2 = { K_select: 1, confirm_window_ms: 1000 };
+    const result = await deliberateV2(TOPIC, config, {
+      createProvider: (id) => mocks[id],
+      checkpointJobId: 'confirm-deadline',
+    });
+    // Resolved, not thrown: deadline is not abort. All confirms absent
+    // means no unanimous confirmation (deadlock/partial/blocked), never
+    // an abort error.
+    expect(['partial', 'blocked', 'deadlock']).toContain(result.status);
+  }, 120000);
+});

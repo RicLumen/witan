@@ -26,6 +26,7 @@ import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 import type { Checkpoint, PendingStage } from '../deliberation/checkpoint.js';
 import { withAbortSignal } from '../utils/cancellation.js';
+import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 
 const TOPIC = '如何降低系统 P99 延迟？';
 const BALLOT = '[witan-v2:phase-2-ballot]';
@@ -406,6 +407,17 @@ describe('v2 phase-2 pending consumption, review-round-1 fixes', () => {
     expect(resumed.phases.find((p) => p.phase === 'phase2')?.status).toBe(
       control.phases.find((p) => p.phase === 'phase2')?.status,
     );
+    // Stronger than status equality: the restored failure must produce
+    // the same outcome-level parse errors as the fresh failure (same
+    // invalid-ballot entry, same later-phase garbage errors). The one
+    // deliberate exception: the fresh run's per-attempt diagnostic
+    // (`call failed (ballot boom)`) is NOT re-emitted on resume —
+    // restore skips meteredCall, and the pending schema keeps only the
+    // generic failure marker, not the original attempt text. Outcome
+    // errors are regenerated; attempt diagnostics of the paused run
+    // are not (same boundary semantics as a crash mid-phase).
+    const withoutAttemptErrors = (errs: string[]) => errs.filter((e) => !e.includes(': call failed ('));
+    expect(resumed.parseErrors).toEqual(withoutAttemptErrors(control.parseErrors));
   }, 30000);
 
   it('survives two consecutive pauses with maps intact', async () => {
@@ -488,5 +500,185 @@ describe('v2 phase-2 pending consumption, review-round-1 fixes', () => {
     expect(ballotCalls(mocks3.bob)).toHaveLength(0);
     expect(ballotCalls(mocks3.carol).length).toBeGreaterThanOrEqual(1);
     expect(resumed.phases.find((p) => p.phase === 'phase2')?.status).toBe('ok');
+  }, 30000);
+});
+
+describe('v2 phase-2 pending consumption, review-round-2 fixes', () => {
+  const freshMocks = (): Record<string, MockProvider> => {
+    const replyFor = (id: string, own: string, first: string, second: string) =>
+      (_i: number, messages: ChatMessage[]): string => {
+        const text = messages.map((m) => m.content).join('\n');
+        if (text.includes(BALLOT)) return ballotFor(messages, own, first, second);
+        if (text.includes(PROPOSAL)) return phase1[id];
+        return 'mock reply';
+      };
+    return {
+      alice: new MockProvider('alice', { replies: replyFor('alice', 'SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C') }),
+      bob: new MockProvider('bob', { replies: replyFor('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C') }),
+      carol: new MockProvider('carol', { replies: replyFor('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B') }),
+    };
+  };
+
+  it('suppressed ballot plus delayed re-issue survives a second pause', async () => {
+    // Pause 1 (synthetic): alice suppressed (saved text + missing map),
+    // bob restored under an invented frozen map.
+    const captured = new Map<string, Checkpoint>();
+    const capMocks = freshMocks();
+    await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => capMocks[id],
+      checkpointJobId: 'suppdouble',
+      onCheckpoint: (cp) => { captured.set(cp.phase, JSON.parse(JSON.stringify(cp)) as Checkpoint); },
+    });
+    const phase1cp = captured.get('phase1');
+    if (!phase1cp || phase1cp.protocol !== 'v2') throw new Error('no phase1 checkpoint');
+    const state = phase1cp.state as { proposals?: { proposal_id: string; author: string }[] };
+    const proposals = state.proposals;
+    if (!proposals || proposals.length !== 3) throw new Error('phase1 checkpoint carries no 3 proposals');
+    const pidOf = (author: string): string => {
+      const p = proposals.find((x: { author: string }) => x.author === author);
+      if (!p) throw new Error(`no proposal for ${author}`);
+      return p.proposal_id;
+    };
+    const bobMap: Record<string, string> = { A: pidOf('alice'), B: pidOf('bob'), C: pidOf('carol') };
+    const bobBallot = json({
+      ranked: ['A', 'C'],
+      scores: { A: 9, C: 7 },
+      reasons: { A: '最符合目标', C: '备选可行' },
+      reason: '按目标匹配度排序',
+    });
+    const pauseCp1 = JSON.parse(JSON.stringify({
+      ...phase1cp,
+      pending: {
+        phase: 'phase2',
+        responses: {
+          'phase2:alice': { ok: true, text: 'not json at all' },
+          'phase2:bob': { ok: true, text: bobBallot },
+        },
+        labelMaps: { bob: bobMap },
+      },
+    })) as Checkpoint;
+    // Resume 1: alice's re-issued ballot delayed, carol immediate.
+    // Snapshot while alice's fresh ballot is still in flight: the
+    // holder must NOT contain alice (suppressed copy deleted, fresh
+    // not settled) and MUST carry alice's fresh full map.
+    const mocks1 = freshMocks();
+    mocks1.alice.chat = async (messages, systemPrompt) => {
+      mocks1.alice.calls.push({ messages, systemPrompt });
+      const text = messages.map((m) => m.content).join('\n');
+      if (text.includes(BALLOT)) {
+        await new Promise((r) => setTimeout(r, 500));
+        return ballotFor(messages, 'SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C');
+      }
+      return 'mock reply';
+    };
+    const holder2: { current: PendingStage | undefined } = { current: undefined };
+    const run1 = deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks1[id],
+      resumeFrom: pauseCp1,
+      checkpointJobId: 'suppdouble',
+      pendingHolder: holder2,
+    });
+    const deadline = Date.now() + 10000;
+    while (
+      holder2.current?.responses?.['phase2:bob'] === undefined ||
+      holder2.current?.responses?.['phase2:carol'] === undefined ||
+      holder2.current?.responses?.['phase2:alice'] !== undefined
+    ) {
+      if (Date.now() > deadline) throw new Error('second-pause window never opened');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const snap2 = JSON.parse(JSON.stringify(holder2.current)) as PendingStage;
+    expect(Object.keys(snap2.responses ?? {}).sort()).toEqual(['phase2:bob', 'phase2:carol']);
+    expect(Object.keys(snap2.labelMaps?.alice ?? {})).toHaveLength(3);
+    expect(snap2.labelMaps?.bob).toEqual(bobMap);
+    await run1.catch(() => {});
+    // Resume 2: alice re-issued under the reused fresh map, bob restored.
+    const pauseCp2 = JSON.parse(JSON.stringify({ ...phase1cp, pending: snap2 })) as Checkpoint;
+    const mocks2 = freshMocks();
+    const resumed = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks2[id],
+      resumeFrom: pauseCp2,
+      checkpointJobId: 'suppdouble',
+      pendingHolder: { current: undefined },
+    });
+    expect(ballotCalls(mocks2.alice).length).toBeGreaterThanOrEqual(1);
+    expect(ballotCalls(mocks2.bob)).toHaveLength(0);
+    expect(resumed.phases.find((p) => p.phase === 'phase2')?.status).toBe('ok');
+  }, 30000);
+
+  it('resumed run charges only fresh calls and chains audit from the pause digest', async () => {
+    // Paused run: alice+bob settle, carol delayed; snapshot mid-phase-2.
+    const replyFor = (id: string, own: string, first: string, second: string) =>
+      (_i: number, messages: ChatMessage[]): string => {
+        const text = messages.map((m) => m.content).join('\n');
+        if (text.includes(BALLOT)) return ballotFor(messages, own, first, second);
+        if (text.includes(PROPOSAL)) return phase1[id];
+        return 'mock reply';
+      };
+    const pausedMocks: Record<string, MockProvider> = {
+      alice: new MockProvider('alice', { replies: replyFor('alice', 'SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C') }),
+      bob: new MockProvider('bob', { replies: replyFor('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C') }),
+      carol: new MockProvider('carol', { replies: replyFor('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B') }),
+    };
+    pausedMocks.carol.chat = async (messages, systemPrompt) => {
+      pausedMocks.carol.calls.push({ messages, systemPrompt });
+      const text = messages.map((m) => m.content).join('\n');
+      if (text.includes(BALLOT)) {
+        await new Promise((r) => setTimeout(r, 500));
+        return ballotFor(messages, 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B');
+      }
+      if (text.includes(PROPOSAL)) return phase1.carol;
+      return 'mock reply';
+    };
+    const holder: { current: PendingStage | undefined } = { current: undefined };
+    let phase1cp: Checkpoint | undefined;
+    const runPromise = deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => pausedMocks[id],
+      pendingHolder: holder,
+      checkpointJobId: 'acctaudit',
+      onCheckpoint: (cp) => {
+        if (cp.phase === 'phase1') phase1cp = JSON.parse(JSON.stringify(cp)) as Checkpoint;
+      },
+    });
+    const deadline = Date.now() + 10000;
+    while (
+      holder.current?.responses?.['phase2:alice'] === undefined ||
+      holder.current?.responses?.['phase2:bob'] === undefined
+    ) {
+      if (Date.now() > deadline) throw new Error('settled ballots never recorded');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const pendingSnap = JSON.parse(JSON.stringify(holder.current)) as PendingStage;
+    await runPromise.catch(() => {});
+    expect(phase1cp).toBeDefined();
+    const pauseCp = JSON.parse(JSON.stringify({ ...phase1cp!, pending: pendingSnap })) as Checkpoint;
+    // Resume with an explicit scheduler seeded from the pause point:
+    // restored calls must add zero dispatches, and the audit chain
+    // must continue from the pause checkpoint's digest.
+    const scheduler = new QuotaScheduler(200, new QuotaLedger(), { initialCallsMade: pauseCp.calls_made });
+    const mocks = freshMocks();
+    const resumed = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: pauseCp,
+      checkpointJobId: 'acctaudit',
+      pendingHolder: { current: undefined },
+      scheduler,
+    });
+    expect(ballotCalls(mocks.alice)).toHaveLength(0);
+    expect(ballotCalls(mocks.bob)).toHaveLength(0);
+    expect(resumed.phases.find((p) => p.phase === 'phase2')?.status).toBe('ok');
+    const totalFreshCalls = Object.values(mocks).reduce((n, m) => n + m.calls.length, 0);
+    expect(scheduler.callsMade - pauseCp.calls_made).toBe(totalFreshCalls);
+    const digest = pauseCp.audit_digest;
+    expect(digest).toBeDefined();
+    const events = resumed.audit.events;
+    expect(events.length).toBeGreaterThan(0);
+    expect(events[0].seq).toBe(digest!.count + 1);
+    expect(events[0].prev).toBe(digest!.tail);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].seq).toBe(events[i - 1].seq + 1);
+      expect(events[i].prev).toBe(events[i - 1].hash);
+    }
+    expect(resumed.audit.chain_head).toBe(events[events.length - 1].hash);
   }, 30000);
 });

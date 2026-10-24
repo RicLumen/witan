@@ -282,7 +282,16 @@ export class JobManager {
       try {
         this.flushPauseCheckpoint(job);
       } catch (err) {
-        flushErrors.push({ job: job.id, message: (err as Error).message ?? 'unknown error' });
+        // Item 4 slice 3 fix (astra round 2 P2): normalizing the error
+        // must never throw itself — `(err as Error).message` throws a
+        // TypeError when the store throws null/undefined, re-breaking
+        // the shutdown this collection exists to protect.
+        const message = err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : 'unknown error';
+        flushErrors.push({ job: job.id, message });
       }
     }
     for (const controller of this.controllers.values()) controller.abort(new Error('Server is shutting down; job paused for resume'));
