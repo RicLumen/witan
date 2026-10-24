@@ -172,6 +172,12 @@ function reqString(v: unknown, field: string): string {
   return v as string;
 }
 
+/** Required string that may legitimately be empty (a settled call can return ''). */
+function reqStringAllowEmpty(v: unknown, field: string): string {
+  if (typeof v !== 'string') fail(`${field} must be a string`);
+  return v as string;
+}
+
 function optString(v: unknown, field: string): string | undefined {
   if (v === undefined) return undefined;
   if (typeof v !== 'string') fail(`${field} must be a string`);
@@ -209,9 +215,13 @@ function validatePending(v: unknown): PendingStage {
   }
   if (v.result !== undefined) {
     if (!isObj(v.result) || typeof v.result.ok !== 'boolean') fail('pending.result.ok must be a boolean');
+    // A settled call can legitimately return '' (or fail with an empty
+    // message): rejecting it here would make a valid pause checkpoint
+    // unresumable. Empty outputs flow into the existing parse-degrade
+    // path on resume instead of failing validation.
     pending.result = v.result.ok
-      ? { ok: true, output: reqString(v.result.output, 'pending.result.output') }
-      : { ok: false, error: reqString(v.result.error, 'pending.result.error') };
+      ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output') }
+      : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
   }
   return pending;
 }
@@ -261,6 +271,57 @@ export function validateV1CheckpointState(v: unknown, phase: string, maxRounds: 
   if (!Array.isArray(v.parseErrors)) fail('v1 state.parseErrors must be an array');
   if (!Array.isArray(v.degraded)) fail('v1 state.degraded must be an array');
   if (typeof v.startedAt !== 'string' || !v.startedAt) fail('v1 state.startedAt must be a non-empty string');
+  // Deep structure: an array-shaped shell is not enough — resume
+  // dereferences these fields, so a null round entry (or a malformed
+  // response/stage/verification) must fail here, at startup, instead of
+  // crashing resume with a TypeError. Empty strings are allowed where
+  // the engine can legitimately record them (texts, errors, details).
+  const STAGE_NAMES = ['rounds', 'summarize', 'verify', 'decide'];
+  const STAGE_STATES = ['ok', 'partial', 'skipped', 'failed', 'unknown'];
+  for (let i = 0; i < (v.rounds as unknown[]).length; i++) {
+    const r = (v.rounds as unknown[])[i];
+    if (!isObj(r) || typeof r.round !== 'number' || !Number.isInteger(r.round) || typeof r.blind !== 'boolean' || !Array.isArray(r.responses)) {
+      fail(`v1 state.rounds[${i}] must be { round: int, blind: boolean, responses: [] }`);
+    }
+    for (let j = 0; j < (r.responses as unknown[]).length; j++) {
+      const x = (r.responses as unknown[])[j];
+      if (!isObj(x) || typeof x.participant !== 'string' || !x.participant || typeof x.ok !== 'boolean' ||
+          (x.text !== undefined && typeof x.text !== 'string') || (x.error !== undefined && typeof x.error !== 'string')) {
+        fail(`v1 state.rounds[${i}].responses[${j}] must be { participant: string, ok: boolean, text?: string, error?: string }`);
+      }
+    }
+  }
+  for (let i = 0; i < (v.stages as unknown[]).length; i++) {
+    const s = (v.stages as unknown[])[i];
+    if (!isObj(s) || typeof s.stage !== 'string' || !STAGE_NAMES.includes(s.stage) ||
+        typeof s.status !== 'string' || !STAGE_STATES.includes(s.status) ||
+        (s.detail !== undefined && typeof s.detail !== 'string')) {
+      fail(`v1 state.stages[${i}] must be { stage: rounds|summarize|verify|decide, status: ok|partial|skipped|failed|unknown, detail?: string }`);
+    }
+  }
+  for (const e of v.parseErrors as unknown[]) {
+    if (typeof e !== 'string') fail('v1 state.parseErrors must be string[]');
+  }
+  for (let i = 0; i < (v.degraded as unknown[]).length; i++) {
+    const d = (v.degraded as unknown[])[i];
+    if (!isObj(d) || typeof d.id !== 'string' || !d.id ||
+        (d.reason !== undefined && typeof d.reason !== 'string') || (d.detail !== undefined && typeof d.detail !== 'string')) {
+      fail(`v1 state.degraded[${i}] must be { id: string, reason?: string, detail?: string }`);
+    }
+  }
+  if (typeof v.summaryStatus !== 'string' || !STAGE_STATES.includes(v.summaryStatus as string)) {
+    fail('v1 state.summaryStatus must be ok|partial|skipped|failed|unknown');
+  }
+  if (v.verification !== null) {
+    const ver = v.verification as Record<string, unknown>;
+    if (typeof ver.status !== 'string' || !['passed', 'failed', 'skipped', 'unknown'].includes(ver.status) ||
+        typeof ver.verifier !== 'string' || !Array.isArray(ver.issues) ||
+        (ver.issues as unknown[]).some((x) => typeof x !== 'string') ||
+        typeof ver.verifiedConclusion !== 'string' || typeof ver.rawText !== 'string' ||
+        (ver.correctedSummary !== undefined && typeof ver.correctedSummary !== 'string')) {
+      fail('v1 state.verification must be { status: passed|failed|skipped|unknown, verifier: string, issues: string[], verifiedConclusion: string, rawText: string, correctedSummary?: string }');
+    }
+  }
   if (phase !== 'preflight' && !phase.startsWith('round:') && phase !== 'summarize' && phase !== 'verify') {
     fail(`v1 checkpoint phase "${phase}" is not a valid boundary`);
   }

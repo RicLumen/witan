@@ -172,4 +172,30 @@ describe('round-2 review fixes (PR #44)', () => {
       [{ id: 'a', transport: 'mock', base_url: 'https:/user:pass@host/v1' }];
     expect(() => validateCheckpoint(bad)).toThrow('embedded credentials');
   });
+
+  it('rejects malformed v1 state internals instead of passing a shell to resume', () => {
+    const withState = (state: unknown) => validateCheckpoint({ ...base(), state });
+    const good = v1State('round:1', 2);
+    expect(() => withState({ ...good, rounds: [null] })).toThrow('rounds[0]');
+    expect(() => withState({ ...good, rounds: [{ round: 1, blind: true, responses: [{ participant: 'a' }] }] })).toThrow('responses[0]');
+    expect(() => withState({ ...good, stages: [{ stage: 'bogus', status: 'ok' }] })).toThrow('stages[0]');
+    expect(() => withState({ ...good, stages: [{ stage: 'rounds', status: 'weird' }] })).toThrow('stages[0]');
+    expect(() => withState({ ...good, parseErrors: [42] })).toThrow('parseErrors');
+    expect(() => withState({
+      ...v1State('verify', 2),
+      verification: { status: 'passed', verifier: 'a', issues: [1], verifiedConclusion: '', rawText: '' },
+    })).toThrow('verification');
+  });
+
+  it('accepts settled pending results with empty output or error strings', () => {
+    expect(validateCheckpoint({
+      ...base(), pending: { phase: 'decide', result: { ok: true, output: '' } },
+    }).pending?.result).toEqual({ ok: true, output: '' });
+    expect(validateCheckpoint({
+      ...base(), pending: { phase: 'decide', result: { ok: false, error: '' } },
+    }).pending?.result).toEqual({ ok: false, error: '' });
+    expect(() => validateCheckpoint({
+      ...base(), pending: { phase: 'decide', result: { ok: true } },
+    })).toThrow('output');
+  });
 });

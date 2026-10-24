@@ -1333,6 +1333,14 @@ describe('checkpoint store (item 4 slice 1)', () => {
     writeFileSync(join(dir, 'checkpoints.json'), JSON.stringify({ schema_version: 1, checkpoints: [leaked] }));
     expect(() => store.load()).toThrow('api_key');
   });
+
+  it('rejects checkpoints whose v1 state internals are malformed', () => {
+    const store = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const broken = cp('j1', 'round:1');
+    (broken.state as { rounds: unknown }).rounds = [null];
+    store.save([broken]);
+    expect(() => store.load()).toThrow('rounds[0]');
+  });
 });
 
 describe('checkpoint integration (item 4 slice 1)', () => {

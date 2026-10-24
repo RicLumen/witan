@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { deliberate, type DeliberationOptions } from './protocol.js';
 import type { Checkpoint } from './checkpoint.js';
-import type { WitanConfig } from '../config/types.js';
+import type { WitanConfig, ParticipantConfig } from '../config/types.js';
 import { MockProvider } from '../providers/mock.js';
 import type { AIProvider } from '../providers/types.js';
 import { currentSignal } from '../utils/cancellation.js';
@@ -475,10 +475,13 @@ describe('v1 checkpoint resume', () => {
     expect(resumed.status).toBe('partial');
   });
 
-  it('resumes with the frozen system prompt, not the current config', async () => {
+  it('resumes with the frozen request config, not the current config', async () => {
     const config = testConfig();
     config.deliberation = { max_rounds: 2 };
-    config.participants.alice = { transport: 'mock', system_prompt: 'FROZEN PROMPT' };
+    config.participants.alice = {
+      transport: 'mock', system_prompt: 'FROZEN PROMPT', model: 'frozen-model',
+      reasoning_effort: 'high', quota: { rpm: 6000, rpd: 8000 },
+    };
     const run1 = scripted('R1');
     const checkpoints: Checkpoint[] = [];
     await deliberate('Q', config, {
@@ -487,10 +490,18 @@ describe('v1 checkpoint resume', () => {
       onCheckpoint: (cp) => checkpoints.push(cp),
     });
     const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
-    config.participants.alice = { transport: 'mock', system_prompt: 'CHANGED PROMPT' };
+    config.participants.alice = {
+      transport: 'mock', system_prompt: 'CHANGED PROMPT', model: 'changed-model',
+      reasoning_effort: 'low', quota: { rpm: 99 },
+    };
     const run2 = scripted('R2');
+    const constructed: { id: string; cfg: ParticipantConfig }[] = [];
+    const createProvider = ((id: string, cfg: ParticipantConfig) => {
+      constructed.push({ id, cfg });
+      return run2.createProvider!(id, {} as never);
+    }) as DeliberationOptions['createProvider'];
     await deliberate('Q', config, {
-      createProvider: run2.createProvider,
+      createProvider,
       resumeFrom: round1,
       checkpointJobId: 'witan-1',
     });
@@ -498,6 +509,35 @@ describe('v1 checkpoint resume', () => {
     expect(round2Calls).toHaveLength(1);
     expect(round2Calls[0].systemPrompt).toContain('FROZEN PROMPT');
     expect(round2Calls[0].systemPrompt).not.toContain('CHANGED PROMPT');
+    // The provider construction itself must use the frozen request
+    // config — model, reasoning effort, and quota — not the changed one.
+    const aliceCfg = constructed.find((c) => c.id === 'alice')!.cfg;
+    expect(aliceCfg.model).toBe('frozen-model');
+    expect(aliceCfg.reasoning_effort).toBe('high');
+    expect(aliceCfg.quota).toEqual({ rpm: 6000, rpd: 8000 });
+    expect(aliceCfg.system_prompt).toBe('FROZEN PROMPT');
+    expect(constructed.some((c) => JSON.stringify(c.cfg).includes('CHANGED'))).toBe(false);
+  });
+
+  it('resumes a settled decide pending with an empty output instead of rejecting it', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+    });
+    const verifyCp = checkpoints.find((c) => c.phase === 'verify')!;
+    const run2 = scripted('R2');
+    const resumed = await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: { ...verifyCp, pending: { phase: 'decide', result: { ok: true, output: '' } } },
+      checkpointJobId: 'witan-1',
+    });
+    expect(run2.created.carol.calls).toHaveLength(0);
+    expect(resumed.stages.find((s) => s.stage === 'decide')?.status).toBe('partial');
   });
 
   it('restores saved outputs at the call cap and refuses only new attempts', async () => {
