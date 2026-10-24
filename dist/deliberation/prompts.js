@@ -64,7 +64,12 @@ export const DECIDER_PROMPT = `你是决策者。基于辩论记录、总结和�
   "dissent": ["未解决的分歧1"],
   "approved_actions": [
     {"title": "行动标题", "detail": "具体要做什么", "owner": "executor 或 user，只能二选一", "verification": "如何验证完成"}
-  ]
+  ],
+  "information_gaps": [
+    {"question": "缺失的信息（写成一个问题）", "why_needed": "为什么缺了它结论不可信", "suggested_source": "建议到哪里找（可选）"}
+  ],
+  "gaps_block_conclusion": false
 }
+若关键信息缺失，列出信息缺口而非猜测；缺口不成立时返回空数组，不要为凑数编缺口。gaps_block_conclusion 为 true 表示缺口使结论不可信（此时行动项将被忽略）；否则结论成立，缺口仅为改进建议。
 必须逐条处理 verification.issues，在结论或 dissent 中说明如何解决或保留分歧；corrected_summary 不会撤销这些问题。
 approved_actions 是最终批准的可执行清单：只放你明确批准的项。被核验否决或你不同意的候选行动，不要放进来；没有可批准的就放空数组。`;

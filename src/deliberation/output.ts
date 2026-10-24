@@ -20,6 +20,17 @@ export interface ActionItem {
   verification: string;
 }
 
+export interface InformationGap {
+  /** Stable id assigned by witan at parse time (gap-1, gap-2, ...). */
+  id: string;
+  /** The missing information, phrased as a question. */
+  question: string;
+  /** Why the conclusion cannot be trusted without it. */
+  why_needed: string;
+  /** Model-suggested place to look; advisory only, the host decides. */
+  suggested_source?: string;
+}
+
 export interface DecisionRecord {
   decider: string;
   /** 'fallback' when the configured decider was unavailable and summarizer covered. Never silent. */
@@ -74,6 +85,10 @@ export interface DeliberationResult {
   decision: DecisionRecord;
   /** ONLY the decider-approved actions. Empty when none approved or parse failed. */
   actionItems: ActionItem[];
+  /** Structured information gaps reported by the decider; [] when none. Always present. */
+  informationGaps: InformationGap[];
+  /** True when the decider judges the gaps block the conclusion (actions then forced empty). */
+  gapsBlockConclusion: boolean;
   /** Machine-readable parse problems; empty when everything parsed cleanly. */
   parseErrors: string[];
   callsMade: number;
@@ -204,6 +219,18 @@ export interface ParsedDecision {
   confidence: 'high' | 'medium' | 'low' | 'unknown';
   dissent: string[];
   approvedActions: ActionItem[];
+  /** Leniently parsed gaps; malformed entries are dropped, never fatal. */
+  informationGaps: InformationGap[];
+  /** True only when the decider explicitly sets gaps_block_conclusion to true. */
+  gapsBlockConclusion: boolean;
+  /**
+   * Gap-format problems. Kept SEPARATE from the decision's parse errors:
+   * gap problems are audited but must never flip the decision's validity
+   * or zero its actions (spec: malformed gap entries are dropped, the
+   * decision itself is unaffected). The caller appends these to
+   * parseErrors only after status/actionItems are computed.
+   */
+  gapErrors: string[];
 }
 
 /** Strict decision parse. No substring guessing (R08). */
@@ -211,7 +238,7 @@ export function parseDecision(raw: unknown, errors: string[]): ParsedDecision {
   const before = errors.length;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     errors.push('decision: missing or invalid JSON object');
-    return { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [] };
+    return { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [], informationGaps: [], gapsBlockConclusion: false, gapErrors: [] };
   }
   const o = raw as Record<string, unknown>;
   const confidence = o.confidence;
@@ -223,11 +250,62 @@ export function parseDecision(raw: unknown, errors: string[]): ParsedDecision {
   const dissent = stringList(o.dissent, errors, 'decision.dissent');
   const approvedActions = parseActionItems(o.approved_actions, errors, 'decision.approved_actions');
   const valid = errors.length === before;
+  // Gaps are parsed AFTER validity is fixed: gap-format problems are
+  // audited via gapErrors but never flip the decision's validity.
+  const gapErrors: string[] = [];
+  const informationGaps: InformationGap[] = [];
+  let gapsBlockConclusion = false;
+  const rawGaps = o.information_gaps;
+  if (rawGaps !== undefined) {
+    if (!Array.isArray(rawGaps)) {
+      gapErrors.push('decision.information_gaps: expected array');
+    } else {
+      for (let i = 0; i < rawGaps.length; i++) {
+        if (informationGaps.length >= 10) {
+          gapErrors.push('decision.information_gaps: capped at 10, extras dropped');
+          break;
+        }
+        const g = rawGaps[i] as Record<string, unknown> | null;
+        if (!g || typeof g !== 'object' || Array.isArray(g)) {
+          gapErrors.push(`decision.information_gaps[${i}]: expected object`);
+          continue;
+        }
+        if (typeof g.question !== 'string' || !g.question.trim()) {
+          gapErrors.push(`decision.information_gaps[${i}].question: expected non-empty string`);
+          continue;
+        }
+        if (g.why_needed !== undefined && typeof g.why_needed !== 'string') {
+          gapErrors.push(`decision.information_gaps[${i}].why_needed: expected string`);
+          continue;
+        }
+        if (g.suggested_source !== undefined && typeof g.suggested_source !== 'string') {
+          gapErrors.push(`decision.information_gaps[${i}].suggested_source: expected string`);
+          continue;
+        }
+        informationGaps.push({
+          id: `gap-${informationGaps.length + 1}`,
+          question: (g.question as string).trim(),
+          why_needed: typeof g.why_needed === 'string' ? g.why_needed : '',
+          ...(typeof g.suggested_source === 'string' ? { suggested_source: g.suggested_source } : {}),
+        });
+      }
+    }
+  }
+  if (o.gaps_block_conclusion !== undefined) {
+    if (typeof o.gaps_block_conclusion !== 'boolean') {
+      gapErrors.push('decision.gaps_block_conclusion: expected boolean');
+    } else {
+      gapsBlockConclusion = o.gaps_block_conclusion;
+    }
+  }
   return {
     valid,
     conclusion,
     confidence: valid ? validConfidence : 'unknown',
     dissent,
     approvedActions: valid ? approvedActions : [],
+    informationGaps,
+    gapsBlockConclusion,
+    gapErrors,
   };
 }

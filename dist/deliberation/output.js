@@ -121,7 +121,7 @@ export function parseDecision(raw, errors) {
     const before = errors.length;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         errors.push('decision: missing or invalid JSON object');
-        return { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [] };
+        return { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [], informationGaps: [], gapsBlockConclusion: false, gapErrors: [] };
     }
     const o = raw;
     const confidence = o.confidence;
@@ -134,11 +134,64 @@ export function parseDecision(raw, errors) {
     const dissent = stringList(o.dissent, errors, 'decision.dissent');
     const approvedActions = parseActionItems(o.approved_actions, errors, 'decision.approved_actions');
     const valid = errors.length === before;
+    // Gaps are parsed AFTER validity is fixed: gap-format problems are
+    // audited via gapErrors but never flip the decision's validity.
+    const gapErrors = [];
+    const informationGaps = [];
+    let gapsBlockConclusion = false;
+    const rawGaps = o.information_gaps;
+    if (rawGaps !== undefined) {
+        if (!Array.isArray(rawGaps)) {
+            gapErrors.push('decision.information_gaps: expected array');
+        }
+        else {
+            for (let i = 0; i < rawGaps.length; i++) {
+                if (informationGaps.length >= 10) {
+                    gapErrors.push('decision.information_gaps: capped at 10, extras dropped');
+                    break;
+                }
+                const g = rawGaps[i];
+                if (!g || typeof g !== 'object' || Array.isArray(g)) {
+                    gapErrors.push(`decision.information_gaps[${i}]: expected object`);
+                    continue;
+                }
+                if (typeof g.question !== 'string' || !g.question.trim()) {
+                    gapErrors.push(`decision.information_gaps[${i}].question: expected non-empty string`);
+                    continue;
+                }
+                if (g.why_needed !== undefined && typeof g.why_needed !== 'string') {
+                    gapErrors.push(`decision.information_gaps[${i}].why_needed: expected string`);
+                    continue;
+                }
+                if (g.suggested_source !== undefined && typeof g.suggested_source !== 'string') {
+                    gapErrors.push(`decision.information_gaps[${i}].suggested_source: expected string`);
+                    continue;
+                }
+                informationGaps.push({
+                    id: `gap-${informationGaps.length + 1}`,
+                    question: g.question.trim(),
+                    why_needed: typeof g.why_needed === 'string' ? g.why_needed : '',
+                    ...(typeof g.suggested_source === 'string' ? { suggested_source: g.suggested_source } : {}),
+                });
+            }
+        }
+    }
+    if (o.gaps_block_conclusion !== undefined) {
+        if (typeof o.gaps_block_conclusion !== 'boolean') {
+            gapErrors.push('decision.gaps_block_conclusion: expected boolean');
+        }
+        else {
+            gapsBlockConclusion = o.gaps_block_conclusion;
+        }
+    }
     return {
         valid,
         conclusion,
         confidence: valid ? validConfidence : 'unknown',
         dissent,
         approvedActions: valid ? approvedActions : [],
+        informationGaps,
+        gapsBlockConclusion,
+        gapErrors,
     };
 }
