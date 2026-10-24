@@ -35,6 +35,8 @@ witan deliberate --protocol <v2|v1> "<问题>"
    - 关键异议：如果有 dissent，用一两句话说明反对意见是什么、最终如何处置的
    - 如果是 `blocked`/`deadlock`，说明卡在哪一阶段、为什么
 
+3. 缺料闭环：如果结果含 `informationGaps` 且 `gapsBlockConclusion` 为 true，结论因缺料不可信——**不要直接执行**（v1 还会表现为 `partial` 且行动项为空；v2 的 status 与行动项不变，但 flag 本身就是信号）。向用户说明缺了什么：请用户补料，或你按清单取材（项目内检索、查文档、把缺口的 question 转问用户）。然后用补料后的简报重新跑一局：原问题 + 补料内容 + 前次缺口清单附注；新局的缺口为空即闭环。原局的缺口随原局记录留档，不用删。详见[信息缺口指南](../docs/guides/information-gaps.md)。
+
 ## 注意事项
 
 - 这是**手动触发**：不要在任何自动流程里调用本命令。只有用户打出 `/deliberate` 才开会。

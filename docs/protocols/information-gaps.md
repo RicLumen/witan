@@ -1,6 +1,6 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
 last_verified_at: 2026-10-24
 applies_to: main
@@ -90,9 +90,9 @@ interface InformationGap {
 
 ## 切片（实现顺序，每片独立 PR + astra 评审）
 
-1. **v1**：decider 提示词 + 解析（`information_gaps` / `gaps_block_conclusion`）+ 结果字段（15→17）+ `gaps_block_conclusion` 时 actionItems 清零 + 测试（mock decider 输出缺口 / 格式非法 / 上限）。
-2. **v2**：Phase 6 确认提示词 + 投票人缺口解析与汇总 + 三变体字段（26→28）+ 测试。
-3. **文档与收尾**：本 spec 状态改 implemented、指南、`/deliberate` 命令补充缺料闭环说明、host 闭环演示（gap job → 补料 → 新 job completed 且 gaps 为空）。
+1. **v1**：decider 提示词 + 解析（`information_gaps` / `gaps_block_conclusion`）+ 结果字段（15→17）+ `gaps_block_conclusion` 时 actionItems 清零 + 测试（mock decider 输出缺口 / 格式非法 / 上限）。（已完成，PR #41）
+2. **v2**：Phase 6 确认提示词 + 投票人缺口解析与汇总 + 三变体字段（26→28）+ 测试。（已完成，PR #42；blocked/deadlock 为 20→22，见结果字段节）
+3. **文档与收尾**：本 spec 状态改 implemented、指南、`/deliberate` 命令补充缺料闭环说明、host 闭环演示（gap job → 补料 → 新 job completed 且 gaps 为空）。（已完成，本 PR：指南见 `docs/guides/information-gaps.md`，演示见 `src/deliberation/gaps.test.ts` 的 host 闭环用例）
 
 ## 验收标准
 
