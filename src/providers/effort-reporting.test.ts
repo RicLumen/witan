@@ -417,9 +417,10 @@ describe('config → generation integration (acceptance §9)', () => {
     // jobToResult leaves it untouched, by identity.
     expect(Object.keys(result).sort()).toEqual([
       'action_items', 'audit', 'authorized', 'callsMade', 'confidence', 'confirmation', 'consensus_level',
-      'conclusion', 'decision_rationale', 'degraded', 'dissent', 'finishedAt', 'material_hash',
-      'material_version', 'parseErrors', 'participants', 'phases', 'protocol_version', 'quorum',
-      'risks', 'selected_direction_id', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic',
+      'conclusion', 'decision_rationale', 'degraded', 'dissent', 'finishedAt', 'gapsBlockConclusion',
+      'informationGaps', 'material_hash', 'material_version', 'parseErrors', 'participants', 'phases',
+      'protocol_version', 'quorum', 'risks', 'selected_direction_id', 'startedAt', 'status', 'stop_reason',
+      'tokenUsage', 'topic',
     ].sort());
     const beforeV2 = JSON.stringify(result);
     const projectedV2 = jobToResult({

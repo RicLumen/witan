@@ -1,3 +1,4 @@
+import type { InformationGap } from '../deliberation/output.js';
 /**
  * 共识协议 v2 的类型与默认配置。
  *
@@ -115,6 +116,13 @@ export interface ConfirmationV1 {
         text: string;
         severity: Severity;
     }[];
+    /** Phase 6 信息缺口（与 v1 decider JSON 同一 wire schema；id 由 host 在汇总时分配）。 */
+    information_gaps?: {
+        question: string;
+        why_needed: string;
+        suggested_source?: string;
+    }[];
+    gaps_block_conclusion?: boolean;
 }
 /** 灰区裁决输出。 */
 export type GrayVerdict = 'same' | 'different' | 'uncertain';
@@ -246,6 +254,15 @@ interface ConsensusResultBase {
     };
     /** Phase 6 授权调用结果（仅 plurality_decider 路径有值）。 */
     authorized?: 'authorize' | 'refuse' | 'undecidable' | null;
+    /**
+     * Phase 6 最终确认轮汇总的信息缺口（恒存在；Phase 6 之前终态取 []）。
+     * 与 v1 的 DeliberationResult.informationGaps 同一语义；v2 的 flag 为 true
+     * 时不改变自身 status 与 action_items（union 无 partial，completed 强制
+     * 非空行动项），缺口与 flag 随结果暴露、由 host 按 Phase 1 闭环处理。
+     */
+    informationGaps: InformationGap[];
+    /** 任一最终确认投票人置 true ⇒ true（或聚合）。 */
+    gapsBlockConclusion: boolean;
     audit: ConsensusAudit;
     startedAt: string;
     finishedAt: string;

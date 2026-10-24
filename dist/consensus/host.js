@@ -239,6 +239,37 @@ export function detectTieGroups(ranked) {
  * quorum：|E| ≥ 2 且有效响应数 ≥ max(quorum_min, ceil(|E|/2))。
  * |E| < 2 → 准入时直接 blocked（不存在单模型 completed 分支）。
  */
+/**
+ * Phase 6 最终确认轮的缺口汇总（纯函数）。
+ *
+ * 输入为本轮各投票人已解析的缺口（每人自带 gap-N 编号，仅本轮内有效）。
+ * 汇总规则：跨投票人取并集、按首次出现顺序重编号、按去空白后的 question
+ * 去重、上限 10 条；flag 取或。超出部分截断并由调用方记 parseErrors
+ *（本函数通过 `truncated` 告知是否发生截断，不直接写审计）。
+ * 注意：输入顺序即投票人顺序（E 顺序），汇总结果与之确定性一致。
+ */
+export function aggregateConfirmationGaps(perVoter) {
+    const seen = new Set();
+    const gaps = [];
+    let block = false;
+    let truncated = false;
+    for (const { gaps: voterGaps, block: voterBlock } of perVoter) {
+        if (voterBlock)
+            block = true;
+        for (const g of voterGaps) {
+            const key = g.question.trim();
+            if (seen.has(key))
+                continue;
+            seen.add(key);
+            if (gaps.length >= 10) {
+                truncated = true;
+                continue;
+            }
+            gaps.push({ ...g, id: `gap-${gaps.length + 1}` });
+        }
+    }
+    return { gaps, block, truncated };
+}
 export function checkQuorum(eligibleCount, validResponses, quorumMin) {
     if (eligibleCount < 2) {
         return { ok: false, reason: `eligible deliberators ${eligibleCount} < 2` };

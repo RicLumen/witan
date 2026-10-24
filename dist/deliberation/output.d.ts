@@ -130,4 +130,18 @@ export interface ParsedDecision {
     gapErrors: string[];
 }
 /** Strict decision parse. No substring guessing (R08). */
+/**
+ * Shared information-gap parser (v1 decider JSON and v2 Phase 6
+ * confirmation JSON use the same wire schema). Lenient by design:
+ * malformed entries are dropped and reported through `pushError`,
+ * never thrown; ids are assigned in kept order (gap-1, gap-2, …).
+ * The caller owns the error prefix (v1: `decision.`, v2: `phase6:<voter>: `)
+ * and decides what a reported error means — for both protocols a
+ * gap-format problem must never fail the decision/vote itself.
+ * Cap: 10 gaps; extras are dropped with a single error note.
+ */
+export declare function parseInformationGaps(rawGaps: unknown, rawFlag: unknown, pushError: (message: string) => void): {
+    gaps: InformationGap[];
+    block: boolean;
+};
 export declare function parseDecision(raw: unknown, errors: string[]): ParsedDecision;
