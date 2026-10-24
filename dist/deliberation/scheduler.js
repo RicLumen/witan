@@ -180,6 +180,13 @@ export class QuotaScheduler {
         this.maxTotalCalls = maxTotalCalls;
         this.ledger = ledger;
         this.options = options;
+        const seed = options.initialCallsMade;
+        if (seed !== undefined) {
+            if (!Number.isInteger(seed) || seed < 0 || seed > maxTotalCalls) {
+                throw new Error(`QuotaScheduler: initialCallsMade must be an integer within [0, ${maxTotalCalls}]`);
+            }
+            this.totalCalls = seed;
+        }
     }
     async schedule(participant, quota, fn, signal = currentSignal(this.options.signal)) {
         const groups = this.options.quotaGroups;

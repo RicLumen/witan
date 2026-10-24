@@ -4,13 +4,21 @@ import { type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger } from '../deliberation/scheduler.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
+import type { Checkpoint } from '../deliberation/checkpoint.js';
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
     load(): Job[];
     save(jobs: Job[]): void;
 }
+/** Durable checkpoint backing (spec: docs/protocols/checkpoint-resume.md). */
+export interface CheckpointStore {
+    load(): Checkpoint[];
+    save(checkpoints: Checkpoint[]): void;
+    delete(jobId: string): void;
+}
 export interface JobManagerOptions {
     jobStore?: JobStore;
+    checkpointStore?: CheckpointStore;
     health?: PersistenceHealth;
     /** Inject the shared quota ledger (e.g. a persistence-backed one). */
     ledger?: QuotaLedger;
@@ -30,6 +38,11 @@ export interface Job {
      */
     resultV2?: ConsensusResultV2;
     protocol?: 'v1' | 'v2';
+    /** Latest checkpoint summary (item 4 slice 1; slice 3 surfaces it as the checkpointed view). Cleared at terminal settlement. */
+    checkpoint?: {
+        phase: string;
+        updated_at: string;
+    };
     error?: string;
     /**
      * reasoning_effort diagnostics snapshot (runtime spec §5): one
@@ -71,6 +84,7 @@ export declare class JobManager {
     private readonly controllers;
     private readonly tasks;
     private readonly jobStore?;
+    private readonly checkpointStore?;
     private readonly health?;
     constructor(getConfig: () => WitanConfig, opts?: JobManagerOptions);
     /** Value for the `persistence` response field; undefined in healthy durable mode. */
@@ -85,6 +99,14 @@ export declare class JobManager {
      * to its successor now.
      */
     private persistFinished;
+    /**
+     * Item 4: like persistFinished, but reports whether the save was
+     * confirmed. A disabled writer or a failed save is NOT a success —
+     * the caller must not delete checkpoints on an unconfirmed save.
+     */
+    private persistFinishedConfirmed;
+    /** Oldest terminal jobs beyond the cap, in eviction order (memory only). */
+    private evictionCandidates;
     /** Permanently stop this manager (and its quota ledger) from writing. */
     private disableWrites;
     static validateStatusArgs(raw: unknown): string;

@@ -9,6 +9,7 @@
  */
 import type { Job } from '../mcp/jobs.js';
 import type { PersistenceHealth } from './health.js';
+import { type Checkpoint } from '../deliberation/checkpoint.js';
 export declare const SCHEMA_VERSION = 1;
 export declare class FileJobStore {
     private readonly path;
@@ -18,6 +19,17 @@ export declare class FileJobStore {
     load(): Job[];
     /** Persist the full terminal-job set (array order = insertion order). */
     save(jobs: Job[]): void;
+}
+export declare class FileCheckpointStore {
+    private readonly path;
+    private readonly health?;
+    constructor(path: string, health?: PersistenceHealth | undefined);
+    /** Load all checkpoints (one per job, latest only) in file order. Throws on corruption/version. */
+    load(): Checkpoint[];
+    /** Persist the full checkpoint set (one entry per job). */
+    save(checkpoints: Checkpoint[]): void;
+    /** Delete one job's checkpoint (no-op when absent). Persists the trimmed set. */
+    delete(jobId: string): void;
 }
 export interface QuotaSnapshot {
     schema_version: typeof SCHEMA_VERSION;

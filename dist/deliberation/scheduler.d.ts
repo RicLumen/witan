@@ -50,6 +50,15 @@ export declare class QuotaLedger {
 }
 export interface SchedulerOptions extends RetryOptions {
     quotaGroups?: Record<string, string>;
+    /**
+     * Resume seed (spec: checkpoint-resume): the checkpoint's calls_made.
+     * Initializes totalCalls so the call budget continues across resume
+     * instead of resetting. The seed itself triggers no charge, and a
+     * seed equal to the cap still permits restoring saved outputs —
+     * only new attempts are budget-refused. Must be an integer within
+     * [0, maxTotalCalls].
+     */
+    initialCallsMade?: number;
 }
 export declare class QuotaScheduler {
     private readonly maxTotalCalls;

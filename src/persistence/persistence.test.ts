@@ -17,7 +17,9 @@ import { QuotaLedger, QuotaExceededError, type QuotaPersistence } from '../delib
 import { HandoffStore } from '../handoff/store.js';
 import type { WitanConfig } from '../config/types.js';
 import { PersistenceError, PersistenceHealth } from './health.js';
-import { FileJobStore, FileQuotaStore, type QuotaSnapshot } from './stores.js';
+import { FileCheckpointStore, FileJobStore, FileQuotaStore, type QuotaSnapshot } from './stores.js';
+import type { Checkpoint } from '../deliberation/checkpoint.js';
+import { SUMMARIZER_PROMPT } from '../deliberation/prompts.js';
 import { ensureStateDir } from './durable-fs.js';
 import { HandoffLog, readCommittedLog, type HandoffEvent } from './handoff-log.js';
 import { StateLock } from './state-dir.js';
@@ -60,6 +62,21 @@ async function waitForStatus(manager: JobManager, id: string, status: string): P
     if (Date.now() > deadline) throw new Error(`job did not reach status ${status}`);
     await new Promise((r) => setTimeout(r, 10));
   }
+}
+
+/** Complete v1 engine state consistent with a phase (rounds length follows the boundary). */
+function v1State(phase: string, maxRounds: number): unknown {
+  const n = phase === 'preflight' ? 0 : phase.startsWith('round:') ? Number(phase.slice('round:'.length)) : maxRounds;
+  return {
+    rounds: Array.from({ length: n }, (_, i) => ({ round: i + 1, blind: i === 0, responses: [{ participant: 'a', ok: true, text: 'x' }] })),
+    summaryMarkdown: '',
+    summaryStatus: phase === 'summarize' || phase === 'verify' ? 'ok' : 'skipped',
+    verification: phase === 'verify' ? { status: 'passed', verifier: 'a', issues: [], verifiedConclusion: '', rawText: '' } : null,
+    stages: [],
+    parseErrors: [],
+    degraded: [],
+    startedAt: 't0',
+  };
 }
 
 function v1Job(id: string): Job {
@@ -1271,4 +1288,251 @@ describe('bootstrap and export (acceptance 5, 8, 10)', () => {
       state.lock.release();
     }
   }, 60000);
+});
+
+describe('checkpoint store (item 4 slice 1)', () => {
+  const cp = (jobId: string, phase: string): Checkpoint => ({
+    schema_version: 1,
+    job_id: jobId,
+    protocol: 'v1',
+    phase,
+    state: v1State(phase, 2),
+    calls_made: 3,
+    topic: 't',
+    max_rounds: 2,
+    roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+    frozen_roster: {
+      deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+      degraded: [], participants: [{ id: 'a', transport: 'mock' }],
+    },
+    updated_at: 't0',
+  });
+
+  it('round-trips one checkpoint per job through real files, latest only', () => {
+    const store = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    expect(store.load()).toEqual([]);
+    store.save([cp('j1', 'round:1')]);
+    store.save([cp('j1', 'round:2'), cp('j2', 'preflight')]);
+    const loaded = store.load();
+    expect(loaded.map((c) => `${c.job_id}@${c.phase}`)).toEqual(['j1@round:2', 'j2@preflight']);
+  });
+
+  it('delete removes only that job, and corrupt/versioned files are fatal', () => {
+    const store = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    store.save([cp('j1', 'round:1'), cp('j2', 'preflight')]);
+    store.delete('j1');
+    expect(store.load().map((c) => c.job_id)).toEqual(['j2']);
+    store.delete('missing');
+    expect(store.load().map((c) => c.job_id)).toEqual(['j2']);
+    writeFileSync(join(dir, 'checkpoints.json'), JSON.stringify({ schema_version: 2, checkpoints: [] }));
+    expect(() => store.load()).toThrow('schema_version');
+    writeFileSync(join(dir, 'checkpoints.json'), '{not json');
+    expect(() => store.load()).toThrow('corrupt');
+    const leaked = cp('j3', 'round:1');
+    (leaked.frozen_roster.participants as unknown as Record<string, unknown>[])[0].api_key = 'sk-secret';
+    writeFileSync(join(dir, 'checkpoints.json'), JSON.stringify({ schema_version: 1, checkpoints: [leaked] }));
+    expect(() => store.load()).toThrow('api_key');
+  });
+
+  it('rejects checkpoints whose v1 state internals are malformed', () => {
+    const store = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const broken = cp('j1', 'round:1');
+    (broken.state as { rounds: unknown }).rounds = [null];
+    store.save([broken]);
+    expect(() => store.load()).toThrow('rounds[0]');
+  });
+});
+
+describe('checkpoint integration (item 4 slice 1)', () => {
+  const cpFor = (jobId: string, phase: string): Checkpoint => ({
+    schema_version: 1,
+    job_id: jobId,
+    protocol: 'v1',
+    phase,
+    state: v1State(phase, 1),
+    calls_made: 0,
+    topic: 't',
+    max_rounds: 1,
+    roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+    frozen_roster: {
+      deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+      degraded: [], participants: [{ id: 'a', transport: 'mock' }],
+    },
+    updated_at: 't0',
+  });
+
+  it('writes boundary checkpoints during a run and deletes at terminal settlement', async () => {
+    const jobStore = new FileJobStore(join(dir, 'jobs.json'));
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const manager = new JobManager(mockConfig, { jobStore, checkpointStore });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementationOnce(() => gate.then(() => 'late reply'));
+    try {
+      const started = manager.start({ question: 'checkpoint me' });
+      // Preflight checkpoint lands before the first model call (which is gated).
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const found = (() => { try { return checkpointStore.load(); } catch { return []; } })();
+        if (found.some((c) => c.job_id === started.id)) break;
+        if (Date.now() > deadline) throw new Error('preflight checkpoint never landed');
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(checkpointStore.load().find((c) => c.job_id === started.id)?.phase).toBe('preflight');
+      expect(manager.get(started.id)?.checkpoint?.phase).toBe('preflight');
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(['completed', 'partial', 'blocked', 'failed']).toContain(finished.status);
+      // Settlement deleted the checkpoint and cleared the summary.
+      expect(checkpointStore.load().some((c) => c.job_id === started.id)).toBe(false);
+      expect(finished.checkpoint).toBeUndefined();
+      expect(new FileJobStore(join(dir, 'jobs.json')).load().find((j) => j.id === started.id)?.checkpoint).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
+
+  it('startup reconciliation deletes checkpoints of terminal jobs, keeps others', () => {
+    const jobStore = new FileJobStore(join(dir, 'jobs.json'));
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    jobStore.save([v1Job('j-done')]);
+    checkpointStore.save([cpFor('j-done', 'round:1'), cpFor('j-live', 'round:1')]);
+    new JobManager(mockConfig, { jobStore, checkpointStore });
+    expect(checkpointStore.load().map((c) => c.job_id)).toEqual(['j-live']);
+  });
+
+  it('eviction keeps a job whose checkpoint delete fails, evicts one whose delete succeeds', async () => {
+    const path = join(dir, 'jobs.json');
+    const jobs = Array.from({ length: 101 }, (_, i) => v1Job(`j${i}`));
+    writeFileSync(path, JSON.stringify({ schema_version: 1, jobs }));
+    const real = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const failing = {
+      load: () => real.load(),
+      save: (cps: Checkpoint[]) => real.save(cps),
+      delete: (id: string) => { if (id === 'j1') throw new Error('delete failed (injected)'); real.delete(id); },
+    };
+    const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path), checkpointStore: failing });
+    // j1 is the oldest in memory after the constructor's newest-100 trim.
+    // Its checkpoint is written AFTER construction: this simulates a job
+    // whose own settlement delete failed (startup reconciliation would
+    // have removed a pre-existing one, since j1 is terminal on disk).
+    real.save([cpFor('j1', 'round:1')]);
+    const started = manager.start({ question: 'evict me' });
+    await waitTerminal(manager, started.id);
+    const saved = new FileJobStore(path).load().map((j) => j.id);
+    expect(saved).toContain('j1'); // retained: checkpoint delete failed
+    expect(saved).toContain(started.id);
+    expect(real.load().map((c) => c.job_id)).toContain('j1');
+    expect(real.load().some((c) => c.job_id === started.id)).toBe(false);
+
+    // Same setup with a working delete: the candidate is evicted with its checkpoint.
+    const dir2 = mkdtempSync(join(tmpdir(), 'witan-persist-'));
+    try {
+      const path2 = join(dir2, 'jobs.json');
+      writeFileSync(path2, JSON.stringify({ schema_version: 1, jobs }));
+      const real2 = new FileCheckpointStore(join(dir2, 'checkpoints.json'));
+      const manager2 = new JobManager(mockConfig, { jobStore: new FileJobStore(path2), checkpointStore: real2 });
+      real2.save([cpFor('j1', 'round:1')]);
+      const started2 = manager2.start({ question: 'evict me too' });
+      await waitTerminal(manager2, started2.id);
+      const saved2 = new FileJobStore(path2).load().map((j) => j.id);
+      expect(saved2).not.toContain('j1');
+      expect(real2.load().map((c) => c.job_id)).not.toContain('j1');
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', () => {
+  it('a timed-out shutdown blocks eviction deletes and settlement saves', async () => {
+    const path = join(dir, 'jobs.json');
+    const jobs = Array.from({ length: 101 }, (_, i) => v1Job(`j${i}`));
+    writeFileSync(path, JSON.stringify({ schema_version: 1, jobs }));
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path), checkpointStore });
+    // Post-construction checkpoint for the oldest in-memory job (j1):
+    // its eviction at the next settlement must not write after disable.
+    checkpointStore.save([{
+      schema_version: 1, job_id: 'j1', protocol: 'v1', phase: 'round:1', state: v1State('round:1', 1),
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [{ id: 'a', transport: 'mock' }],
+      },
+      updated_at: 't0',
+    }]);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const ready = new Promise<void>((r) => { entered = r; });
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementationOnce(() => {
+      entered();
+      return gate.then(() => 'late reply');
+    });
+    try {
+      const started = manager.start({ question: 'shutdown me' });
+      await ready; // task is hanging in round 1 before shutdown is called
+      await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(finished.status).toBe('failed'); // aborted by shutdown
+      // Nothing was written after the timeout: jobs file untouched,
+      // the eviction candidate's checkpoint still present, and the
+      // failed job's preflight checkpoint (written while enabled) stays
+      // because its settlement delete is gated too.
+      expect(new FileJobStore(path).load().map((j) => j.id)).toHaveLength(101);
+      expect(checkpointStore.load().map((c) => c.job_id)).toContain('j1');
+      expect(checkpointStore.load().map((c) => c.job_id)).toContain(started.id);
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
+
+  it('a checkpoint emitted after a timed-out shutdown is dropped by the sink gate', async () => {
+    // Unlike the test above (which hangs in round 1 and aborts before
+    // any further checkpoint), this one hangs the SUMMARIZE call: the
+    // provider mock ignores the abort signal, so when it resolves after
+    // the shutdown timeout the engine reaches emitCheckpointFor
+    // ('summarize') with no throwIfAborted in between — the sink gate
+    // itself is what must drop the write.
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(join(dir, 'jobs.json')), checkpointStore });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const enteredGate = new Promise<void>((r) => { entered = r; });
+    const orig = MockProvider.prototype.chat;
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementation(function (
+      this: MockProvider, ...args: Parameters<MockProvider['chat']>
+    ) {
+      if (args[1] === SUMMARIZER_PROMPT) {
+        entered();
+        return gate.then(() => 'mock reply');
+      }
+      return orig.call(this, ...args);
+    });
+    try {
+      const started = manager.start({ question: 'shutdown me' });
+      await enteredGate; // task is hanging in summarize; round:2 already checkpointed
+      await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(finished.status).toBe('failed'); // aborted by shutdown at the verify stage
+      // The sink saw the post-shutdown summarize checkpoint and dropped
+      // it: the store keeps one checkpoint per job (latest only), so the
+      // on-disk entry stays at the last pre-disable boundary (round:2)
+      // instead of advancing to summarize — and the settlement save
+      // never created a jobs file either.
+      expect(checkpointStore.load().filter((c) => c.job_id === started.id).map((c) => c.phase))
+        .toEqual(['round:2']);
+      expect(existsSync(join(dir, 'jobs.json'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
 });

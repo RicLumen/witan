@@ -10,6 +10,7 @@
 import type { Job } from '../mcp/jobs.js';
 import type { PersistenceHealth } from './health.js';
 import { readFileIfExists, writeFileAtomicSync } from './durable-fs.js';
+import { validateCheckpoint, type Checkpoint } from '../deliberation/checkpoint.js';
 
 export const SCHEMA_VERSION = 1;
 
@@ -74,6 +75,48 @@ export class FileJobStore {
     } catch (err) {
       throw this.health ? this.health.fail('jobs save', err) : err;
     }
+  }
+}
+
+// ----------------------------------------------------------- checkpoints
+
+export class FileCheckpointStore {
+  constructor(
+    private readonly path: string,
+    private readonly health?: PersistenceHealth
+  ) {}
+
+  /** Load all checkpoints (one per job, latest only) in file order. Throws on corruption/version. */
+  load(): Checkpoint[] {
+    const text = readFileIfExists(this.path);
+    if (text === undefined) return [];
+    const parsed = parseVersioned(text, 'checkpoints.json');
+    if (!Array.isArray(parsed.checkpoints)) {
+      throw new Error('checkpoints.json: corrupt state file ("checkpoints" is not an array); refusing to start from empty state');
+    }
+    return parsed.checkpoints.map((raw, i) => {
+      try {
+        return validateCheckpoint(raw);
+      } catch (err) {
+        throw new Error(`checkpoints.json: corrupt state file (checkpoints[${i}]: ${(err as Error).message}); refusing to start from empty state`);
+      }
+    });
+  }
+
+  /** Persist the full checkpoint set (one entry per job). */
+  save(checkpoints: Checkpoint[]): void {
+    this.health?.assertWritable('checkpoints save');
+    try {
+      writeFileAtomicSync(this.path, JSON.stringify({ schema_version: SCHEMA_VERSION, checkpoints }));
+    } catch (err) {
+      throw this.health ? this.health.fail('checkpoints save', err) : err;
+    }
+  }
+
+  /** Delete one job's checkpoint (no-op when absent). Persists the trimmed set. */
+  delete(jobId: string): void {
+    const kept = this.load().filter((c) => c.job_id !== jobId);
+    this.save(kept);
   }
 }
 

@@ -25,6 +25,7 @@ import { withProviderScope } from '../providers/factory.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
+import type { Checkpoint } from '../deliberation/checkpoint.js';
 
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
@@ -32,8 +33,16 @@ export interface JobStore {
   save(jobs: Job[]): void;
 }
 
+/** Durable checkpoint backing (spec: docs/protocols/checkpoint-resume.md). */
+export interface CheckpointStore {
+  load(): Checkpoint[];
+  save(checkpoints: Checkpoint[]): void;
+  delete(jobId: string): void;
+}
+
 export interface JobManagerOptions {
   jobStore?: JobStore;
+  checkpointStore?: CheckpointStore;
   health?: PersistenceHealth;
   /** Inject the shared quota ledger (e.g. a persistence-backed one). */
   ledger?: QuotaLedger;
@@ -55,6 +64,8 @@ export interface Job {
    */
   resultV2?: ConsensusResultV2;
   protocol?: 'v1' | 'v2';
+  /** Latest checkpoint summary (item 4 slice 1; slice 3 surfaces it as the checkpointed view). Cleared at terminal settlement. */
+  checkpoint?: { phase: string; updated_at: string };
   error?: string;
   /**
    * reasoning_effort diagnostics snapshot (runtime spec §5): one
@@ -102,17 +113,30 @@ export class JobManager {
   private readonly controllers = new Map<string, AbortController>();
   private readonly tasks = new Map<string, Promise<void>>();
   private readonly jobStore?: JobStore;
+  private readonly checkpointStore?: CheckpointStore;
   private readonly health?: PersistenceHealth;
 
   constructor(private readonly getConfig: () => WitanConfig, opts: JobManagerOptions = {}) {
     this.ledger = opts.ledger ?? new QuotaLedger();
     this.jobStore = opts.jobStore;
+    this.checkpointStore = opts.checkpointStore;
     this.health = opts.health;
     if (this.jobStore) {
       // Restore terminal jobs (array order = insertion order, which is
       // also the eviction tie-break). Running jobs are never persisted:
       // after a restart they honestly do not exist.
       const restored = this.jobStore.load().filter((j) => TERMINAL.has(j.status));
+      // Item 4: reconcile checkpoints against the FULL loaded terminal
+      // set BEFORE any trim — a checkpoint whose job is terminal must
+      // never survive to resurrect it. Corrupt checkpoints fail
+      // startup, like corrupt jobs/quota (never serve from empty state).
+      if (this.checkpointStore) {
+        const terminalIds = new Set(restored.map((j) => j.id));
+        const checkpoints = this.checkpointStore.load();
+        if (checkpoints.some((c) => terminalIds.has(c.job_id))) {
+          this.checkpointStore.save(checkpoints.filter((c) => !terminalIds.has(c.job_id)));
+        }
+      }
       for (const job of restored.slice(-MAX_FINISHED_JOBS)) this.jobs.set(job.id, job);
     }
   }
@@ -139,6 +163,30 @@ export class JobManager {
     } catch {
       // Already recorded by health.fail inside the store.
     }
+  }
+
+  /**
+   * Item 4: like persistFinished, but reports whether the save was
+   * confirmed. A disabled writer or a failed save is NOT a success —
+   * the caller must not delete checkpoints on an unconfirmed save.
+   */
+  private persistFinishedConfirmed(): boolean {
+    if (!this.jobStore || this.writesDisabled) return false;
+    const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
+    try {
+      this.jobStore.save(finished);
+      return true;
+    } catch {
+      return false; // Already recorded by health.fail inside the store.
+    }
+  }
+
+  /** Oldest terminal jobs beyond the cap, in eviction order (memory only). */
+  private evictionCandidates(): Job[] {
+    const finished = [...this.jobs.values()]
+      .filter((j) => TERMINAL.has(j.status))
+      .sort((a, b) => (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt));
+    return finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS));
   }
 
   /** Permanently stop this manager (and its quota ledger) from writing. */
@@ -354,12 +402,26 @@ export class JobManager {
         max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
       };
 
+      const checkpointStore = this.checkpointStore;
       const result = await deliberate(topic, config, {
         onEvent: push,
         // Shared ledger: rpm/rpd enforced across jobs (R02).
         scheduler,
         signal,
         onEffortDiagnostics,
+        // Item 4 slice 1: boundary checkpoints (sync writes; a sink
+        // failure fails the run per fail-stop discipline). Volatile
+        // mode has no checkpoint store and never checkpoints.
+        checkpointJobId: checkpointStore ? job.id : undefined,
+        onCheckpoint: checkpointStore ? (cp) => {
+          // P1-2: after a timed-out shutdown this manager must never
+          // write again (the lock belongs to its successor). Skipping
+          // leaves an older, still-valid boundary on disk.
+          if (this.writesDisabled) return;
+          job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
+          const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
+          checkpointStore.save([...kept, cp]);
+        } : undefined,
       });
       throwIfAborted(signal);
       clearTimeout(budgetTimer);
@@ -376,11 +438,42 @@ export class JobManager {
       job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
       push(`failed: ${job.error}`);
     } finally {
-      this.evictFinished();
+      // Item 4 settlement order (P1-4): (1) evict only jobs whose
+      // checkpoints are confirmed deleted — a checkpoint must never
+      // outlive its job's durable terminal record, or a later eviction
+      // could leave a stale checkpoint to resurrect a terminal job;
+      // (2) clear this job's checkpoint summary and save the terminal
+      // set with confirmation; (3) only then delete this job's
+      // checkpoint. A delete failure here is covered by startup
+      // reconciliation (the job stays in the durable terminal set).
       // P1-1: settlement + persistence share one boundary, inside the
       // task and before provider-scope teardown. By the time the outer
       // promise settles, the terminal snapshot is already durable.
-      if (TERMINAL.has(job.status)) this.persistFinished();
+      if (this.checkpointStore && !this.writesDisabled) {
+        for (const candidate of this.evictionCandidates()) {
+          try {
+            this.checkpointStore.delete(candidate.id);
+            this.jobs.delete(candidate.id);
+          } catch {
+            // Retain the candidate: its checkpoint still exists, so it
+            // must stay in the durable set.
+          }
+        }
+      } else if (!this.checkpointStore) {
+        this.evictFinished();
+      }
+      // Note: the settlement checkpoint delete below is already gated:
+      // persistFinishedConfirmed() returns false when writes are disabled.
+      if (TERMINAL.has(job.status)) {
+        job.checkpoint = undefined;
+        if (this.persistFinishedConfirmed() && this.checkpointStore) {
+          try {
+            this.checkpointStore.delete(job.id);
+          } catch {
+            // Startup reconciliation deletes it (job is terminal on disk).
+          }
+        }
+      }
     }
   }
 }
