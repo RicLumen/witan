@@ -71,10 +71,10 @@ interface InformationGap {
 ### 结果字段与结论语义
 
 - **v1**：`DeliberationResult` 新增**必填**字段 `informationGaps: InformationGap[]`（无缺口时为 `[]`）与 `gapsBlockConclusion: boolean`（无缺口时为 false；flag 必须随结果暴露，host 才能据此决定是否补料——实现期核对发现单字段不足以承载，故为两个字段）。命名约定：decider JSON 字段与缺口对象内字段均为 snake_case（`information_gaps` / `gaps_block_conclusion` / `why_needed` / `suggested_source`，与既有 decider JSON 的 `approved_actions` 一致）；结果顶层字段为 camelCase（与既有 `actionItems` / `parseErrors` 一致），两者不要混用。注意：v1 结果字段集由 exact-key 测试锁定（现为 15 字段），本项使其变为 17 字段，测试同步更新——字段「恒存在」而非「有时存在」，与 v2 `authorized` 字段的先例一致。
-- **v2**：三个结果变体（completed / blocked / deadlock）各新增必填字段 `informationGaps` 与 `gapsBlockConclusion`（base 字段集 +2：completed 变体字段集由 26 变 28，blocked / deadlock 由 21 变 23；字段恒存在，Phase 6 之前终态的变体取 `[]` / false）。**不新增结果状态**：v2 结果是 status 判别的 union，加状态是侵入式变更；缺口以字段承载，状态词汇不动。
+- **v2**：三个结果变体（completed / blocked / deadlock）各新增必填字段 `informationGaps` 与 `gapsBlockConclusion`（base 字段集 +2：completed 变体字段集由 26 变 28，blocked / deadlock 由 20 变 22——后两者不带可选的 `authorized` 字段（只有 completed 显式传入）；字段恒存在，Phase 6 之前终态的变体取 `[]` / false）。**不新增结果状态**：v2 结果是 status 判别的 union，加状态是侵入式变更；缺口以字段承载，状态词汇不动。
 - **`gapsBlockConclusion` 的语义**：为 true 时，结论因缺料不可信——此时 `actionItems` 强制为空（与 verification unknown 时清零同一保守方向：不可信的结论不许产出可执行动作）。为 false 且缺口非空时，结论成立、缺口仅为改进建议，host 自决是否补料。**v2 有一处有意的分歧**：v2 的 status union 没有 partial，且 completed 构造器强制非空行动项，因此 flag 为 true 时**不改变 v2 自身的 status 与 action_items**——flag 与缺口随结果暴露，host 按 Phase 1 闭环决定是否补料重开（witan 本就不执行，host 才是执行关口；v1 的 partial + 清空是同一保守方向在 v1 结果形态下的表达）。
 
-**默认值重标定（切片 2 附带）**：Phase 6 确认提示词增加缺口字段后，3 人默认配置的最坏情况上界由 199371 升至 200541，超过旧默认 cap 200000（准入拦截、零调用）；故默认 `budget_cap_tokens` 由 200000 调至 205000（+2.5%；启发式约束，用户可在 `consensus_v2` 配置中覆盖）。实测：4 人默认配置在改动前上界已达 252840（旧 cap 下同样拦截），属既有标定问题，不由本片扩大范围。
+**默认值重标定（切片 2 附带）**：Phase 6 确认提示词增加缺口字段后，3 人默认配置的最坏情况上界由 199371 升至 200541，超过旧默认 cap 200000（准入拦截、零调用；以上 3 人上界以议题「如何降低系统 P99 延迟？」测得，上界随议题长度变化）；故默认 `budget_cap_tokens` 由 200000 调至 205000（+2.5%；启发式约束，用户可在 `consensus_v2` 配置中覆盖）。实测：4 人默认配置在改动前上界已达 252840（旧 cap 下同样拦截），属既有标定问题，不由本片扩大范围。说明：评审指出，压缩既有确认提示词语义载体也可塞进旧 cap；权衡后仍选小幅重标定——确认提示词是核心投票路径上经多轮评审的措辞，压缩它有模型行为回归风险（mock 测试无法捕捉），而 +2.5% 只是启发式准入约束的松动、用户可覆盖。故重标定是明确的策略选择，而非唯一可行路径。
 - 字段恒存在于终态 job 记录中（随现有终态落盘），host 事后可审计「这场会报过哪些缺」。
 
 ### Host 闭环（Phase 1，推荐）
