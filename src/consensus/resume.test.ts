@@ -567,6 +567,11 @@ describe('v2 phase-6 confirm deadline vs caller abort (item 4 slice 3, review ro
     expect(confirmCalls.length).toBeGreaterThanOrEqual(3);
     expect(result.phases.some((p) => p.phase === 'phase6')).toBe(true);
     expect(result.parseErrors.some((e) => e.includes('timed out after 1000ms'))).toBe(true);
+    // Per-voter binding, not just a substring somewhere: each voter's
+    // first-round confirm timed out (deadline recorded per call key).
+    for (const voter of ['alice', 'bob', 'carol']) {
+      expect(result.parseErrors.some((e) => e.includes(`phase6:${voter}:r1: timed out after 1000ms`))).toBe(true);
+    }
     expect(['partial', 'blocked', 'deadlock']).toContain(result.status);
   }, 120000);
 });

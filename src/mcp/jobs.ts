@@ -297,6 +297,10 @@ export class JobManager {
             : typeof err === 'string' && err
               ? err
               : 'unknown error';
+          // An Error subclass could carry a non-string message without
+          // throwing; the reject site below interpolates it, so pin the
+          // type here rather than trusting the declared type.
+          if (typeof message !== 'string') message = 'unknown error';
         } catch {
           message = 'unknown error';
         }

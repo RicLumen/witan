@@ -12,14 +12,22 @@ describe('withProviderScope teardown', () => {
     // Registration happens in resolveParticipants (not createProvider):
     // onProvider patches the registered instance's dispose, so the
     // teardown below exercises the real scope path JobManager uses.
-    await expect(withProviderScope(async () => {
-      await resolveParticipants(['x'], { x: { transport: 'mock' } }, undefined, {
-        onProvider: (p) => {
-          p.dispose = async () => { throw new Error('dispose boom'); };
-        },
+    let caught: unknown;
+    try {
+      await withProviderScope(async () => {
+        await resolveParticipants(['x'], { x: { transport: 'mock' } }, undefined, {
+          onProvider: (p) => {
+            p.dispose = async () => { throw new Error('dispose boom'); };
+          },
+        });
+        return 'ok';
       });
-      return 'ok';
-    })).rejects.toThrow('Provider resource cleanup failed');
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect((caught as AggregateError).message).toMatch('Provider resource cleanup failed');
+    expect((caught as AggregateError).errors).toHaveLength(1);
   });
 
   it('resolves when dispose is clean', async () => {

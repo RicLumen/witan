@@ -631,3 +631,109 @@ describe('review-round-3 fixes (item 4 slice 3)', () => {
     }
   }, 60000);
 });
+
+describe('review-round-4 fixes (item 4 slice 3)', () => {
+  function fakeRunningJob(
+    manager: JobManager,
+    id: string,
+    holder?: { current: import('../deliberation/checkpoint.js').PendingStage | undefined },
+  ): void {
+    const job: Job = { id, status: 'running', startedAt: new Date().toISOString(), progress: [] };
+    manager['jobs'].set(id, job);
+    manager['controllers'].set(id, new AbortController());
+    manager['tasks'].set(id, new Promise(() => {}));
+    if (holder) manager['pendingHolders'].set(id, holder);
+  }
+
+  it('flush product resumes with its real count: persisted, dispatched, final', async () => {
+    const { QuotaScheduler } = await import('../deliberation/scheduler.js');
+    // Capture with max_rounds 2: the round:1 checkpoint's frozen
+    // max_rounds must allow a round 2 on resume (the shared helper's
+    // max_rounds 1 would skip straight to summarize).
+    const v1Config2 = (): import('../config/types.js').WitanConfig => ({
+      ...v1Config(),
+      deliberation: { max_rounds: 2 },
+    });
+    const captured = new Map<string, Checkpoint>();
+    const capMocks: Record<string, MockProvider> = {
+      alice: new MockProvider('alice'),
+      bob: new MockProvider('bob'),
+    };
+    await deliberate('resume me', v1Config2(), {
+      createProvider: (id: string) => capMocks[id],
+      checkpointJobId: 'witan-chain',
+      onCheckpoint: (cp) => { captured.set(cp.phase, JSON.parse(JSON.stringify(cp)) as Checkpoint); },
+    });
+    const cp = captured.get('round:1');
+    if (!cp) throw new Error('no round:1 checkpoint');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      // Flush half, all real: seed from the boundary, then real
+      // dispatches up to 199 through the manager's own ledger.
+      const scheduler = new QuotaScheduler(200, manager['ledger'], { initialCallsMade: cp.calls_made });
+      manager['schedulers'].set('witan-chain', scheduler);
+      fakeRunningJob(manager, 'witan-chain', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      while (scheduler.callsMade < 199) {
+        await scheduler.schedule('alice', undefined, async () => 'x');
+      }
+      expect(scheduler.callsMade).toBe(199);
+      await manager.shutdown(50);
+      const stored = stores._getCps().find((c) => c.job_id === 'witan-chain')!;
+      expect(stored.calls_made).toBe(199);
+      expect(stored.pending?.phase).toBe('round:2');
+    } finally {
+      await manager.shutdown();
+    }
+    // Resume half: the ACTUAL flush product, not a hand-written seed.
+    // (Config max_rounds is irrelevant here — the frozen 2 governs.)
+    const manager2 = new JobManager(v1Config2, stores);
+    try {
+      const resumed = manager2.resume({ job_id: 'witan-chain' });
+      await waitTerminal(resumed);
+      expect(['completed', 'partial', 'blocked']).toContain(resumed.status);
+      // Final 200 distinguishes the three implementations: unseeded
+      // would report only fresh dispatches (3), result-only seed
+      // addition would report 199 + 3 = 202, a truly seeded scheduler
+      // caps at 200 (exactly one fresh dispatch fit: round-2 bob).
+      expect(resumed.result?.callsMade).toBe(200);
+      const round2 = resumed.result?.rounds?.find((r) => r.round === 2);
+      expect(round2?.responses?.find((x) => x.participant === 'bob')?.ok).toBe(true);
+      expect(resumed.result?.stages?.find((s) => s.stage === 'summarize')?.status).toBe('failed');
+    } finally {
+      await manager2.shutdown();
+    }
+  }, 60000);
+
+  it('trackTask survives a real scope-teardown AggregateError on a paused job', async () => {
+    const { resolveParticipants, withProviderScope } = await import('../providers/factory.js');
+    const stores = memStores();
+    const manager = new JobManager(v1Config, stores);
+    try {
+      const job: Job = { id: 'witan-scope-pause', status: 'running', startedAt: new Date().toISOString(), progress: ['paused for resume'] };
+      manager['jobs'].set(job.id, job);
+      // Real scope path: resolveParticipants registers the provider,
+      // onProvider breaks its dispose, teardown throws AggregateError
+      // after the body settled — the exact post-settle rejection
+      // trackTask's pause guard must survive.
+      const task: Promise<void> = withProviderScope(async () => {
+        await resolveParticipants(['x'], { x: { transport: 'mock' } }, undefined, {
+          onProvider: (p) => {
+            p.dispose = async () => { throw new Error('dispose boom'); };
+          },
+        });
+        return 'ok';
+      }).then(() => {});
+      manager['trackTask'](job, task);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(manager.get('witan-scope-pause')?.status).toBe('running');
+      expect(stores.jobStore.load()).toEqual([]);
+      expect(manager['tasks'].has('witan-scope-pause')).toBe(false);
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+});
