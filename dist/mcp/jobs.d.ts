@@ -4,7 +4,7 @@ import { type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger } from '../deliberation/scheduler.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
-import type { Checkpoint } from '../deliberation/checkpoint.js';
+import { type Checkpoint } from '../deliberation/checkpoint.js';
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
     load(): Job[];
@@ -124,7 +124,55 @@ export declare class JobManager {
     get(id: string): Job | undefined;
     /** Evict oldest finished jobs down to cap. Never touches active jobs (R01). */
     private evictFinished;
+    /**
+     * Item 4 settlement order (P1-4), shared by run() and runResume():
+     * (1) evict only jobs whose checkpoints are confirmed deleted — a
+     * checkpoint must never outlive its job's durable terminal record,
+     * or a later eviction could leave a stale checkpoint to resurrect a
+     * terminal job; (2) clear this job's checkpoint summary and save
+     * the terminal set with confirmation; (3) only then delete this
+     * job's checkpoint. A delete failure here is covered by startup
+     * reconciliation (the job stays in the durable terminal set).
+     * P1-1: settlement + persistence share one boundary, inside the
+     * task and before provider-scope teardown. By the time the outer
+     * promise settles, the terminal snapshot is already durable.
+     */
+    private settleJob;
     private run;
+    /**
+     * Item 4 slice 3: resume a checkpointed job. Occupancy is synchronous,
+     * BEFORE the first async op (spec P2): a job with a registered task —
+     * including a timed-out job whose background run continues — refuses
+     * resume, so the same checkpoint can never run twice. Resume never
+     * starts a fresh deliberation: no checkpoint, a terminal job, or a
+     * missing checkpoint store are all explicit errors, not fallbacks.
+     */
+    static validateResumeArgs(raw: unknown): string;
+    resume(rawArgs: unknown): Job;
+    /**
+     * Item 4 slice 3: the checkpointed view. Only when NO live job exists
+     * for the id and the stored checkpoint validates: the job is
+     * checkpointed, not unknown. Returns undefined when there is a live
+     * job or no checkpoint; throws on a corrupt checkpoint (fail-closed,
+     * never served as an empty state). The view is derived, never
+     * written back to jobs.json, and never assigned to Job.status.
+     */
+    checkpointedView(id: string): {
+        job_id: string;
+        status: 'checkpointed';
+        protocol: 'v1' | 'v2';
+        phase: string;
+        updated_at: string;
+    } | undefined;
+    /**
+     * Shared task bookkeeping for start() and resume(): the outer catch
+     * guards provider-scope teardown failures (a teardown throw after
+     * run() settled must still persist the outer terminal transition);
+     * the finally drops the task/controller so a settled job never
+     * blocks a later resume of the same id.
+     */
+    private trackTask;
+    private runResume;
 }
 /** Fixed return shape — hosts parse this, not our internals. */
 export declare function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Record<string, unknown>;
@@ -184,6 +232,20 @@ export declare const DELIBERATE_TOOL: {
     };
 };
 export declare const DELIBERATION_STATUS_TOOL: {
+    name: string;
+    description: string;
+    inputSchema: {
+        type: string;
+        properties: {
+            job_id: {
+                type: string;
+                description: string;
+            };
+        };
+        required: string[];
+    };
+};
+export declare const RESUME_DELIBERATION_TOOL: {
     name: string;
     description: string;
     inputSchema: {

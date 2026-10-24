@@ -202,11 +202,11 @@ stateCommand
 });
 program
     .command('mcp')
-    .description('Start the MCP server over stdio (deliberate / deliberation_status / handoff tools)')
+    .description('Start the MCP server over stdio (deliberate / deliberation_status / resume_deliberation / handoff tools)')
     .option('-c, --config <path>', 'config file path')
     .action(async (opts) => {
     const { runMcpServer } = await import('./mcp/server.js');
-    const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, jobToResult } = await import('./mcp/jobs.js');
+    const { JobManager, DELIBERATE_TOOL, DELIBERATION_STATUS_TOOL, RESUME_DELIBERATION_TOOL, jobToResult } = await import('./mcp/jobs.js');
     const { HandoffStore } = await import('./handoff/store.js');
     const { buildHandoffTools } = await import('./handoff/tools.js');
     const { PersistenceHealth } = await import('./persistence/health.js');
@@ -267,10 +267,29 @@ program
             {
                 definition: DELIBERATION_STATUS_TOOL,
                 handler: async (args) => {
-                    const job = manager.get(JobManager.validateStatusArgs(args));
-                    if (!job)
-                        throw new Error(`Unknown job_id: ${args.job_id}`);
-                    return jobToResult(job, manager.persistenceAnnotation());
+                    const id = JobManager.validateStatusArgs(args);
+                    const job = manager.get(id);
+                    if (job)
+                        return jobToResult(job, manager.persistenceAnnotation());
+                    // Item 4 slice 3: no live job, but a valid checkpoint exists —
+                    // the job is checkpointed, not unknown.
+                    const view = manager.checkpointedView(id);
+                    const ann = manager.persistenceAnnotation();
+                    if (view)
+                        return { ...view, ...(ann ? { persistence: ann } : {}) };
+                    throw new Error(`Unknown job_id: ${args.job_id}`);
+                },
+            },
+            {
+                definition: RESUME_DELIBERATION_TOOL,
+                handler: async (args) => {
+                    const job = manager.resume(args);
+                    const ann = manager.persistenceAnnotation();
+                    return {
+                        job_id: job.id, status: job.status,
+                        hint: 'poll deliberation_status with this job_id',
+                        ...(ann ? { persistence: ann } : {}),
+                    };
                 },
             },
             ...buildHandoffTools(handoffStore, (id) => manager.get(id), {
