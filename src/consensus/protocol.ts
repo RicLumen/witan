@@ -933,6 +933,13 @@ export async function deliberateV2(
   // can never match a later phase's calls even if the phase gate below
   // were skipped.
   const resumePending = resume?.pending;
+  /**
+   * Item 4 slice 3 fix (astra round 1 P1): phase-2 ballot keys whose
+   * restored response must NOT be reused because the frozen label map
+   * is missing or invalid. Restoring ranks under a fresh shuffle
+   * would silently re-target them; suppressing re-issues fresh.
+   */
+  const suppressedRestores = new Set<string>();
   let pendingPhase = '';
   const setPhasePending = (phase: string): void => {
     // Tracked unconditionally: restore gating is engine state (which
@@ -953,7 +960,9 @@ export async function deliberateV2(
     cls: CallClass, providerId: string, provider: AIProvider,
     prompt: string, what: string, extra: { timeoutMs?: number } = {}
   ): Promise<string | null> => {
-    const restored = resumePending?.phase === pendingPhase ? resumePending.responses?.[what] : undefined;
+    const restored = resumePending?.phase === pendingPhase && !suppressedRestores.has(what)
+      ? resumePending.responses?.[what]
+      : undefined;
     if (restored) {
       return restored.ok ? (restored.text ?? null) : null;
     }
@@ -1522,11 +1531,36 @@ export async function deliberateV2(
     // label order, which is the same sequence as the old code.
     const labelMaps = new Map<string, Map<string, string>>();
     for (const p of proposals) {
+      const key = `phase2:${p.author}`;
       const reused = resumePending?.phase === 'phase2' ? resumePending.labelMaps?.[p.author] : undefined;
+      const restoredResp = resumePending?.phase === 'phase2' ? resumePending.responses?.[key] : undefined;
       const mapping = new Map<string, string>();
-      if (reused) {
-        for (const [label, pid] of Object.entries(reused)) mapping.set(label, pid);
+      // A frozen map is usable only if it covers exactly the current
+      // proposal set, bijectively. Anything else (missing, truncated,
+      // or pointing at unknown proposals) cannot interpret a saved
+      // ballot: suppress the restore and re-issue fresh under a new
+      // shuffle instead of silently re-targeting the saved ranks.
+      // (Proposals are restored from the checkpoint, so the current
+      // set IS the paused run's set; the check is exact, not fuzzy.)
+      const pids = new Set(proposals.map((x) => x.proposal_id));
+      const vals = reused ? Object.values(reused) : [];
+      const validMap = reused !== undefined
+        && vals.length === pids.size
+        && vals.every((v) => pids.has(v))
+        && new Set(vals).size === vals.length;
+      if (validMap) {
+        for (const [label, pid] of Object.entries(reused!)) mapping.set(label, pid);
       } else {
+        if (restoredResp) {
+          suppressedRestores.add(key);
+          // Drop the seeded copy from the holder too, or a second
+          // pause would re-flush the saved text paired with this run's
+          // fresh map — the same mismatch, one pause later.
+          const cur = opts.pendingHolder?.current;
+          if (cur && cur.phase === 'phase2' && cur.responses?.[key] !== undefined) {
+            delete cur.responses[key];
+          }
+        }
         const others = shuffled(proposals.map((x) => x.proposal_id));
         others.forEach((pid, i) => mapping.set(LABELS[i], pid));
       }

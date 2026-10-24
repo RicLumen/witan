@@ -114,8 +114,16 @@ export class JobManager {
   private readonly tasks = new Map<string, Promise<void>>();
   /** Item 4 slice 3: set by shutdown(); runs that observe the abort take the pause path, never the failed path. */
   private pausing = false;
-  /** Item 4 slice 3: in-flight pending per running job (v1 only; v2 has no holder yet). Registered before the engine call, dropped in run()'s finally. */
+  /** Item 4 slice 3: in-flight pending per running job (v1 and v2). Registered before the engine call, dropped in run()/runResume()'s finally. */
   private readonly pendingHolders = new Map<string, { current: PendingStage | undefined }>();
+  /**
+   * Item 4 slice 3 fix (astra round 1 P2): per-job scheduler, so a
+   * pause flush can seed the resumed run's call budget from the live
+   * attempt count (boundary count + in-phase attempts, retries
+   * included) instead of the stale boundary count. Registered with
+   * the job's scheduler, dropped in the same finally.
+   */
+  private readonly schedulers = new Map<string, QuotaScheduler>();
   private readonly jobStore?: JobStore;
   private readonly checkpointStore?: CheckpointStore;
   private readonly health?: PersistenceHealth;
@@ -212,8 +220,10 @@ export class JobManager {
    * Wait for in-flight jobs and child processes. P1-2: if the deadline
    * hits, this manager is permanently write-disabled BEFORE the
    * caller releases the state lock — a late-settling task can then
-   * never overwrite the lock successor's snapshot. Resolves (never
-   * rejects on timeout) once no further disk write is possible.
+   * never overwrite the lock successor's snapshot. Resolves once no
+   * further disk write is possible; never rejects on timeout. The one
+   * rejection is a pause-flush failure (see below): it is reported
+   * AFTER cleanup, never instead of it.
    */
   /**
    * Item 4 slice 3: attach a job's in-flight pending to its latest stored
@@ -229,8 +239,17 @@ export class JobManager {
     if (!stored) return;
     const pending = this.pendingHolders.get(job.id)?.current;
     if (!pending) return;
+    // Item 4 slice 3 fix (astra round 1 P2): the flushed checkpoint's
+    // calls_made must cover the pending's settled calls, or the resumed
+    // run's budget seed under-counts them. The job's live scheduler
+    // total is exact (boundary + in-phase attempts, retries included);
+    // without a registered scheduler (e.g., a pre-fix job) fall back
+    // to the boundary count. In-flight-at-pause attempts stay
+    // double-counted on re-issue — the spec's documented exception,
+    // same as the crash path.
+    const callsMade = this.schedulers.get(job.id)?.callsMade ?? stored.calls_made;
     const kept = this.checkpointStore.load().filter((c) => c.job_id !== job.id);
-    this.checkpointStore.save([...kept, { ...stored, pending, updated_at: new Date().toISOString() }]);
+    this.checkpointStore.save([...kept, { ...stored, pending, calls_made: callsMade, updated_at: new Date().toISOString() }]);
   }
 
   shutdown(timeoutMs = 5000): Promise<void> {
@@ -239,9 +258,10 @@ export class JobManager {
     // are paused, not failed. This whole sequence runs synchronously
     // before the first await, so no engine emission can interleave
     // between the flush and the abort: each live job's latest boundary
-    // checkpoint is flushed with its in-flight pending (v1 holder; v2
-    // has no holder yet, so the boundary checkpoint stands as the
-    // recovery point). Jobs deliberately STAY in the map: a job that
+    // checkpoint is flushed with its in-flight pending (v1 and v2
+    // holders alike; a job with no holder yet falls back to its
+    // boundary checkpoint as the recovery point). Jobs deliberately
+    // STAY in the map: a job that
     // completes normally despite the abort still settles terminal and
     // persists its result; deleting it first would lose the result and
     // let settlement delete the flushed checkpoint. Runs that observe
@@ -251,17 +271,33 @@ export class JobManager {
     // persisted). A job with no checkpoint yet simply has no recovery
     // point (same as a crash before preflight).
     this.pausing = true;
+    // Item 4 slice 3 fix (astra round 1 P2): a flush failure for one
+    // job must not abort the whole shutdown (remaining flushes, all
+    // controller aborts, and the bounded cleanup would never run).
+    // Collect per-job failures, run the full sequence, then report
+    // them as one rejection after cleanup. The server logs shutdown
+    // rejections and exits non-zero, so a lost pause point is loud.
+    const flushErrors: { job: string; message: string }[] = [];
     for (const job of [...this.jobs.values()].filter((j) => !TERMINAL.has(j.status))) {
-      this.flushPauseCheckpoint(job);
+      try {
+        this.flushPauseCheckpoint(job);
+      } catch (err) {
+        flushErrors.push({ job: job.id, message: (err as Error).message ?? 'unknown error' });
+      }
     }
     for (const controller of this.controllers.values()) controller.abort(new Error('Server is shutting down; job paused for resume'));
-    return this.shutdownTask ??= new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        this.disableWrites();
-        resolve();
-      }, timeoutMs);
+    return this.shutdownTask ??= new Promise<void>((resolve, reject) => {
+      const finish = (timedOut: boolean) => {
+        if (timedOut) this.disableWrites();
+        if (flushErrors.length > 0) {
+          reject(new Error(`shutdown: pause checkpoint flush failed for ${flushErrors.map((e) => `${e.job} (${e.message})`).join(', ')}`));
+        } else {
+          resolve();
+        }
+      };
+      const timer = setTimeout(() => finish(true), timeoutMs);
       Promise.all([Promise.allSettled([...this.tasks.values()]), killAllCliChildren()])
-        .then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); this.disableWrites(); resolve(); });
+        .then(() => { clearTimeout(timer); finish(false); }, () => { clearTimeout(timer); finish(true); });
     });
   }
 
@@ -445,6 +481,7 @@ export class JobManager {
         .filter(([, participant]) => participant.quota_group !== undefined)
         .map(([id, participant]) => [id, participant.quota_group!]));
       const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups });
+      this.schedulers.set(job.id, scheduler);
 
       const topic = buildTopic(args);
       // Item 4 slice 3: the holder exposes this run's in-flight pending
@@ -536,6 +573,7 @@ export class JobManager {
       }
     } finally {
       this.pendingHolders.delete(job.id);
+      this.schedulers.delete(job.id);
       this.settleJob(job);
     }
   }
@@ -627,6 +665,14 @@ export class JobManager {
   private trackTask(job: Job, task: Promise<void>): void {
     this.tasks.set(job.id, task);
     void task.catch((err) => {
+      // Item 4 slice 3 fix (astra round 1 P1): a pause-marked job must
+      // never be overwritten here. A teardown throw after run()
+      // pause-marked would otherwise persist a terminal failed record,
+      // which blocks resume via existing-job priority even though the
+      // pause checkpoint itself survives. (The teardown-failure purpose
+      // below is preserved for non-paused jobs: their outer terminal
+      // transition still persists.)
+      if (job.progress.includes('paused for resume')) return;
       job.status = 'failed';
       job.error = (err as Error).message;
       job.finishedAt = new Date().toISOString();
@@ -639,6 +685,13 @@ export class JobManager {
     const onEffortDiagnostics = (diags: EffortDiagnostic[]) => {
       job.runtime_metadata ??= [...diags];
     };
+    // Item 4 slice 3 fix (astra round 1 P1): preparation (config load
+    // / validate, pre-engine abort) is NOT a deliberation outcome. A
+    // failure here must release the occupancy and keep the checkpoint
+    // so the host can retry after fixing the configuration — never
+    // settle it as a terminal failed job (which would delete the
+    // recovery point and block retry via existing-job priority).
+    let engineStarted = false;
     try {
       const config = this.getConfig();
       const { validateConfig } = await import('../config/loader.js');
@@ -653,6 +706,7 @@ export class JobManager {
       // over quotaGroups inside the engine (quotaOf), so passing the
       // current mapping is safe even if config drifted.
       const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups, initialCallsMade: cp.calls_made });
+      this.schedulers.set(job.id, scheduler);
 
       const checkpointStore = this.checkpointStore;
       const onCheckpoint = checkpointStore ? (ncp: Checkpoint) => {
@@ -668,6 +722,7 @@ export class JobManager {
       this.pendingHolders.set(job.id, pendingHolder);
       if (cp.protocol === 'v2') {
         const { deliberateV2 } = await import('../consensus/protocol.js');
+        engineStarted = true;
         const v2 = await deliberateV2(cp.topic, config, {
           onEvent: push,
           scheduler,
@@ -690,6 +745,7 @@ export class JobManager {
 
       // v1 resume: frozen max_rounds from the checkpoint governs; the
       // current config's deliberation.max_rounds is NOT overridden.
+      engineStarted = true;
       const result = await deliberate(cp.topic, config, {
         onEvent: push,
         scheduler,
@@ -709,6 +765,19 @@ export class JobManager {
       push(`finished: ${job.status}`);
     } catch (err) {
       clearTimeout(budgetTimer);
+      if (!engineStarted) {
+        // Preparation failure: release the occupancy, keep the
+        // checkpoint, do NOT settle. The job record is deleted (resume
+        // refuses any live record, and the checkpointed view only
+        // serves ids with no job), so the host sees checkpointed again
+        // and can retry; the error goes to stderr for the operator.
+        // The finally below still runs settleJob, but the job is gone
+        // from the map and non-terminal, so nothing is persisted and
+        // the checkpoint is untouched.
+        this.jobs.delete(job.id);
+        console.error(`resume_deliberation: preparation failed for job ${job.id}, checkpoint kept: ${(err as Error).message}`);
+        return;
+      }
       // Pause path (same contract as run()'s catch): shutdown() already
       // flushed this job's checkpoint; never mark it failed.
       if (this.pausing && signal.aborted) {
@@ -721,6 +790,7 @@ export class JobManager {
       }
     } finally {
       this.pendingHolders.delete(job.id);
+      this.schedulers.delete(job.id);
       this.settleJob(job);
     }
   }

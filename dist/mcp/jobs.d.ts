@@ -85,8 +85,16 @@ export declare class JobManager {
     private readonly tasks;
     /** Item 4 slice 3: set by shutdown(); runs that observe the abort take the pause path, never the failed path. */
     private pausing;
-    /** Item 4 slice 3: in-flight pending per running job (v1 only; v2 has no holder yet). Registered before the engine call, dropped in run()'s finally. */
+    /** Item 4 slice 3: in-flight pending per running job (v1 and v2). Registered before the engine call, dropped in run()/runResume()'s finally. */
     private readonly pendingHolders;
+    /**
+     * Item 4 slice 3 fix (astra round 1 P2): per-job scheduler, so a
+     * pause flush can seed the resumed run's call budget from the live
+     * attempt count (boundary count + in-phase attempts, retries
+     * included) instead of the stale boundary count. Registered with
+     * the job's scheduler, dropped in the same finally.
+     */
+    private readonly schedulers;
     private readonly jobStore?;
     private readonly checkpointStore?;
     private readonly health?;
@@ -118,8 +126,10 @@ export declare class JobManager {
      * Wait for in-flight jobs and child processes. P1-2: if the deadline
      * hits, this manager is permanently write-disabled BEFORE the
      * caller releases the state lock — a late-settling task can then
-     * never overwrite the lock successor's snapshot. Resolves (never
-     * rejects on timeout) once no further disk write is possible.
+     * never overwrite the lock successor's snapshot. Resolves once no
+     * further disk write is possible; never rejects on timeout. The one
+     * rejection is a pause-flush failure (see below): it is reported
+     * AFTER cleanup, never instead of it.
      */
     /**
      * Item 4 slice 3: attach a job's in-flight pending to its latest stored

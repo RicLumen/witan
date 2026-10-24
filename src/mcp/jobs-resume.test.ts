@@ -329,3 +329,119 @@ describe('shutdown pause (item 4 slice 3)', () => {
     }
   }, 60000);
 });
+
+describe('review-round-1 fixes (item 4 slice 3)', () => {
+  /** Local copy: the shutdown-pause describe's helper is scoped there. */
+  function fakeRunningJob(
+    manager: JobManager,
+    id: string,
+    holder?: { current: import('../deliberation/checkpoint.js').PendingStage | undefined },
+  ): void {
+    const job: Job = { id, status: 'running', startedAt: new Date().toISOString(), progress: [] };
+    manager['jobs'].set(id, job);
+    manager['controllers'].set(id, new AbortController());
+    manager['tasks'].set(id, new Promise(() => {}));
+    if (holder) manager['pendingHolders'].set(id, holder);
+  }
+
+  it('resume preparation failure releases occupancy and keeps the checkpoint', async () => {
+    const cp = await captureV1Checkpoint('witan-prep-fail');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const manager = new JobManager(() => { throw new Error('config boom'); }, stores);
+    try {
+      const job = manager.resume({ job_id: 'witan-prep-fail' });
+      expect(job.status).toBe('running');
+      // Wait for the async runResume task to settle (trackTask's
+      // finally drops it); the prep failure itself must not settle
+      // the job as terminal.
+      await vi.waitFor(() => {
+        if (manager['tasks'].has('witan-prep-fail')) throw new Error('task still running');
+      }, { timeout: 10000, interval: 5 });
+      expect(manager.get('witan-prep-fail')).toBeUndefined();
+      expect(stores._getCps().some((c) => c.job_id === 'witan-prep-fail')).toBe(true);
+      expect(manager.checkpointedView('witan-prep-fail')?.status).toBe('checkpointed');
+      expect(stores.jobStore.load()).toEqual([]);
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+
+  it('trackTask never overwrites a pause-marked job', async () => {
+    const stores = memStores();
+    const manager = new JobManager(v1Config, stores);
+    try {
+      const job: Job = { id: 'witan-pause-guard', status: 'running', startedAt: new Date().toISOString(), progress: ['paused for resume'] };
+      manager['jobs'].set(job.id, job);
+      manager['trackTask'](job, Promise.reject(new Error('teardown boom')));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(manager.get('witan-pause-guard')?.status).toBe('running');
+      expect(stores.jobStore.load()).toEqual([]);
+      expect(manager['tasks'].has('witan-pause-guard')).toBe(false);
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+
+  it('pause flush seeds calls_made from the live scheduler, falling back to the boundary count', async () => {
+    const { QuotaScheduler } = await import('../deliberation/scheduler.js');
+    const cp = await captureV1Checkpoint('witan-calls-made');
+    const stores = memStores();
+    stores.checkpointStore.save([{ ...cp, calls_made: 3 }]);
+    const manager = new JobManager(v1Config, stores);
+    try {
+      fakeRunningJob(manager, 'witan-calls-made', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      // Live scheduler total: boundary 3 + 4 in-phase attempts.
+      manager['schedulers'].set(
+        'witan-calls-made',
+        new QuotaScheduler(200, manager['ledger'], { initialCallsMade: 7 }),
+      );
+      await manager.shutdown(50);
+      const stored = stores._getCps().find((c) => c.job_id === 'witan-calls-made')!;
+      expect(stored.calls_made).toBe(7);
+    } finally {
+      await manager.shutdown();
+    }
+    // Fallback: no registered scheduler → boundary count stands.
+    const cp2 = await captureV1Checkpoint('witan-calls-made-2');
+    const stores2 = memStores();
+    stores2.checkpointStore.save([{ ...cp2, calls_made: 3 }]);
+    const manager2 = new JobManager(v1Config, stores2);
+    try {
+      fakeRunningJob(manager2, 'witan-calls-made-2', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      await manager2.shutdown(50);
+      const stored2 = stores2._getCps().find((c) => c.job_id === 'witan-calls-made-2')!;
+      expect(stored2.calls_made).toBe(3);
+    } finally {
+      await manager2.shutdown();
+    }
+  }, 30000);
+
+  it('a flush failure does not abort shutdown: aborts still run, error reported after cleanup', async () => {
+    const cp = await captureV1Checkpoint('witan-flush-fail');
+    const stores = memStores();
+    stores.checkpointStore.save([cp]);
+    const throwingStores = {
+      ...stores,
+      checkpointStore: {
+        ...stores.checkpointStore,
+        save: () => { throw new Error('disk boom'); },
+      },
+    };
+    const manager = new JobManager(v1Config, throwingStores);
+    try {
+      fakeRunningJob(manager, 'witan-flush-fail', {
+        current: { phase: 'round:2', responses: { alice: { ok: true, text: 'alice round2' } } },
+      });
+      const controller = manager['controllers'].get('witan-flush-fail')!;
+      await expect(manager.shutdown(50)).rejects.toThrow(/disk boom/);
+      expect(controller.signal.aborted).toBe(true);
+    } finally {
+      await manager.shutdown().catch(() => {});
+    }
+  }, 30000);
+});
