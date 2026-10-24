@@ -692,8 +692,27 @@ describe('review-round-4 fixes (item 4 slice 3)', () => {
     // (Config max_rounds is irrelevant here — the frozen 2 governs.)
     const manager2 = new JobManager(v1Config2, stores);
     try {
-      const resumed = manager2.resume({ job_id: 'witan-chain' });
-      await waitTerminal(resumed);
+      // Independent dispatch count: wrap MockProvider.chat (the factory
+      // creates fresh instances, so the prototype is the only hook).
+      // This counts ACTUAL provider calls, not the reported total —
+      // a result-only seed addition would still dispatch 3 times here.
+      const chatCalls: string[] = [];
+      const origChat = MockProvider.prototype.chat;
+      MockProvider.prototype.chat = async function (
+        this: MockProvider,
+        messages: Parameters<MockProvider['chat']>[0],
+        systemPrompt?: Parameters<MockProvider['chat']>[1],
+      ) {
+        chatCalls.push((this as unknown as { name: string }).name);
+        return origChat.call(this, messages, systemPrompt);
+      };
+      let resumed;
+      try {
+        resumed = manager2.resume({ job_id: 'witan-chain' });
+        await waitTerminal(resumed);
+      } finally {
+        MockProvider.prototype.chat = origChat;
+      }
       expect(['completed', 'partial', 'blocked']).toContain(resumed.status);
       // Final 200 distinguishes the three implementations: unseeded
       // would report only fresh dispatches (3), result-only seed
@@ -703,6 +722,9 @@ describe('review-round-4 fixes (item 4 slice 3)', () => {
       const round2 = resumed.result?.rounds?.find((r) => r.round === 2);
       expect(round2?.responses?.find((x) => x.participant === 'bob')?.ok).toBe(true);
       expect(resumed.result?.stages?.find((s) => s.stage === 'summarize')?.status).toBe('failed');
+      // The reviewer's bar (round 5): actual dispatches, not the
+      // reported total — exactly one, and it is round-2 bob's.
+      expect(chatCalls).toEqual(['bob']);
     } finally {
       await manager2.shutdown();
     }
