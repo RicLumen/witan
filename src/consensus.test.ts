@@ -448,3 +448,93 @@ describe('端到端（mock provider）：M=1 → host 组装 → 全员确认', 
     expect(v2.audit.events.length).toBeGreaterThan(0);
   }, 60000);
 });
+
+describe('Phase 6 信息缺口（端到端）', () => {
+  const confirmGapsReply = (gaps: unknown, flag: boolean) =>
+    scripted({
+      '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [], information_gaps: gaps, gaps_block_conclusion: flag }),
+    });
+  // 与上组 e2e 相同的 3 人剧本，只换 Phase 6 确认回复。
+  const gapMocks = (confirmById: Record<string, ReturnType<typeof confirmAcceptReply>>) => ({
+    alice: new MockProvider('alice', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => proposalJson('SUMMARY-A', '缓存优先方案', '风险 A') }),
+        ballotReply('SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmById.alice
+      ),
+    }),
+    bob: new MockProvider('bob', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => proposalJson('SUMMARY-B', '队列削峰方案', '风险 B') }),
+        ballotReply('SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmById.bob
+      ),
+    }),
+    carol: new MockProvider('carol', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => proposalJson('SUMMARY-C', '限流降级方案', '风险 C') }),
+        ballotReply('SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmById.carol
+      ),
+    }),
+  });
+
+  it('投票人缺口汇总：并集 + 去重 + flag 取或，v2 自身 status 与行动项不变', async () => {
+    const mocks = gapMocks({
+      alice: confirmGapsReply([
+        { question: 'QPS 上限是多少？', why_needed: '容量方案无法取舍', suggested_source: 'docs/limits.md' },
+        { question: '预算多少？', why_needed: '方案成本未知' },
+      ], false),
+      bob: confirmGapsReply([
+        { question: 'QPS 上限是多少？', why_needed: '另一份理由（应被去重丢弃）' },
+      ], true),
+      carol: confirmAcceptReply(),
+    });
+    const result = await deliberateV2('如何降低系统 P99 延迟？', e2eConfig(), {
+      createProvider: (id) => (mocks as Record<string, MockProvider>)[id],
+    });
+    expect(result.status).toBe('completed');
+    expect(result.consensus_level).toBe('unanimous');
+    expect(result.informationGaps).toHaveLength(2);
+    expect(result.informationGaps.map((g) => g.id)).toEqual(['gap-1', 'gap-2']);
+    expect(result.informationGaps[0]).toMatchObject({ question: 'QPS 上限是多少？', why_needed: '容量方案无法取舍', suggested_source: 'docs/limits.md' });
+    expect(result.gapsBlockConclusion).toBe(true);
+    // v2 分歧（spec）：flag 不改变自身 status 与行动项，闭环由 host 读 flag 驱动。
+    expect(result.action_items).toHaveLength(2);
+  }, 60000);
+
+  it('格式非法缺口：记入 parseErrors，投票照计', async () => {
+    const mocks = gapMocks({
+      alice: confirmGapsReply([{ question: '预算多少？' }], false),
+      bob: confirmAcceptReply(),
+      carol: confirmAcceptReply(),
+    });
+    const result = await deliberateV2('如何降低系统 P99 延迟？', e2eConfig(), {
+      createProvider: (id) => (mocks as Record<string, MockProvider>)[id],
+    });
+    expect(result.status).toBe('completed');
+    expect(result.consensus_level).toBe('unanimous');
+    expect(result.informationGaps).toEqual([]);
+    expect(result.parseErrors.join(' ')).toMatch(/phase6:alice: information_gaps\[0\]\.why_needed/);
+  }, 60000);
+
+  it('无缺口：字段恒存在且为空', async () => {
+    const mocks = gapMocks({
+      alice: confirmAcceptReply(),
+      bob: confirmAcceptReply(),
+      carol: confirmAcceptReply(),
+    });
+    const result = await deliberateV2('如何降低系统 P99 延迟？', e2eConfig(), {
+      createProvider: (id) => (mocks as Record<string, MockProvider>)[id],
+    });
+    expect(result.status).toBe('completed');
+    expect(result.informationGaps).toEqual([]);
+    expect(result.gapsBlockConclusion).toBe(false);
+  }, 60000);
+});

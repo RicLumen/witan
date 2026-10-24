@@ -327,12 +327,15 @@ ${risks}
 - 你只能看到这个包本身，看不到其他人的表态；
 - 如在包中首次发现新问题，可在 new_risks 中登记（severity 只能是 blocker|major|minor）；
 - risk_refs 引用你表态所依据的风险 ID（可空）。
+- 如关键信息缺失（简报或材料不足以支撑结论），在 information_gaps 中列出缺口而非猜测，并将 gaps_block_conclusion 置 true（结论不可信）；缺口不成立时返回空数组，不要为凑数编缺口。
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
   "vote": "accept|reject|abstain",
   "risk_refs": ["风险ID"],
-  "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}]
+  "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}],
+  "information_gaps": [{"question": "缺失的信息（问句）", "why_needed": "为什么缺了它结论不可信", "suggested_source": "建议取材方向（可选）"}],
+  "gaps_block_conclusion": false
 }
 只输出 JSON 代码块。`;
 }

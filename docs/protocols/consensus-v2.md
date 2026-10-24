@@ -359,7 +359,7 @@ consensus_v2:
   dedup_strict: false      # true 则 embedding 不可用时 blocked
   risk_accept_authority: "decider"  # decider | user：谁有权 accepted 阻断风险
   weights: "equal"         # 固定等权；未来支持 calibrated
-  budget_cap_tokens: 200000
+  budget_cap_tokens: 205000
 ```
 
 ## §10 与 v1 的关系（P1-10）

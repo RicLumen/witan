@@ -1,13 +1,3 @@
-/**
- * 共识协议 v2 的类型与默认配置。
- *
- * 逐字对应 docs/protocols/consensus-v2.md：§5 各阶段 JSON Schema、§9 配置项、
- * §3 运行状态模型。模型产出与 host 信封分离（§10）：模型只产出数据字段，
- * proposal_id / direction_id / material_hash 等一律由 host 附加。
- *
- * R-25：result-v2 是以 status 判别的 union（completed / blocked / deadlock），
- * 互斥字段由类型 + 构造器共同约束，禁止用宽泛 Partial 覆盖终态。
- */
 /** 构造 completed：运行时校验互斥字段（类型之外的第二道锁）。 */
 export function completedResult(init) {
     if (!init.action_items || init.action_items.length === 0) {
@@ -58,7 +48,12 @@ export const DEFAULT_CONSENSUS_V2 = {
     max_pairs: 66,
     risk_accept_authority: 'decider',
     weights: 'equal',
-    budget_cap_tokens: 200000,
+    // Recalibrated 2026-10-24 (information-gaps slice 2): the Phase 6
+    // confirmation prompt gained the gap fields, moving the 3-participant
+    // worst-case upper bound 199371 -> 200541, over the old 200000 default
+    // (admission would block with zero calls). Heuristic cap only; users
+    // may override it in consensus_v2 config.
+    budget_cap_tokens: 205000,
 };
 /** 合并配置与默认值。 */
 export function resolveConsensusV2Config(cfg) {

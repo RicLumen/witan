@@ -1,9 +1,9 @@
 import { getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
-import { extractJsonBlock } from '../deliberation/output.js';
+import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
-import { aggregateBallots, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
+import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
 import { NullEmbeddingProvider } from './embedding.js';
 import { AuditLedger } from './audit.js';
@@ -587,6 +587,12 @@ export async function deliberateV2(topic, config, opts = {}) {
         const risks = [];
         /** 确认中新发现：独立台账，不改写计票中的载荷（R-15）。 */
         const pendingRisks = [];
+        /**
+         * 最终确认轮汇总的信息缺口（每轮确认后刷新；Phase 6 之前终态取 []/false）。
+         * 声明于顶层（baseFields 之前），避免早期 blocked 路径触及时序死区。
+         */
+        let finalGaps = [];
+        let finalGapsBlock = false;
         const usage = [];
         const audit = new AuditLedger();
         // §7.3 逻辑调用硬上限（R-13：fix4/fixReview4 与 revise6/revise6Review 独立计数器）。
@@ -645,6 +651,8 @@ export async function deliberateV2(topic, config, opts = {}) {
             parseErrors,
             callsMade: calls.total,
             tokenUsage: tokenUsage(),
+            informationGaps: finalGaps,
+            gapsBlockConclusion: finalGapsBlock,
             audit: audit.snapshot(),
             startedAt,
             finishedAt: new Date().toISOString(),
@@ -1749,9 +1757,18 @@ export async function deliberateV2(topic, config, opts = {}) {
                     const newRisks = validateNewRisks(raw.new_risks, `phase6:${voter}`, ctx);
                     if (!valid || !newRisks.valid)
                         return { voter, res: null };
+                    // Gaps are an attached receipt, not the ballot: a malformed gap
+                    // entry is audited but never invalidates the vote (v1 isolation).
+                    const { gaps, block: gapsBlock } = parseInformationGaps(raw.information_gaps, raw.gaps_block_conclusion, (m) => ctx.parseErrors.push(`phase6:${voter}: ${m}`));
                     return {
                         voter,
-                        res: raw,
+                        res: {
+                            vote: raw.vote,
+                            risk_refs: raw.risk_refs,
+                            new_risks: raw.new_risks,
+                            gaps,
+                            gapsBlock,
+                        },
                     };
                 }));
                 const seen = new Set();
@@ -1759,12 +1776,14 @@ export async function deliberateV2(topic, config, opts = {}) {
                 let resp = 0;
                 const acc = [];
                 const newBlockers = [];
+                const voterGaps = [];
                 for (const { voter, res } of results) {
                     // 确认记录 = (run_id, round, material_hash, voter)；同一轮同一人只计一次（R-19）
                     if (seen.has(voter) || !res)
                         continue;
                     seen.add(voter);
                     resp++;
+                    voterGaps.push({ gaps: res.gaps, block: res.gapsBlock });
                     if (res.vote === 'accept') {
                         A++;
                         acc.push(voter);
@@ -1780,7 +1799,12 @@ export async function deliberateV2(topic, config, opts = {}) {
                             newBlockers.push(id);
                     }
                 }
-                return { tally: { A, respondents: resp, accepts: acc }, newBlockers };
+                // 本轮缺口汇总：跨投票人并集 + 去重 + 上限（重确认后前轮作废，调用方每轮刷新）。
+                const aggregated = aggregateConfirmationGaps(voterGaps);
+                if (aggregated.truncated) {
+                    ctx.parseErrors.push(`phase6:r${confirmRound}: information_gaps capped at 10, extras dropped`);
+                }
+                return { tally: { A, respondents: resp, accepts: acc }, newBlockers, gaps: aggregated.gaps, gapsBlock: aggregated.block };
             };
             // 有界修订（Phase 4 规则；R-12 修订角色排除完整作者集合并记录 decided_by）
             const reviseForBlockers = async (blockerIds) => {
@@ -1860,6 +1884,9 @@ export async function deliberateV2(topic, config, opts = {}) {
                 finalA = out.tally.A;
                 respondents = out.tally.respondents;
                 accepts = out.tally.accepts;
+                // 每轮确认后刷新缺口（重确认的新版本票不与旧版混用，缺口同理）。
+                finalGaps = out.gaps;
+                finalGapsBlock = out.gapsBlock;
                 const needResp = Math.max(c2.quorum_min, Math.ceil(E.length / 2));
                 // Phase 6 quorum：accept+reject+abstain 计响应（与 Phase 2 口径不同，R-03）
                 if (respondents < needResp) {
