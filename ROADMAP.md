@@ -44,6 +44,6 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 5. ~~HIL 交接流程，处理 Host 到不了的软件或实体环境。~~ ✅ 已实现（随 v0.5.0 发布；spec 见 [hil-handoff](docs/protocols/hil-handoff.md)，指南见 [handoff-and-hil](docs/guides/handoff-and-hil.md)）。
 6. 网关专用适配预设；在原生路径完善后再考虑。
 7. ~~模型思考强度可调：`reasoning_effort` 按 participant 预设在配置里，v1/v2 都要支持（属 provider 层配置，不改变 v1 的协议阶段与输出）。设计要点：不做归一化档位，直接透传**模型原生档位值**（如 GPT 的 xhigh）——此承诺仅限能力目录中已核实的模型/transport 组合；目录外或未核实的标为 unknown，不假装支持。witan 维护模型能力目录（含各模型原生选项，参考 cc-switch 的 model capabilities 做法；目录元数据与端点实时发现分开标注）；`witan models` 发现时带出各模型的原生选项，UI 上先选模型再选档位；换模型时校验档位有效性，无效则不发送该参数（回落 provider 默认）并报告请求值与实际生效值；命名与协议开销参数 `effort`（轮数）区分。~~ ✅ 已实现（spec PR #32；三切片 PR #33/#34/#35；随 v0.6.0 正式发布（2026-10-24）；spec 见 [reasoning-effort-runtime](docs/protocols/reasoning-effort-runtime.md)）。
-8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括上面的思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness 核心 + 初始任务集，spec 见 [empirical-tuning](docs/protocols/empirical-tuning.md) 状态 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)）进行中；CLI 与真实模型试点在切片 2。
+8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括上面的思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness 核心 + 初始任务集，spec 见 [empirical-tuning](docs/protocols/empirical-tuning.md) 状态 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)，PR #47 待合）；切片 2（`witan tune` CLI）进行中，分支 `feature/empirical-tuning-cli`；真实模型试点待负责人定规模。
 
 每项独立确认范围并先写 Spec。源码模块化属于 P4 独立议题，不能作为整理文档的附带改动。新成员可从台账中证据明确的限制项入手，由 RicLumen 决定产品优先级与架构取舍。
