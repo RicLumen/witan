@@ -22,8 +22,11 @@ export function parseGridFile(raw) {
         throw new Error('grid file must be a JSON object {maxRounds, efforts}');
     }
     const o = raw;
-    const maxRoundsRaw = o.maxRounds ?? DEFAULT_GRID.maxRounds;
-    const effortsRaw = o.efforts ?? DEFAULT_GRID.efforts;
+    // Only a MISSING key falls back to the default: an explicit null field
+    // must fail array validation below, not silently become the default
+    // grid (null is only the per-element "no effort" marker inside efforts).
+    const maxRoundsRaw = o.maxRounds === undefined ? DEFAULT_GRID.maxRounds : o.maxRounds;
+    const effortsRaw = o.efforts === undefined ? DEFAULT_GRID.efforts : o.efforts;
     if (!Array.isArray(maxRoundsRaw) || maxRoundsRaw.length === 0) {
         throw new Error('grid.maxRounds must be a non-empty array');
     }

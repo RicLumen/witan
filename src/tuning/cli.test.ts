@@ -32,6 +32,10 @@ describe('tune CLI helpers', () => {
     expect(() => parseGridFile({ maxRounds: [], efforts: [null] })).toThrow('non-empty');
     expect(() => parseGridFile({ maxRounds: [1], efforts: ['  '] })).toThrow('strings or null');
     expect(() => parseGridFile({ maxRounds: [1], efforts: [42] })).toThrow('strings or null');
+    // Explicit null FIELDS are rejected, not silently replaced by defaults
+    // (null is only the per-element "no effort" marker inside efforts).
+    expect(() => parseGridFile({ maxRounds: null, efforts: [null] })).toThrow('non-empty array');
+    expect(() => parseGridFile({ maxRounds: [1], efforts: null })).toThrow('non-empty array');
   });
 
   it('loads task files with shape checks', () => {
