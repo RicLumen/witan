@@ -50,8 +50,8 @@ job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之�
 | --- | --- |
 | 未取得协议结果 | 只有基础进度字段，不能假定已有 conclusion |
 | job 执行失败 | 基础字段及 `error`，状态 `failed` |
-| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status |
-| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、完整 `v2_result`，不强行变为 v1 形状 |
+| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、information_gaps、gaps_block_conclusion |
+| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、完整 `v2_result`，不强行变为 v1 形状 |
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。业务终态为 completed/partial/blocked/failed；Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 

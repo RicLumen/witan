@@ -144,6 +144,73 @@ describe('parseDecision information gaps', () => {
   });
 });
 
+describe('host 闭环演示（gap job → 补料 → 新 job）', () => {
+  // 演示用 decider：简报里含补料标记才报“无缺口”，否则报缺口。
+  // 这模拟了真实 host 行为——闭环靠补料本身，不靠模型换运气。
+  const loopMocks = () => ({
+    alice: new MockProvider('alice', {
+      replies: (i: number) => (i === 2 ? verifyJson() : `REPLY-alice-round${i + 1}`),
+    }),
+    bob: new MockProvider('bob', {
+      replies: (i: number) => `REPLY-bob-round${i + 1}`,
+    }),
+    carol: new MockProvider('carol', {
+      replies: (i: number, messages) => {
+        if (i === 0) return summaryJson();
+        const text = messages.map((m) => m.content).join('\n');
+        const supplemented = text.includes('QPS 上限：5000') && text.includes('预算：10 万元');
+        return supplemented
+          ? decideJson()
+          : decideJson({
+              gaps: [
+                { question: 'QPS 上限是多少？', why_needed: '容量方案无法取舍' },
+                { question: '预算多少？', why_needed: '方案成本未知' },
+              ],
+              flag: true,
+            });
+      },
+    }),
+  });
+  const loopOptions = (): DeliberationOptions => {
+    // 每局用全新一组 mock，因此三局之间的差异只来自简报内容，排除 mock 状态干扰。
+    const mocks: Record<string, MockProvider> = loopMocks();
+    return {
+      createProvider: ((id: string) => mocks[id]) as DeliberationOptions['createProvider'],
+    };
+  };
+
+  it('gap job → 同简报重跑仍缺 → 补料局 closed', async () => {
+    const topic = '如何降低系统 P99 延迟？需要容量方案。';
+    // 第一局：decider 报缺口，结论不可信。
+    const first = await deliberate(topic, testConfig(), loopOptions());
+    expect(first.status).toBe('partial');
+    expect(first.actionItems).toEqual([]);
+    expect(first.informationGaps).toHaveLength(2);
+    expect(first.gapsBlockConclusion).toBe(true);
+
+    // 对照：同一简报重跑，缺口依旧——闭环靠补料，不是重跑本身。
+    const control = await deliberate(topic, testConfig(), loopOptions());
+    expect(control.status).toBe('partial');
+    expect(control.informationGaps).toHaveLength(2);
+
+    // host 按清单补料：缺口 question → 取材答案，附注前次缺口清单。
+    const answers: Record<string, string> = {
+      'QPS 上限是多少？': 'QPS 上限：5000',
+      '预算多少？': '预算：10 万元',
+    };
+    const enriched = [
+      topic,
+      `补料：${first.informationGaps.map((g) => answers[g.question]).join('；')}。`,
+      `前次缺口清单：${first.informationGaps.map((g) => g.question).join('；')}`,
+    ].join('\n');
+    const second = await deliberate(enriched, testConfig(), loopOptions());
+    expect(second.status).toBe('completed');
+    expect(second.actionItems).toHaveLength(1);
+    expect(second.informationGaps).toEqual([]);
+    expect(second.gapsBlockConclusion).toBe(false);
+  });
+});
+
 describe('deliberation information gaps (protocol)', () => {
   it('flag true: gaps reported, actions forced empty, status partial', async () => {
     const result = await deliberate('topic', testConfig(), scripted(decideJson({

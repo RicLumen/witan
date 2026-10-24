@@ -1,6 +1,6 @@
 ---
 type: spec
-status: draft
+status: implemented
 owner: RicLumen
 last_verified_at: 2026-10-24
 applies_to: main
@@ -66,7 +66,7 @@ interface InformationGap {
 
 - 字段缺失 = 空数组（不改变无缺口时的行为）。
 - 条目格式非法（缺 question 或 why_needed / 非字符串 / 空字符串）⇒ 记入 `parseErrors` 并丢弃该条，**绝不因此判整个决策失败**（缺口是附加回执，不是决策本身）。question 与 why_needed 均为必填：缺口若不说明为什么需要，host 无法据此补料。
-- 上限 10 条：超出部分丢弃并记 `parseErrors` 一笔——缺口超过 10 条说明简报本身太薄，清单再长也不可执行（此数值为首版约定，实现期可调，见待决策）。
+- 上限 10 条：超出部分丢弃并记 `parseErrors` 一笔——缺口超过 10 条说明简报本身太薄，清单再长也不可执行（此数值为首版约定，已按 10 条实现）。
 
 ### 结果字段与结论语义
 
@@ -90,9 +90,9 @@ interface InformationGap {
 
 ## 切片（实现顺序，每片独立 PR + astra 评审）
 
-1. **v1**：decider 提示词 + 解析（`information_gaps` / `gaps_block_conclusion`）+ 结果字段（15→17）+ `gaps_block_conclusion` 时 actionItems 清零 + 测试（mock decider 输出缺口 / 格式非法 / 上限）。
-2. **v2**：Phase 6 确认提示词 + 投票人缺口解析与汇总 + 三变体字段（26→28）+ 测试。
-3. **文档与收尾**：本 spec 状态改 implemented、指南、`/deliberate` 命令补充缺料闭环说明、host 闭环演示（gap job → 补料 → 新 job completed 且 gaps 为空）。
+1. **v1**：decider 提示词 + 解析（`information_gaps` / `gaps_block_conclusion`）+ 结果字段（15→17）+ `gaps_block_conclusion` 时 actionItems 清零 + 测试（mock decider 输出缺口 / 格式非法 / 上限）。（已完成，PR #41）
+2. **v2**：Phase 6 确认提示词 + 投票人缺口解析与汇总 + 三变体字段（26→28）+ 测试。（已完成，PR #42；blocked/deadlock 为 20→22，见结果字段节）
+3. **文档与收尾**：本 spec 状态改 implemented、指南、`/deliberate` 命令补充缺料闭环说明、host 闭环演示（gap job → 补料 → 新 job completed 且 gaps 为空）。（已完成，本 PR：指南见 `docs/guides/information-gaps.md`，演示见 `src/deliberation/gaps.test.ts` 的 host 闭环用例）
 
 ## 验收标准
 
@@ -102,8 +102,8 @@ interface InformationGap {
 4. 无缺口时 `informationGaps` 为 `[]`，既有行为与测试全绿（exact-key 测试按新字段数更新）。
 5. host 闭环演示：gap job → 补料 → 新 job completed 且新结果 gaps 为空；原 job 的缺口记录可查。
 
-## 待决策（对齐后动手实现）
+## 已决策记录（用户 2026-10-24 拍板）
 
-- [ ] Phase 1（终态回执 + 重开一局）先行，Phase 2（会中续跑）延后——推荐此分法。
-- [ ] 缺口上限 10 条是否合适。
-- [ ] 简报模板化是否同批，还是另立项。
+- [x] Phase 1（终态回执 + 重开一局）先行，Phase 2（会中续跑）延后——Phase 2 待第 4 项断点机制落地后再立项。
+- [x] 缺口上限 10 条（首版约定，已实现）。
+- [x] 简报模板化另立项，不在本批。
