@@ -85,6 +85,31 @@ describe('projectFrozenParticipant', () => {
   it('refuses a participant without transport', () => {
     expect(() => projectFrozenParticipant('a', { model: 'm' } as never)).toThrow('transport');
   });
+
+  it('projects quota field-by-field (nested keys never leak)', () => {
+    const frozen = projectFrozenParticipant('a', {
+      transport: 'mock', quota: { rpm: 10, rpd: 5, api_key: 'sk-secret' },
+    } as never);
+    expect(frozen.quota).toEqual({ rpm: 10, rpd: 5 });
+    expect(validateCheckpoint({
+      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: {},
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [frozen],
+      },
+      updated_at: 't0',
+    }).frozen_roster.participants[0].quota).toEqual({ rpm: 10, rpd: 5 });
+  });
+
+  it('strips URL-embedded auth even with surrounding whitespace', () => {
+    const frozen = projectFrozenParticipant('a', {
+      transport: 'openai-compatible', base_url: ' https://user:pass@host/v1 ',
+    } as never);
+    expect(frozen.base_url).toBe('https://host/v1');
+    expect(frozen.base_url_auth_stripped).toBe(true);
+  });
 });
 
 describe('QuotaScheduler initialCallsMade (resume seed)', () => {

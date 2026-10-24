@@ -457,7 +457,11 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     prevTexts = successes.map((r) => ({ participant: r.participant, text: r.text! }));
     emitCheckpointFor(`round:${round}`);
   }
-  stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
+  // Restored runs already carry the rounds entry (it is pushed only after
+  // the full loop); re-pushing on a summarize/verify resume would duplicate it.
+  if (completedRounds < maxRounds) {
+    stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
+  }
 
   const transcript = rounds.map((r) =>
     `## Round ${r.round}${r.blind ? ' (blind)' : ''}\n` +
@@ -494,6 +498,11 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         const parsed = parseSummary(rawJson, parseErrors);
         if (!parsed.valid) summaryStatus = 'partial';
       } catch (err) {
+        // Abort-cancel is NOT a settled failure: rethrow before recording
+        // anything, or resume would treat a cancelled call as failed and
+        // skip re-issuing it (and a boundary checkpoint would claim the
+        // stage completed).
+        if (signal?.aborted) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         setPending({ phase: 'summarize', result: { ok: false, error: msg } });
         summaryStatus = 'failed';
@@ -565,6 +574,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         };
         stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
       } catch (err) {
+        if (signal?.aborted) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         setPending({ phase: 'verify', result: { ok: false, error: msg } });
         verification = {
@@ -614,6 +624,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       ));
       setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
     } catch (err) {
+      if (signal?.aborted) throw err;
       decisionError = (err as Error).message?.slice(0, 200) ?? 'unknown error';
       setPending({ phase: 'decide', result: { ok: false, error: decisionError } });
     }

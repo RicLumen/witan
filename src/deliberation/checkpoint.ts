@@ -108,16 +108,26 @@ export function projectFrozenParticipant(id: string, cfg: ParticipantConfig): Fr
   const out: FrozenParticipant = { id, transport: cfg.transport };
   if (cfg.model !== undefined) out.model = cfg.model;
   if (cfg.base_url !== undefined) {
-    if (USERINFO_RE.test(cfg.base_url)) {
-      out.base_url = cfg.base_url.replace(USERINFO_RE, '$1');
+    // Trim first: leading whitespace defeats a start-anchored userinfo
+    // check and would freeze embedded auth verbatim.
+    const baseUrl = cfg.base_url.trim();
+    if (USERINFO_RE.test(baseUrl)) {
+      out.base_url = baseUrl.replace(USERINFO_RE, '$1');
       out.base_url_auth_stripped = true;
     } else {
-      out.base_url = cfg.base_url;
+      out.base_url = baseUrl;
     }
   }
   if (cfg.reasoning_effort !== undefined) out.reasoning_effort = cfg.reasoning_effort;
   if (cfg.system_prompt !== undefined) out.system_prompt = cfg.system_prompt;
-  if (cfg.quota !== undefined) out.quota = { ...cfg.quota };
+  // Field-by-field: a spread would copy any extra key a caller smuggled
+  // into quota (e.g. a nested credential) straight into the checkpoint.
+  if (cfg.quota !== undefined) {
+    const quota: { rpm?: number; rpd?: number } = {};
+    if (cfg.quota.rpm !== undefined) quota.rpm = cfg.quota.rpm;
+    if (cfg.quota.rpd !== undefined) quota.rpd = cfg.quota.rpd;
+    out.quota = quota;
+  }
   if (cfg.quota_group !== undefined) out.quota_group = cfg.quota_group;
   if (cfg.free_tier !== undefined) out.free_tier = cfg.free_tier;
   out.had_credential = cfg.api_key !== undefined && cfg.api_key !== '';
@@ -197,6 +207,14 @@ function validateFrozenRoster(v: unknown): FrozenRoster {
   if ((v.participants as unknown[]).some((p) => isObj(p) && 'api_key' in p)) fail('frozen_roster.participants must never carry api_key');
   if ((v.participants as unknown[]).some((p) => isObj(p) && 'had_credential' in p && typeof (p as Record<string, unknown>).had_credential !== 'boolean')) {
     fail('frozen_roster.participants[].had_credential must be a boolean');
+  }
+  for (const p of v.participants as unknown[]) {
+    if (!isObj(p) || p.quota === undefined) continue;
+    if (!isObj(p.quota) || Object.keys(p.quota).some((k) => k !== 'rpm' && k !== 'rpd') ||
+        (p.quota.rpm !== undefined && typeof p.quota.rpm !== 'number') ||
+        (p.quota.rpd !== undefined && typeof p.quota.rpd !== 'number')) {
+      fail('frozen_roster.participants[].quota must contain only numeric rpm/rpd');
+    }
   }
   return v as unknown as FrozenRoster;
 }

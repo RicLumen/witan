@@ -336,7 +336,11 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         prevTexts = successes.map((r) => ({ participant: r.participant, text: r.text }));
         emitCheckpointFor(`round:${round}`);
     }
-    stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
+    // Restored runs already carry the rounds entry (it is pushed only after
+    // the full loop); re-pushing on a summarize/verify resume would duplicate it.
+    if (completedRounds < maxRounds) {
+        stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
+    }
     const transcript = rounds.map((r) => `## Round ${r.round}${r.blind ? ' (blind)' : ''}\n` +
         r.responses.filter((x) => x.ok).map((x) => `### ${x.participant}\n${x.text}`).join('\n\n')).join('\n\n');
     // ---- 3. Summarize ----
@@ -370,6 +374,12 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                     summaryStatus = 'partial';
             }
             catch (err) {
+                // Abort-cancel is NOT a settled failure: rethrow before recording
+                // anything, or resume would treat a cancelled call as failed and
+                // skip re-issuing it (and a boundary checkpoint would claim the
+                // stage completed).
+                if (signal?.aborted)
+                    throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
                 setPending({ phase: 'summarize', result: { ok: false, error: msg } });
                 summaryStatus = 'failed';
@@ -441,6 +451,8 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
             }
             catch (err) {
+                if (signal?.aborted)
+                    throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
                 setPending({ phase: 'verify', result: { ok: false, error: msg } });
                 verification = {
@@ -490,6 +502,8 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
         }
         catch (err) {
+            if (signal?.aborted)
+                throw err;
             decisionError = err.message?.slice(0, 200) ?? 'unknown error';
             setPending({ phase: 'decide', result: { ok: false, error: decisionError } });
         }

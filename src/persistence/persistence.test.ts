@@ -1420,3 +1420,51 @@ describe('checkpoint integration (item 4 slice 1)', () => {
     }
   });
 });
+
+describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', () => {
+  it('a timed-out shutdown blocks eviction deletes and settlement saves', async () => {
+    const path = join(dir, 'jobs.json');
+    const jobs = Array.from({ length: 101 }, (_, i) => v1Job(`j${i}`));
+    writeFileSync(path, JSON.stringify({ schema_version: 1, jobs }));
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(path), checkpointStore });
+    // Post-construction checkpoint for the oldest in-memory job (j1):
+    // its eviction at the next settlement must not write after disable.
+    checkpointStore.save([{
+      schema_version: 1, job_id: 'j1', protocol: 'v1', phase: 'round:1', state: { rounds: [] },
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [{ id: 'a', transport: 'mock' }],
+      },
+      updated_at: 't0',
+    }]);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const ready = new Promise<void>((r) => { entered = r; });
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementationOnce(() => {
+      entered();
+      return gate.then(() => 'late reply');
+    });
+    try {
+      const started = manager.start({ question: 'shutdown me' });
+      await ready; // task is hanging in round 1 before shutdown is called
+      await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(finished.status).toBe('failed'); // aborted by shutdown
+      // Nothing was written after the timeout: jobs file untouched,
+      // the eviction candidate's checkpoint still present, and the
+      // failed job's preflight checkpoint (written while enabled) stays
+      // because its settlement delete is gated too.
+      expect(new FileJobStore(path).load().map((j) => j.id)).toHaveLength(101);
+      expect(checkpointStore.load().map((c) => c.job_id)).toContain('j1');
+      expect(checkpointStore.load().map((c) => c.job_id)).toContain(started.id);
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
+});

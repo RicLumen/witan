@@ -10,6 +10,7 @@ import type { WitanConfig } from '../config/types.js';
 import { MockProvider } from '../providers/mock.js';
 import type { AIProvider } from '../providers/types.js';
 import { currentSignal } from '../utils/cancellation.js';
+import { SUMMARIZER_PROMPT } from './prompts.js';
 
 const summaryJson = () =>
   `总结文本\n\`\`\`json\n${JSON.stringify({ conclusion: '总结结论', candidates: [] })}\n\`\`\``;
@@ -201,6 +202,52 @@ describe('v1 checkpoint resume', () => {
     expect(resumed3.status).toBe('completed');
     expect(run3.created.alice.calls.length).toBe(0); // verify not re-called
     expect(run3.created.carol.calls.length).toBe(1); // decide only
+    // No duplicated rounds stage entry on a summarize/verify resume.
+    expect(resumed3.stages.map((s) => s.stage)).toEqual(['rounds', 'summarize', 'verify', 'decide']);
+  });
+
+  it('aborting a single-call stage records nothing and writes no boundary', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const base = scripted('R1');
+    const created = base.created;
+    const createProvider = ((id: string) => {
+      const mock = base.createProvider!(id, {} as never) as MockProvider;
+      if (id !== 'carol') return mock;
+      // Hang the summarize call (abort-aware); all other carol calls delegate.
+      return {
+        ...mock,
+        checkAvailability: () => mock.checkAvailability(),
+        chat: async (messages: Parameters<AIProvider['chat']>[0], sys?: string) => {
+          if (sys === SUMMARIZER_PROMPT) {
+            const sig = currentSignal();
+            return new Promise<string>((_, reject) => {
+              sig?.addEventListener('abort', () => reject(new Error('Operation cancelled')), { once: true });
+            });
+          }
+          return mock.chat(messages, sys);
+        },
+      } as AIProvider as MockProvider;
+    }) as DeliberationOptions['createProvider'];
+    const checkpoints: Checkpoint[] = [];
+    const holder: { current: import('./checkpoint.js').PendingStage | undefined } = { current: undefined };
+    const controller = new AbortController();
+    const promise = deliberate('Q', config, {
+      createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+      pendingHolder: holder,
+      signal: controller.signal,
+    });
+    // Wait for the round boundary, then abort mid-summarize.
+    for (let i = 0; i < 200 && !checkpoints.some((c) => c.phase === 'round:1'); i++) await sleep(10);
+    expect(checkpoints.map((c) => c.phase)).toContain('round:1');
+    await sleep(50);
+    controller.abort();
+    await expect(promise).rejects.toThrow();
+    // A cancelled summarize is NOT a settled failure: no pending, no boundary.
+    expect(holder.current).toBeUndefined();
+    expect(checkpoints.map((c) => c.phase)).toEqual(['preflight', 'round:1']);
   });
 
   it('applies a settled decide pending without calling the decider', async () => {

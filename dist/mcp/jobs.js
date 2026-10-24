@@ -333,6 +333,11 @@ export class JobManager {
                 // mode has no checkpoint store and never checkpoints.
                 checkpointJobId: checkpointStore ? job.id : undefined,
                 onCheckpoint: checkpointStore ? (cp) => {
+                    // P1-2: after a timed-out shutdown this manager must never
+                    // write again (the lock belongs to its successor). Skipping
+                    // leaves an older, still-valid boundary on disk.
+                    if (this.writesDisabled)
+                        return;
                     job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
                     const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
                     checkpointStore.save([...kept, cp]);
@@ -366,7 +371,7 @@ export class JobManager {
             // P1-1: settlement + persistence share one boundary, inside the
             // task and before provider-scope teardown. By the time the outer
             // promise settles, the terminal snapshot is already durable.
-            if (this.checkpointStore) {
+            if (this.checkpointStore && !this.writesDisabled) {
                 for (const candidate of this.evictionCandidates()) {
                     try {
                         this.checkpointStore.delete(candidate.id);
@@ -378,9 +383,11 @@ export class JobManager {
                     }
                 }
             }
-            else {
+            else if (!this.checkpointStore) {
                 this.evictFinished();
             }
+            // Note: the settlement checkpoint delete below is already gated:
+            // persistFinishedConfirmed() returns false when writes are disabled.
             if (TERMINAL.has(job.status)) {
                 job.checkpoint = undefined;
                 if (this.persistFinishedConfirmed() && this.checkpointStore) {
