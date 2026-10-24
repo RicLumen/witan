@@ -336,9 +336,16 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         prevTexts = successes.map((r) => ({ participant: r.participant, text: r.text }));
         emitCheckpointFor(`round:${round}`);
     }
-    // Restored runs already carry the rounds entry (it is pushed only after
-    // the full loop); re-pushing on a summarize/verify resume would duplicate it.
-    if (completedRounds < maxRounds) {
+    // The post-loop 'rounds' entry covers every round, including restored
+    // ones. Which checkpoints already carry it depends on WHEN they were
+    // written, not on whether the loop ran: a round:max_rounds checkpoint
+    // is written inside the loop, before this entry exists, so a
+    // full-restore resume must still compute it from the restored rounds
+    // (a failed round would otherwise vanish and a partial run would
+    // report completed). A summarize/verify checkpoint already carries
+    // the entry, so re-pushing there would duplicate it. Membership, not
+    // loop execution, is the correct condition.
+    if (!stages.some((s) => s.stage === 'rounds')) {
         stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
     }
     const transcript = rounds.map((r) => `## Round ${r.round}${r.blind ? ' (blind)' : ''}\n` +

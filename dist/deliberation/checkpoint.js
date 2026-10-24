@@ -1,5 +1,27 @@
 // ------------------------------------------------------- frozen projection
 const USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/;
+/**
+ * Strip credentials embedded in a base URL; undefined when none are
+ * present. WHATWG URL parsing comes first: it accepts lenient spellings
+ * (a single slash, tabs, backslashes for special schemes) that a
+ * literal `scheme://` regex misses — e.g. `https:/user:pass@host/v1`
+ * still parses with a username. Unparseable inputs (e.g. bare
+ * host:port) fall back to the regex.
+ */
+function stripEmbeddedCredentials(raw) {
+    try {
+        const url = new URL(raw);
+        if (url.username !== '' || url.password !== '') {
+            url.username = '';
+            url.password = '';
+            return url.href;
+        }
+        return undefined;
+    }
+    catch {
+        return USERINFO_RE.test(raw) ? raw.replace(USERINFO_RE, '$1') : undefined;
+    }
+}
 /** Project a loader-resolved participant config to its freezable subset. Never copies api_key. */
 export function projectFrozenParticipant(id, cfg) {
     if (typeof cfg.transport !== 'string' || !cfg.transport) {
@@ -12,8 +34,9 @@ export function projectFrozenParticipant(id, cfg) {
         // Trim first: leading whitespace defeats a start-anchored userinfo
         // check and would freeze embedded auth verbatim.
         const baseUrl = cfg.base_url.trim();
-        if (USERINFO_RE.test(baseUrl)) {
-            out.base_url = baseUrl.replace(USERINFO_RE, '$1');
+        const stripped = stripEmbeddedCredentials(baseUrl);
+        if (stripped !== undefined) {
+            out.base_url = stripped;
             out.base_url_auth_stripped = true;
         }
         else {
@@ -120,6 +143,14 @@ function validateFrozenRoster(v) {
     }
     if (v.participants.some((p) => isObj(p) && 'api_key' in p))
         fail('frozen_roster.participants must never carry api_key');
+    // Belt and braces for the projection above: a frozen base_url must
+    // never carry embedded credentials, whatever spelling they used —
+    // projection strips them, so any that survive are a bypass.
+    for (const p of v.participants) {
+        if (isObj(p) && typeof p.base_url === 'string' && stripEmbeddedCredentials(p.base_url.trim()) !== undefined) {
+            fail('frozen_roster.participants[].base_url must never carry embedded credentials');
+        }
+    }
     if (v.participants.some((p) => isObj(p) && 'had_credential' in p && typeof p.had_credential !== 'boolean')) {
         fail('frozen_roster.participants[].had_credential must be a boolean');
     }
@@ -203,6 +234,14 @@ export function validateCheckpoint(v) {
         frozen_roster: validateFrozenRoster(v.frozen_roster),
         updated_at: reqString(v.updated_at, 'updated_at'),
     };
+    // P2-1: a v1 checkpoint's state is validated here, not only at
+    // resume time — otherwise a corrupt checkpoints.json passes the
+    // startup gate and only fails when someone tries to resume it,
+    // contradicting the "corrupt checkpoint fails startup" promise.
+    // (v2 state shapes are slice 2's job; the envelope above still
+    // applies to them.)
+    if (cp.protocol === 'v1')
+        validateV1CheckpointState(cp.state, cp.phase, cp.max_rounds);
     if (v.pending !== undefined)
         cp.pending = validatePending(v.pending);
     if (v.audit_digest !== undefined) {

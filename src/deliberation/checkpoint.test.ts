@@ -4,12 +4,27 @@ import {
 } from './checkpoint.js';
 import { QuotaScheduler } from './scheduler.js';
 
+/** Complete v1 engine state consistent with a phase (rounds length follows the boundary). */
+const v1State = (phase: string, maxRounds: number): Record<string, unknown> => {
+  const n = phase === 'preflight' ? 0 : phase.startsWith('round:') ? Number(phase.slice('round:'.length)) : maxRounds;
+  return {
+    rounds: Array.from({ length: n }, (_, i) => ({ round: i + 1, blind: i === 0, responses: [{ participant: 'a', ok: true, text: 'x' }] })),
+    summaryMarkdown: '',
+    summaryStatus: phase === 'summarize' || phase === 'verify' ? 'ok' : 'skipped',
+    verification: phase === 'verify' ? { status: 'passed', verifier: 'a', issues: [], verifiedConclusion: '', rawText: '' } : null,
+    stages: [],
+    parseErrors: [],
+    degraded: [],
+    startedAt: 't0',
+  };
+};
+
 const base = (): Record<string, unknown> => ({
   schema_version: 1,
   job_id: 'witan-1',
   protocol: 'v1',
   phase: 'round:1',
-  state: { rounds: [] },
+  state: v1State('round:1', 2),
   calls_made: 3,
   topic: 't',
   max_rounds: 2,
@@ -92,7 +107,7 @@ describe('projectFrozenParticipant', () => {
     } as never);
     expect(frozen.quota).toEqual({ rpm: 10, rpd: 5 });
     expect(validateCheckpoint({
-      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: {},
+      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: v1State('preflight', 1),
       calls_made: 0, topic: 't', max_rounds: 1,
       roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
       frozen_roster: {
@@ -124,5 +139,37 @@ describe('QuotaScheduler initialCallsMade (resume seed)', () => {
     expect(() => new QuotaScheduler(200, undefined as never, { initialCallsMade: -1 })).toThrow('initialCallsMade');
     expect(() => new QuotaScheduler(200, undefined as never, { initialCallsMade: 1.5 })).toThrow('initialCallsMade');
     expect(() => new QuotaScheduler(200, undefined as never, { initialCallsMade: 201 })).toThrow('initialCallsMade');
+  });
+});
+
+describe('round-2 review fixes (PR #44)', () => {
+  it('strips URL-embedded auth in lenient spellings new URL() accepts', () => {
+    for (const raw of ['https:/user:pass@host/v1', 'https:\t//user:pass@host/v1', 'https://user@host/v1']) {
+      const frozen = projectFrozenParticipant('a', { transport: 'openai-compatible', base_url: raw } as never);
+      expect(frozen.base_url).toBe('https://host/v1');
+      expect(frozen.base_url_auth_stripped).toBe(true);
+    }
+  });
+
+  it('keeps credential-free base URLs untouched (no normalization side effects)', () => {
+    const frozen = projectFrozenParticipant('a', { transport: 'openai-compatible', base_url: 'https://host/v1' } as never);
+    expect(frozen.base_url).toBe('https://host/v1');
+    expect(frozen.base_url_auth_stripped).toBeUndefined();
+    const bare = projectFrozenParticipant('a', { transport: 'openai-compatible', base_url: '127.0.0.1:3425' } as never);
+    expect(bare.base_url).toBe('127.0.0.1:3425');
+  });
+
+  it('rejects a nonsense phase, a null v1 state, and a rounds-length mismatch at validation', () => {
+    expect(() => validateCheckpoint({ ...base(), phase: 'nonsense', state: v1State('round:1', 2) })).toThrow('boundary');
+    expect(() => validateCheckpoint({ ...base(), phase: 'round:1', state: null })).toThrow('object');
+    expect(() => validateCheckpoint({ ...base(), phase: 'round:2' })).toThrow('rounds length');
+    expect(() => validateCheckpoint({ ...base(), phase: 'verify', state: v1State('round:2', 2) })).toThrow('verification');
+  });
+
+  it('rejects a frozen base_url that still carries embedded credentials', () => {
+    const bad = base();
+    (bad.frozen_roster as { participants: unknown[] }).participants =
+      [{ id: 'a', transport: 'mock', base_url: 'https:/user:pass@host/v1' }];
+    expect(() => validateCheckpoint(bad)).toThrow('embedded credentials');
   });
 });

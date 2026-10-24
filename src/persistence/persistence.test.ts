@@ -19,6 +19,7 @@ import type { WitanConfig } from '../config/types.js';
 import { PersistenceError, PersistenceHealth } from './health.js';
 import { FileCheckpointStore, FileJobStore, FileQuotaStore, type QuotaSnapshot } from './stores.js';
 import type { Checkpoint } from '../deliberation/checkpoint.js';
+import { SUMMARIZER_PROMPT } from '../deliberation/prompts.js';
 import { ensureStateDir } from './durable-fs.js';
 import { HandoffLog, readCommittedLog, type HandoffEvent } from './handoff-log.js';
 import { StateLock } from './state-dir.js';
@@ -61,6 +62,21 @@ async function waitForStatus(manager: JobManager, id: string, status: string): P
     if (Date.now() > deadline) throw new Error(`job did not reach status ${status}`);
     await new Promise((r) => setTimeout(r, 10));
   }
+}
+
+/** Complete v1 engine state consistent with a phase (rounds length follows the boundary). */
+function v1State(phase: string, maxRounds: number): unknown {
+  const n = phase === 'preflight' ? 0 : phase.startsWith('round:') ? Number(phase.slice('round:'.length)) : maxRounds;
+  return {
+    rounds: Array.from({ length: n }, (_, i) => ({ round: i + 1, blind: i === 0, responses: [{ participant: 'a', ok: true, text: 'x' }] })),
+    summaryMarkdown: '',
+    summaryStatus: phase === 'summarize' || phase === 'verify' ? 'ok' : 'skipped',
+    verification: phase === 'verify' ? { status: 'passed', verifier: 'a', issues: [], verifiedConclusion: '', rawText: '' } : null,
+    stages: [],
+    parseErrors: [],
+    degraded: [],
+    startedAt: 't0',
+  };
 }
 
 function v1Job(id: string): Job {
@@ -1280,7 +1296,7 @@ describe('checkpoint store (item 4 slice 1)', () => {
     job_id: jobId,
     protocol: 'v1',
     phase,
-    state: { rounds: [] },
+    state: v1State(phase, 2),
     calls_made: 3,
     topic: 't',
     max_rounds: 2,
@@ -1325,7 +1341,7 @@ describe('checkpoint integration (item 4 slice 1)', () => {
     job_id: jobId,
     protocol: 'v1',
     phase,
-    state: { rounds: [] },
+    state: v1State(phase, 1),
     calls_made: 0,
     topic: 't',
     max_rounds: 1,
@@ -1431,7 +1447,7 @@ describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', 
     // Post-construction checkpoint for the oldest in-memory job (j1):
     // its eviction at the next settlement must not write after disable.
     checkpointStore.save([{
-      schema_version: 1, job_id: 'j1', protocol: 'v1', phase: 'round:1', state: { rounds: [] },
+      schema_version: 1, job_id: 'j1', protocol: 'v1', phase: 'round:1', state: v1State('round:1', 1),
       calls_made: 0, topic: 't', max_rounds: 1,
       roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
       frozen_roster: {
@@ -1462,6 +1478,50 @@ describe('checkpoint writes honor the shutdown write-disable (item 4 slice 1)', 
       expect(new FileJobStore(path).load().map((j) => j.id)).toHaveLength(101);
       expect(checkpointStore.load().map((c) => c.job_id)).toContain('j1');
       expect(checkpointStore.load().map((c) => c.job_id)).toContain(started.id);
+    } finally {
+      spy.mockRestore();
+      release();
+    }
+  });
+
+  it('a checkpoint emitted after a timed-out shutdown is dropped by the sink gate', async () => {
+    // Unlike the test above (which hangs in round 1 and aborts before
+    // any further checkpoint), this one hangs the SUMMARIZE call: the
+    // provider mock ignores the abort signal, so when it resolves after
+    // the shutdown timeout the engine reaches emitCheckpointFor
+    // ('summarize') with no throwIfAborted in between — the sink gate
+    // itself is what must drop the write.
+    const checkpointStore = new FileCheckpointStore(join(dir, 'checkpoints.json'));
+    const manager = new JobManager(mockConfig, { jobStore: new FileJobStore(join(dir, 'jobs.json')), checkpointStore });
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const enteredGate = new Promise<void>((r) => { entered = r; });
+    const orig = MockProvider.prototype.chat;
+    const spy = vi.spyOn(MockProvider.prototype, 'chat').mockImplementation(function (
+      this: MockProvider, ...args: Parameters<MockProvider['chat']>
+    ) {
+      if (args[1] === SUMMARIZER_PROMPT) {
+        entered();
+        return gate.then(() => 'mock reply');
+      }
+      return orig.call(this, ...args);
+    });
+    try {
+      const started = manager.start({ question: 'shutdown me' });
+      await enteredGate; // task is hanging in summarize; round:2 already checkpointed
+      await manager.shutdown(1); // timer wins (task still hanging): writes permanently disabled
+      release();
+      const finished = await waitTerminal(manager, started.id);
+      expect(finished.status).toBe('failed'); // aborted by shutdown at the verify stage
+      // The sink saw the post-shutdown summarize checkpoint and dropped
+      // it: the store keeps one checkpoint per job (latest only), so the
+      // on-disk entry stays at the last pre-disable boundary (round:2)
+      // instead of advancing to summarize — and the settlement save
+      // never created a jobs file either.
+      expect(checkpointStore.load().filter((c) => c.job_id === started.id).map((c) => c.phase))
+        .toEqual(['round:2']);
+      expect(existsSync(join(dir, 'jobs.json'))).toBe(false);
     } finally {
       spy.mockRestore();
       release();

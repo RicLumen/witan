@@ -10,7 +10,9 @@ import type { WitanConfig } from '../config/types.js';
 import { MockProvider } from '../providers/mock.js';
 import type { AIProvider } from '../providers/types.js';
 import { currentSignal } from '../utils/cancellation.js';
-import { SUMMARIZER_PROMPT } from './prompts.js';
+import { SUMMARIZER_PROMPT, VERIFIER_PROMPT, DECIDER_PROMPT } from './prompts.js';
+import { QuotaScheduler, QuotaLedger } from './scheduler.js';
+import type { QuotaSnapshot } from '../persistence/stores.js';
 
 const summaryJson = () =>
   `总结文本\n\`\`\`json\n${JSON.stringify({ conclusion: '总结结论', candidates: [] })}\n\`\`\``;
@@ -321,5 +323,237 @@ describe('v1 checkpoint resume', () => {
       resumeFrom: { ...round1, phase: 'decide' },
       checkpointJobId: 'witan-1',
     })).rejects.toThrow('boundary');
+  });
+
+  it('resuming from the last round keeps a partial rounds stage (no completed misreport)', async () => {
+    // Regression for the round-2 review P1: a round:max_rounds
+    // checkpoint is written inside the loop, before the 'rounds' stage
+    // entry exists — so a full-restore resume must compute that entry
+    // from the restored rounds instead of skipping it.
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const createProvider = ((id: string) => {
+      if (id === 'alice') {
+        return new MockProvider(id, {
+          replies: (i: number, messages) =>
+            messages[0].content.includes('待核验') ? verifyJson() : `alice-${i}`,
+        });
+      }
+      if (id === 'bob') return new MockProvider(id, { replies: ['bob-reply'], failOnCall: new Set([0]) });
+      return new MockProvider(id, {
+        replies: (i: number, messages) =>
+          messages[0].content.includes('核验状态') ? decideJson() : summaryJson(),
+      });
+    }) as DeliberationOptions['createProvider'];
+    const checkpoints: Checkpoint[] = [];
+    const fresh = await deliberate('Q', config, {
+      createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+    });
+    expect(fresh.status).toBe('partial');
+    expect(fresh.stages.find((s) => s.stage === 'rounds')?.status).toBe('partial');
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+    expect(round1.state).toBeDefined();
+    expect((round1.state as { stages: unknown[] }).stages).toEqual([]);
+
+    const run2 = scripted('R2');
+    const resumed = await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: round1,
+      checkpointJobId: 'witan-1',
+    });
+    expect(resumed.stages.map((s) => s.stage)).toEqual(['rounds', 'summarize', 'verify', 'decide']);
+    expect(resumed.stages.find((s) => s.stage === 'rounds')?.status).toBe('partial');
+    expect(resumed.status).toBe('partial');
+  });
+
+  it('aborting the verify stage records nothing and writes no boundary', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const base = scripted('R1');
+    const createProvider = ((id: string) => {
+      const mock = base.createProvider!(id, {} as never) as MockProvider;
+      if (id !== 'alice') return mock;
+      return {
+        ...mock,
+        checkAvailability: () => mock.checkAvailability(),
+        chat: async (messages: Parameters<AIProvider['chat']>[0], sys?: string) => {
+          if (sys === VERIFIER_PROMPT) {
+            const sig = currentSignal();
+            return new Promise<string>((_, reject) => {
+              sig?.addEventListener('abort', () => reject(new Error('Operation cancelled')), { once: true });
+            });
+          }
+          return mock.chat(messages, sys);
+        },
+      } as AIProvider as MockProvider;
+    }) as DeliberationOptions['createProvider'];
+    const checkpoints: Checkpoint[] = [];
+    const holder: { current: import('./checkpoint.js').PendingStage | undefined } = { current: undefined };
+    const controller = new AbortController();
+    const promise = deliberate('Q', config, {
+      createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+      pendingHolder: holder,
+      signal: controller.signal,
+    });
+    for (let i = 0; i < 200 && !checkpoints.some((c) => c.phase === 'summarize'); i++) await sleep(10);
+    expect(checkpoints.map((c) => c.phase)).toContain('summarize');
+    await sleep(50);
+    controller.abort();
+    await expect(promise).rejects.toThrow();
+    expect(holder.current).toBeUndefined();
+    expect(checkpoints.map((c) => c.phase)).toEqual(['preflight', 'round:1', 'summarize']);
+  });
+
+  it('aborting the decide stage records nothing and writes no boundary', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const base = scripted('R1');
+    const createProvider = ((id: string) => {
+      const mock = base.createProvider!(id, {} as never) as MockProvider;
+      if (id !== 'carol') return mock;
+      return {
+        ...mock,
+        checkAvailability: () => mock.checkAvailability(),
+        chat: async (messages: Parameters<AIProvider['chat']>[0], sys?: string) => {
+          if (sys === DECIDER_PROMPT) {
+            const sig = currentSignal();
+            return new Promise<string>((_, reject) => {
+              sig?.addEventListener('abort', () => reject(new Error('Operation cancelled')), { once: true });
+            });
+          }
+          return mock.chat(messages, sys);
+        },
+      } as AIProvider as MockProvider;
+    }) as DeliberationOptions['createProvider'];
+    const checkpoints: Checkpoint[] = [];
+    const holder: { current: import('./checkpoint.js').PendingStage | undefined } = { current: undefined };
+    const controller = new AbortController();
+    const promise = deliberate('Q', config, {
+      createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+      pendingHolder: holder,
+      signal: controller.signal,
+    });
+    for (let i = 0; i < 200 && !checkpoints.some((c) => c.phase === 'verify'); i++) await sleep(10);
+    expect(checkpoints.map((c) => c.phase)).toContain('verify');
+    await sleep(50);
+    controller.abort();
+    await expect(promise).rejects.toThrow();
+    expect(holder.current).toBeUndefined();
+    expect(checkpoints.map((c) => c.phase)).toEqual(['preflight', 'round:1', 'summarize', 'verify']);
+  });
+
+  it('applies a settled summarize failure pending without calling the summarizer', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+    });
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+    const paused: Checkpoint = {
+      ...round1,
+      pending: { phase: 'summarize', result: { ok: false, error: 'summarizer down' } },
+    };
+    const run2 = scripted('R2');
+    const resumed = await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: paused,
+      checkpointJobId: 'witan-1',
+    });
+    expect(run2.created.carol.calls.filter((c) => c.systemPrompt === SUMMARIZER_PROMPT)).toHaveLength(0);
+    expect(resumed.summaryStatus).toBe('failed');
+    expect(resumed.parseErrors).toContain('summarizer failed: summarizer down');
+    expect(resumed.status).toBe('partial');
+  });
+
+  it('resumes with the frozen system prompt, not the current config', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 2 };
+    config.participants.alice = { transport: 'mock', system_prompt: 'FROZEN PROMPT' };
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+    });
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+    config.participants.alice = { transport: 'mock', system_prompt: 'CHANGED PROMPT' };
+    const run2 = scripted('R2');
+    await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: round1,
+      checkpointJobId: 'witan-1',
+    });
+    const round2Calls = run2.created.alice.calls.filter((c) => !c.messages[0].content.includes('待核验'));
+    expect(round2Calls).toHaveLength(1);
+    expect(round2Calls[0].systemPrompt).toContain('FROZEN PROMPT');
+    expect(round2Calls[0].systemPrompt).not.toContain('CHANGED PROMPT');
+  });
+
+  it('restores saved outputs at the call cap and refuses only new attempts', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 2 };
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+    });
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+    expect(round1.calls_made).toBe(2);
+    const run2 = scripted('R2');
+    const capped = new QuotaScheduler(2, undefined as never, { initialCallsMade: 2 });
+    const resumed = await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: round1,
+      checkpointJobId: 'witan-1',
+      scheduler: capped,
+    });
+    expect(run2.created.alice.calls).toHaveLength(0);
+    expect(run2.created.bob.calls).toHaveLength(0);
+    expect(resumed.rounds[0].responses.map((r) => r.text)).toEqual(['R1-alice-call0', 'R1-bob-call0']);
+    expect(resumed.callsMade).toBe(2);
+    expect(resumed.status).toBe('blocked');
+  });
+
+  it('restored outputs are never re-charged on the shared ledger', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 2 };
+    const saved: QuotaSnapshot[] = [];
+    const ledger = new QuotaLedger({ persistence: { load: () => undefined, save: (s) => { saved.push(s); } } });
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+      scheduler: new QuotaScheduler(200, ledger),
+    });
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+    const run2 = scripted('R2');
+    await deliberate('Q', config, {
+      createProvider: run2.createProvider,
+      resumeFrom: round1,
+      checkpointJobId: 'witan-1',
+      scheduler: new QuotaScheduler(200, ledger),
+    });
+    // Fresh run: alice 3 (2 rounds + verify), bob 2, carol 2 (summarize +
+    // decide). Resume adds only its 5 new calls (round 2 x2, summarize,
+    // verify, decide) — the restored round:1 outputs cost nothing.
+    const final = saved[saved.length - 1];
+    expect(final.day_counts['participant:alice']?.count).toBe(5);
+    expect(final.day_counts['participant:bob']?.count).toBe(3);
+    expect(final.day_counts['participant:carol']?.count).toBe(4);
   });
 });
