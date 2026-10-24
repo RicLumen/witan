@@ -2,7 +2,7 @@ import { createProvider, getEffortDiagnostic, resolveParticipants } from '../pro
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
-import { currentSignal } from '../utils/cancellation.js';
+import { abortError, currentSignal } from '../utils/cancellation.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
@@ -715,10 +715,17 @@ export async function deliberateV2(topic, config, opts = {}) {
             const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
                 scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
             });
+            // Caller abort stops the run (v1 rule): meteredCall absorbs an
+            // abort as a per-call null, but a cancelled run must NOT degrade
+            // through the remaining phases into a blocked result — that would
+            // terminal-settle (and delete) the very pause checkpoint shutdown
+            // just flushed. Throw so the outer catch rethrows (below) and the
+            // caller (JobManager) pause-marks instead of settling.
+            if (currentSignal()?.aborted)
+                throw abortError(currentSignal());
             // Record settled outcomes only: an abort-cancelled call is NOT a
-            // settled failure (v1 rule) — it must be re-issued on resume.
-            // (meteredCall returns null for aborts too; the caller signal tells
-            // them apart from genuine failures.)
+            // settled failure — it must be re-issued on resume. (Unreachable
+            // after the throw above, kept as defense in depth.)
             if (!currentSignal()?.aborted) {
                 recordPending(what, text !== null ? { ok: true, text } : { ok: false, error: 'provider call failed' });
             }
@@ -2479,6 +2486,12 @@ export async function deliberateV2(topic, config, opts = {}) {
             });
         }
         catch (err) {
+            // A cancelled run is not a result: rethrow so the caller sees the
+            // abort (JobManager pause-marks) instead of a blocked settlement
+            // that would delete the pause checkpoint. No terminal audit event:
+            // the run is paused, not terminal.
+            if (currentSignal()?.aborted)
+                throw err;
             if (err instanceof BudgetExceeded) {
                 audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
                 // 注意：此时可能零调用（准入失败）—— frozenE 可能为空，属正常

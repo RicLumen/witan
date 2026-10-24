@@ -25,6 +25,7 @@ import { MockProvider } from '../providers/mock.js';
 import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 import type { Checkpoint, PendingStage } from '../deliberation/checkpoint.js';
+import { withAbortSignal } from '../utils/cancellation.js';
 
 const TOPIC = '如何降低系统 P99 延迟？';
 const BALLOT = '[witan-v2:phase-2-ballot]';
@@ -185,5 +186,55 @@ describe('v2 phase-2 pending consumption', () => {
     // Restored ballots counted under the paused run's maps:
     expect(resumed.phases.find((p) => p.phase === 'phase2')?.status).toBe('ok');
     expect(['completed', 'partial', 'blocked']).toContain(resumed.status);
+  }, 30000);
+
+  it('aborts mid-phase-2 by throwing, never by degrading to blocked', async () => {
+    // Same setup, but carol's ballot never resolves and the run is
+    // aborted: the run must THROW (so JobManager pause-marks and the
+    // flushed pause checkpoint survives) instead of degrading through
+    // the remaining phases into a blocked settlement that deletes it.
+    const replyFor = (id: string, own: string, first: string, second: string) =>
+      (_i: number, messages: ChatMessage[]): string => {
+        const text = messages.map((m) => m.content).join('\n');
+        if (text.includes(BALLOT)) return ballotFor(messages, own, first, second);
+        if (text.includes(PROPOSAL)) return phase1[id];
+        return 'mock reply';
+      };
+    const mocks: Record<string, MockProvider> = {
+      alice: new MockProvider('alice', { replies: replyFor('alice', 'SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C') }),
+      bob: new MockProvider('bob', { replies: replyFor('bob', 'SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C') }),
+      carol: new MockProvider('carol', { replies: replyFor('carol', 'SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B') }),
+    };
+    mocks.carol.chat = async (messages, systemPrompt) => {
+      mocks.carol.calls.push({ messages, systemPrompt });
+      const text = messages.map((m) => m.content).join('\n');
+      if (text.includes(BALLOT)) return new Promise<string>(() => {});
+      if (text.includes(PROPOSAL)) return phase1.carol;
+      return 'mock reply';
+    };
+    const controller = new AbortController();
+    const holder: { current: PendingStage | undefined } = { current: undefined };
+    const runPromise = withAbortSignal(controller.signal, () =>
+      deliberateV2(TOPIC, e2eConfig(), {
+        createProvider: (id) => mocks[id],
+        pendingHolder: holder,
+        checkpointJobId: 'aborted',
+      }),
+    );
+    const deadline = Date.now() + 10000;
+    while (
+      holder.current?.responses?.['phase2:alice'] === undefined ||
+      holder.current?.responses?.['phase2:bob'] === undefined
+    ) {
+      if (Date.now() > deadline) throw new Error('settled ballots never recorded');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    controller.abort();
+    // This runtime's DOMException is an Error instance, so abortError
+    // passes the signal reason's text through verbatim.
+    await expect(runPromise).rejects.toThrow('This operation was aborted');
+    // Stopped in phase 2: no degraded nulls, no later phases.
+    expect(holder.current?.phase).toBe('phase2');
+    expect(Object.keys(holder.current?.responses ?? {}).sort()).toEqual(['phase2:alice', 'phase2:bob']);
   }, 30000);
 });
