@@ -655,6 +655,19 @@ export function validateV2CheckpointState(v, phase) {
         if (typeof v.grayPairsUsed !== 'number' || !Number.isInteger(v.grayPairsUsed) || v.grayPairsUsed < 0) {
             fail('v2 state.grayPairsUsed must be a non-negative integer');
         }
+        // Round-2 P2: phase 3 pushes the SAME direction object into both
+        // tables, so same-id records must be value-identical. The
+        // execution path reads the catalog copy (dirById), so any
+        // divergence would let the validator recompute consensus from a
+        // different authorSet/top1 than phase 6 actually uses.
+        const catalogById = new Map(v.candidateCatalog.map((d) => [d.direction_id, d]));
+        for (const d of v.directions) {
+            const c = catalogById.get(d.direction_id);
+            if (c === undefined)
+                fail(`v2 state.directions entry "${d.direction_id}" has no candidateCatalog record`);
+            if (canonicalize(c) !== canonicalize(d))
+                fail(`v2 state.directions entry "${d.direction_id}" differs from its candidateCatalog record`);
+        }
     }
     if (phaseIdx >= 3) {
         if (!Array.isArray(v.refined))
@@ -808,7 +821,11 @@ export function validateV2CheckpointState(v, phase) {
         if (v.authorized === 'refuse' || v.authorized === 'undecidable') {
             fail('v2 state.authorized must be null or "authorize" for phase "phase6" (refuse/undecidable end the run before final_validation)');
         }
-        const selDir = v.directions.find((d) => d.direction_id === v.selectedDirectionId);
+        // The execution path reads the catalog copy (dirById), so the
+        // recompute must too — the directions copy is no longer consulted.
+        const selDir = v.candidateCatalog.find((d) => d.direction_id === v.selectedDirectionId);
+        if (selDir === undefined)
+            fail('v2 state.selectedDirectionId must be one of the candidateCatalog entries');
         const independentSupport = accepts.some((a) => !selDir.authorSet.includes(a));
         const recomputed = computeConsensusLevel({
             acceptWeight: v.finalA,

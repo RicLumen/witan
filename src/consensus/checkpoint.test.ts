@@ -409,3 +409,85 @@ describe('v2 断点校验（第 2 轮：评审 findings 回归）', () => {
     expect(() => validateCheckpoint(envelope('phase1', s))).toThrow(/differs from its global risk record/);
   });
 });
+
+describe('v2 断点校验（第 3 轮：评审 findings 回归）', () => {
+  /** 篡改 snapshot 后必须同步重算哈希，否则死在哈希检查、触不到目标检查。 */
+  const rehash = (s: ReturnType<typeof stateFor>) => {
+    s.material_hash = materialHash(1, s.snapshot);
+  };
+
+  it('P2：candidateCatalog 的 d-01 authorSet 与 directions 不一致，拒绝', () => {
+    const s = stateFor('phase6');
+    const catalog = s.candidateCatalog as { direction_id: string; authorSet: string[] }[];
+    catalog.find((d) => d.direction_id === 'd-01')!.authorSet = ['alice', 'bob'];
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/differs from its candidateCatalog record/);
+  });
+
+  it('P3：独立支持成对用例——票数相同、有独立支持时授权路径通过', () => {
+    const s = stateFor('phase6');
+    s.accepts = ['bob']; // 非作者，票数 1/2 与反例相同
+    s.finalA = 1;
+    s.authorized = 'authorize';
+    s.level = 'plurality_decider';
+    expect(() => validateCheckpoint(envelope('phase6', s))).not.toThrow();
+  });
+
+  it('P3：独立支持成对用例——票数相同、无独立支持时授权路径拒绝', () => {
+    const s = stateFor('phase6');
+    s.accepts = ['alice']; // 作者本人，票数 1/2 与正例相同
+    s.finalA = 1;
+    s.authorized = 'authorize';
+    s.level = 'plurality_decider';
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/recomputed consensus level/);
+  });
+
+  it('P3：快照含未处理阻断项，拒绝（哈希已同步重算）', () => {
+    const s = stateFor('phase6');
+    (s.snapshot as { risks: unknown[] }).risks = [{
+      source_risk_id: 'r-block-1',
+      risk_key: '0123456789abcdef',
+      text: '未处理的阻断风险',
+      severity: 'blocker',
+      status: 'open',
+      origin: 'p-01',
+    }];
+    rehash(s);
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/must not contain open blockers/);
+  });
+
+  it('P3：快照 mitigated 风险处理证据过期，拒绝（哈希已同步重算）', () => {
+    const s = stateFor('phase6');
+    (s.snapshot as { risks: unknown[] }).risks = [{
+      source_risk_id: 'r-mit-1',
+      risk_key: '0123456789abcdef',
+      text: '已处理但证据过期',
+      severity: 'major',
+      status: 'mitigated',
+      origin: 'p-01',
+      handling: '已处理',
+      handling_draft_hash: 'a'.repeat(64),
+      review_draft_hash: 'a'.repeat(64),
+      linked_actions: [],
+    }];
+    rehash(s);
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/must carry current handling evidence/);
+  });
+
+  it('P3：行动 risk_ref 指向快照外风险，拒绝（两侧同步改、哈希已同步重算）', () => {
+    const s = stateFor('phase6');
+    const fpActions = (s.finalPkg as { actions: { risk_refs: string[] }[] }).actions;
+    const snapActions = (s.snapshot as { action_items: { risk_refs: string[] }[] }).action_items;
+    fpActions[0].risk_refs = ['r-ghost'];
+    snapActions[0].risk_refs = ['r-ghost'];
+    rehash(s);
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/must resolve to a snapshot risk/);
+  });
+
+  it('P3：required dissent 缺失，拒绝（两侧同步清空、哈希已同步重算）', () => {
+    const s = stateFor('phase6');
+    s.dissentItems = [];
+    (s.snapshot as { dissent: unknown[] }).dissent = [];
+    rehash(s);
+    expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/missing required dissent/);
+  });
+});
