@@ -596,4 +596,54 @@ describe('v1 checkpoint resume', () => {
     expect(final.day_counts['participant:bob']?.count).toBe(3);
     expect(final.day_counts['participant:carol']?.count).toBe(4);
   });
+
+  it('resumed calls charge the frozen quota_group, never the changed one', async () => {
+    // Round-4 P3 follow-up: the frozen-config test covers model /
+    // reasoning_effort / quota / system_prompt passthrough, but not
+    // the actual ledger account a resumed call charges. This test pins
+    // it: after the config moves alice to a new quota_group, the
+    // resumed run's new alice calls must still land on the frozen
+    // group, and the new group must see zero charges.
+    const config = testConfig();
+    config.deliberation = { max_rounds: 2 };
+    config.participants.alice = { transport: 'mock', model: 'frozen-model', quota_group: 'g-old' };
+    const saved: QuotaSnapshot[] = [];
+    const ledger = new QuotaLedger({ persistence: { load: () => undefined, save: (s) => { saved.push(s); } } });
+    const run1 = scripted('R1');
+    const checkpoints: Checkpoint[] = [];
+    await deliberate('Q', config, {
+      createProvider: run1.createProvider,
+      checkpointJobId: 'witan-1',
+      onCheckpoint: (cp) => checkpoints.push(cp),
+      scheduler: new QuotaScheduler(200, ledger),
+    });
+    // Fresh run charges alice's 3 calls (2 rounds + verify) to g-old.
+    expect(saved[saved.length - 1].day_counts['group:g-old']?.count).toBe(3);
+    const round1 = checkpoints.find((c) => c.phase === 'round:1')!;
+
+    // Change the config: new group + new model. Frozen values must win.
+    const resumedConfig = testConfig();
+    resumedConfig.deliberation = { max_rounds: 2 };
+    resumedConfig.participants.alice = { transport: 'mock', model: 'changed-model', quota_group: 'g-new' };
+    const run2 = scripted('R2');
+    const seenCfg: Record<string, ParticipantConfig> = {};
+    const capturing: DeliberationOptions['createProvider'] = ((id: string, cfg: ParticipantConfig) => {
+      seenCfg[id] = cfg;
+      return (run2.createProvider as (id: string, cfg: ParticipantConfig) => AIProvider)(id, cfg);
+    }) as DeliberationOptions['createProvider'];
+    await deliberate('Q', resumedConfig, {
+      createProvider: capturing,
+      resumeFrom: round1,
+      checkpointJobId: 'witan-1',
+      scheduler: new QuotaScheduler(200, ledger),
+    });
+    // The provider was rebuilt from the frozen config, not the changed one.
+    expect(seenCfg.alice.quota_group).toBe('g-old');
+    expect(seenCfg.alice.model).toBe('frozen-model');
+    // Resume adds only its 2 new alice calls (round 2 + verify), all on
+    // the frozen group; the changed group is never charged.
+    const final = saved[saved.length - 1];
+    expect(final.day_counts['group:g-old']?.count).toBe(5);
+    expect(final.day_counts['group:g-new']).toBeUndefined();
+  });
 });

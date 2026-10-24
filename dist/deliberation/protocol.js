@@ -109,6 +109,12 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     let frozenRoster;
     if (resume) {
         frozenRoster = resume.frozen_roster;
+        // v1 invariant (validation already enforces it for protocol v1;
+        // the shared FrozenRoster type leaves these optional for v2):
+        // a v1 roster always carries the summarizer seat + fallback flag.
+        if (frozenRoster.summarizer === undefined || frozenRoster.summarizerFallback === undefined) {
+            throw new Error('checkpoint: v1 frozen roster is missing the summarizer seat; refusing resume');
+        }
         if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
             throw new Error('checkpoint: frozen base_url carried embedded auth; refusing resume');
         }

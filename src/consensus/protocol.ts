@@ -10,18 +10,20 @@
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider, ChatMessage } from '../providers/types.js';
-import { getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
+import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps, type InformationGap } from '../deliberation/output.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import {
+  type AuthorizeVerdict,
   type BallotV1,
   type BlockReason,
   type ConsensusActionItem,
   type ConsensusAudit,
   type ConsensusDissent,
+  type ConsensusLevel,
   type ConsensusResultV2,
   type CriticOutput,
   type DeciderSelectOutput,
@@ -44,6 +46,7 @@ import {
   validateConsensusV2Config,
 } from './types.js';
 import {
+  type RankedCandidate,
   aggregateBallots,
   aggregateConfirmationGaps,
   canonicalize,
@@ -88,6 +91,17 @@ import {
   estimateTokens,
   meteredCall,
 } from './metering.js';
+import {
+  type Checkpoint,
+  type FrozenParticipant,
+  type FrozenRoster,
+  type V2CheckpointState,
+  type V2DirectionSnapshot,
+  projectFrozenParticipant,
+  validateCheckpoint,
+  validateV2CheckpointState,
+  V2_PHASE_ORDER,
+} from '../deliberation/checkpoint.js';
 
 export interface ConsensusOptions {
   onEvent?: (event: string) => void;
@@ -96,6 +110,18 @@ export interface ConsensusOptions {
   runId?: string;
   /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
   scheduler?: QuotaScheduler;
+  /**
+   * Checkpoint resume (item 4 slice 2; mirrors the v1 contract).
+   * resumeFrom carries the run's identity: topic, frozen roster and
+   * frozen protocol parameters come from it, never from fresh config.
+   * checkpointJobId + onCheckpoint enable boundary checkpoint emission
+   * (sync sink; a sink failure fails the run, same fail-stop as v1).
+   * Boundary resume only in slice 2: a v2 checkpoint carrying pending
+   * (graceful-pause output) is refused by validation until slice 3.
+   */
+  resumeFrom?: Checkpoint;
+  checkpointJobId?: string;
+  onCheckpoint?: (cp: Checkpoint) => void;
   /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
   requestRiskDecisions?: (request: {
     topic: string;
@@ -792,28 +818,61 @@ export async function deliberateV2(
 ): Promise<ConsensusResultV2> {
   return withConsensusProviders(async () => {
   const emit = opts.onEvent ?? (() => {});
-  const startedAt = new Date().toISOString();
-  const runId = opts.runId ?? `v2-${Date.now().toString(36)}`;
-  validateConsensusV2Config(config.consensus_v2);
-  const c2 = resolveConsensusV2Config(config.consensus_v2);
+  // ---- 0. Resume validation (item 4 slice 2) ----
+  // The checkpoint is the run's identity on resume: topic, frozen
+  // roster and frozen protocol parameters come from it, never from the
+  // caller's fresh arguments (mirrors the v1 resume contract).
+  const resume = opts.resumeFrom ? validateCheckpoint(opts.resumeFrom) : undefined;
+  if (resume && resume.protocol !== 'v2') {
+    throw new Error(`checkpoint: resume supports protocol v2 only (got ${resume.protocol})`);
+  }
+  if (resume && opts.checkpointJobId !== undefined && opts.checkpointJobId !== resume.job_id) {
+    throw new Error('checkpoint: checkpointJobId does not match resumeFrom.job_id');
+  }
+  if (resume && topic !== resume.topic) {
+    throw new Error('checkpoint: topic does not match resumeFrom.topic');
+  }
+  const restored = resume ? validateV2CheckpointState(resume.state, resume.phase) : undefined;
+  const resumePhaseIdx = restored ? V2_PHASE_ORDER.indexOf(resume!.phase) : -1;
+  /** True when the named phase already completed: skip it, never re-run it. */
+  const completed = (phase: string): boolean => resumePhaseIdx >= V2_PHASE_ORDER.indexOf(phase);
 
-  const parseErrors: string[] = [];
-  const phases: Ctx['phases'] = [];
-  const degraded: Ctx['degraded'] = [];
-  const risks: RiskRecord[] = [];
+  const startedAt = restored?.startedAt ?? new Date().toISOString();
+  const runId = restored?.runId ?? opts.runId ?? `v2-${Date.now().toString(36)}`;
+  // Fresh runs validate + resolve the caller's config; resumed runs use
+  // the frozen parameters — a post-crash config edit must not change
+  // protocol behavior mid-deliberation.
+  let c2: ReturnType<typeof resolveConsensusV2Config>;
+  if (restored) {
+    c2 = restored.consensus_v2;
+  } else {
+    validateConsensusV2Config(config.consensus_v2);
+    c2 = resolveConsensusV2Config(config.consensus_v2);
+  }
+
+  const parseErrors: string[] = restored ? [...restored.parseErrors] : [];
+  const phases: Ctx['phases'] = restored ? restored.phases.map((p) => ({ ...p })) : [];
+  const degraded: Ctx['degraded'] = restored ? restored.degraded.map((d) => ({ ...d })) : [];
+  const risks: RiskRecord[] = restored ? structuredClone(restored.risks) : [];
   /** 确认中新发现：独立台账，不改写计票中的载荷（R-15）。 */
-  const pendingRisks: RiskRecord[] = [];
+  const pendingRisks: RiskRecord[] = restored ? structuredClone(restored.pendingRisks) : [];
   /**
    * 最终确认轮汇总的信息缺口（每轮确认后刷新；Phase 6 之前终态取 []/false）。
    * 声明于顶层（baseFields 之前），避免早期 blocked 路径触及时序死区。
    */
-  let finalGaps: InformationGap[] = [];
-  let finalGapsBlock = false;
-  const usage: AttemptUsage[] = [];
-  const audit = new AuditLedger();
+  let finalGaps: InformationGap[] = restored ? structuredClone(restored.finalGaps) : [];
+  let finalGapsBlock = restored ? restored.finalGapsBlock : false;
+  const usage: AttemptUsage[] = restored ? structuredClone(restored.usage) : [];
+  // Seeded from the prefix digest: new events continue the prefix chain
+  // (seq count+1…, prev from the prefix tail) instead of restarting it.
+  const audit = new AuditLedger(resume ? resume.audit_digest : undefined);
+  // reasoning_effort snapshot: fresh runs collect it at admission;
+  // resumed runs carry the checkpoint's snapshot verbatim.
+  let effortDiagnostics: EffortDiagnostic[] = resume?.runtime_metadata ? [...resume.runtime_metadata] : [];
 
   // §7.3 逻辑调用硬上限（R-13：fix4/fixReview4 与 revise6/revise6Review 独立计数器）。
-  const N0 = Math.max(config.roles.deliberators.length, 2);
+  // N0 comes from the frozen roster on resume (never from fresh config).
+  const N0 = Math.max((resume ? resume.roles.deliberators : config.roles.deliberators).length, 2);
   const K = c2.K_select;
   const R = c2.refine_rounds;
   const Mworst = N0;
@@ -831,15 +890,32 @@ export async function deliberateV2(
     revise6: Math.max(c2.confirm_revote_max, 1),
     revise6Review: Math.max(c2.confirm_revote_max, 1),
   });
+  if (restored) calls.restore(restored.calls);
   const tokens = new TokenBudget(c2.budget_cap_tokens);
-  const quotaOf = (id: string): QuotaConfig => ({
-    ...config.participants[id]?.quota, group: config.participants[id]?.quota_group,
-  });
+  if (restored) tokens.restore(restored.tokens);
+  // A caller-supplied scheduler owns its own seeding: its caller must
+  // pass initialCallsMade (slice 3's JobManager wiring is the tracked
+  // follow-up for this obligation); only an engine-built scheduler
+  // seeds here.
+  const scheduler = opts.scheduler ?? new QuotaScheduler(200, undefined, resume ? { initialCallsMade: resume.calls_made } : {});
+  // Frozen participant lookup (resume only): request config comes from
+  // the checkpoint, never from current config — same rule as v1.
+  const frozenById = new Map<string, FrozenParticipant>();
+  if (resume) {
+    for (const p of resume.frozen_roster.participants) frozenById.set(p.id, p);
+  }
+  const quotaOf = (id: string): QuotaConfig => {
+    const frozen = frozenById.get(id);
+    if (frozen) return { ...frozen.quota, group: frozen.quota_group };
+    return { ...config.participants[id]?.quota, group: config.participants[id]?.quota_group };
+  };
   const ctx: Ctx = {
     emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
     // The engine builds the default scheduler; MCP injects one backed by its shared ledger.
-    cfg: c2, topic, runId, scheduler: opts.scheduler ?? new QuotaScheduler(), quotaOf,
-    frozenE: [], admission: null, startedAt,
+    cfg: c2, topic, runId, scheduler, quotaOf,
+    frozenE: restored ? [...restored.frozenE] : [],
+    admission: restored ? { ...restored.admission } : null,
+    startedAt,
   };
   const call = (
     cls: CallClass, providerId: string, provider: AIProvider,
@@ -849,8 +925,236 @@ export async function deliberateV2(
       scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
     });
 
-  // 配置快照（脱敏）入审计（R-19）
-  audit.record('config_snapshot', {
+  // ---- Cross-phase products (restored or built by their phase) ----
+  // Definite-assignment is honest here, not a shortcut: the validator
+  // guarantees each completed phase's products, and the phase guards
+  // below run every uncompleted phase before its products are read.
+  let proposals!: ProposalEnvelope[];
+  let proposalById!: Map<string, ProposalEnvelope>;
+  let proposalIds!: Set<string>;
+  let E!: string[];
+  let W_E!: number;
+  let validBallots!: ValidBallot[];
+  let ranked!: RankedCandidate[];
+  let selected!: RankedCandidate[];
+  let K_eff!: number;
+  let directions!: Direction[];
+  let candidateCatalog!: Direction[];
+  let dirIndex!: Map<string, string>;
+  let dirById!: Map<string, Direction>;
+  let grayPairsUsed!: number;
+  let phase2Supermajority!: string | null;
+  let refined!: Map<string, { actions: ConsensusActionItem[]; conclusion: string; peerReview: 'ok' | 'failed' | 'skipped_unavailable' }>;
+  let directionBlocked!: Set<string>;
+  let viable!: Direction[];
+  let selectedDirectionId!: string;
+  let decisionRationale!: string;
+  let finalPkg!: { conclusion: string; actions: ConsensusActionItem[]; confidence: 'high' | 'medium' | 'low' };
+  let dissentItems!: ConsensusDissent[];
+  let mergedIds!: Set<string>;
+  let snapshot!: FinalPackageSnapshot;
+  let material_hash!: string;
+  let materialVersion!: number;
+  let confirmRound!: number;
+  let revotesUsed!: number;
+  let finalA!: number;
+  let respondents!: number;
+  let accepts!: string[];
+  let level!: ConsensusLevel;
+  let authorized!: AuthorizeVerdict | null;
+  /** Frozen roster (fresh: built at admission; resume: from the checkpoint). Set before any checkpoint emits. */
+  let frozenRoster: FrozenRoster | undefined;
+
+  const rebuildProposalIndex = (): void => {
+    proposalById = new Map(proposals.map((p) => [p.proposal_id, p]));
+    proposalIds = new Set(proposals.map((p) => p.proposal_id));
+  };
+  const rebuildDirectionIndex = (): void => {
+    dirById = new Map(candidateCatalog.map((d) => [d.direction_id, d]));
+  };
+  /** proposal_id → direction_id (Phase 3 mapping; identity before Phase 3 runs). */
+  const dirOf = (pid: string): string => dirIndex.get(pid) ?? pid;
+  /** Representative proposal of the selected direction (derived, never stored). */
+  const repProposal = (): ProposalEnvelope =>
+    proposalById.get(dirById.get(selectedDirectionId)!.representative)!;
+  /** Final package snapshot builder (hoisted from Phase 5: Phase 6 revisions rebuild it too). */
+  const buildSnapshot = (): FinalPackageSnapshot => ({
+    version: materialVersion,
+    selected_direction_id: selectedDirectionId,
+    conclusion: finalPkg.conclusion,
+    action_items: finalPkg.actions.map((a) => ({ ...a, risk_refs: [...a.risk_refs] })),
+    key_constraints: {
+      goal: repProposal().data.goal,
+      constraints: [...repProposal().data.constraints],
+      numeric_conditions: [...repProposal().data.numeric_conditions],
+    },
+    risks: risks.map((r) => structuredClone(r)),
+    dissent: dissentItems.map((x) => ({ ...x })),
+  });
+  const riskIds = (): Set<string> => new Set(risks.map((r) => r.source_risk_id));
+  const dirRisks = (d: Direction): RiskRecord[] =>
+    risks.filter((r) => d.members.includes(r.origin) || r.origin === d.direction_id);
+
+  // Restore cross-phase products (validated above). Derivations that
+  // the fresh path records as audit events (frozen_E, phase2_
+  // supermajority) are NOT re-recorded: the prefix already has them.
+  if (restored) {
+    proposals = structuredClone(restored.proposals!);
+    // Restore the fresh-run aliasing: phase 1 pushes the SAME risk
+    // objects into the global table and into each proposal envelope,
+    // so a phase-4 handling update lands on both. JSON round-trip
+    // duplicates them; re-link by source_risk_id, or a resumed run's
+    // checkpoint at the next boundary would diverge from a fresh
+    // run's (stale handling on the envelope copy) even though the
+    // deliberation outcome is identical.
+    {
+      // Fail-closed: the validator already enforces the 1:1 mapping,
+      // so a miss here is corruption, never a case for a silent copy.
+      const byRiskId = new Map(risks.map((r) => [r.source_risk_id, r]));
+      for (const p of proposals) {
+        p.risks = p.risks.map((r) => {
+          const g = byRiskId.get(r.source_risk_id);
+          if (!g) throw new Error(`checkpoint: proposal risk "${r.source_risk_id}" has no global risk record`);
+          return g;
+        });
+      }
+    }
+    rebuildProposalIndex();
+    E = [...restored.frozenE];
+    W_E = E.length;
+    if (resumePhaseIdx >= 1) {
+      validBallots = structuredClone(restored.validBallots!);
+      ranked = structuredClone(restored.ranked!);
+      selected = structuredClone(restored.selected!);
+      K_eff = restored.K_eff!;
+    }
+    if (resumePhaseIdx >= 2) {
+      const toDirection = (d: V2DirectionSnapshot): Direction => ({ ...d, authorSet: new Set(d.authorSet) });
+      directions = restored.directions!.map(toDirection);
+      candidateCatalog = restored.candidateCatalog!.map(toDirection);
+      dirIndex = new Map(restored.dirIndex!);
+      rebuildDirectionIndex();
+      grayPairsUsed = restored.grayPairsUsed!;
+      phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
+    }
+    if (resumePhaseIdx >= 3) {
+      refined = new Map(restored.refined!.map(([id, r]) => [id, {
+        actions: structuredClone(r.actions), conclusion: r.conclusion, peerReview: r.peerReview,
+      }]));
+      directionBlocked = new Set(restored.directionBlocked!);
+      viable = restored.viable!.map((id) => dirById.get(id)!);
+    }
+    if (resumePhaseIdx >= 4) {
+      selectedDirectionId = restored.selectedDirectionId!;
+      decisionRationale = restored.decisionRationale!;
+      finalPkg = structuredClone(restored.finalPkg!);
+      dissentItems = structuredClone(restored.dissentItems!);
+      mergedIds = new Set(restored.mergedIds!);
+      snapshot = structuredClone(restored.snapshot!);
+      material_hash = restored.material_hash!;
+      materialVersion = restored.materialVersion!;
+    }
+    if (resumePhaseIdx >= 5) {
+      confirmRound = restored.confirmRound!;
+      revotesUsed = restored.revotesUsed!;
+      finalA = restored.finalA!;
+      respondents = restored.respondents!;
+      accepts = [...restored.accepts!];
+      level = restored.level!;
+      authorized = restored.authorized!;
+    }
+    frozenRoster = resume!.frozen_roster;
+  }
+
+  // ---- Checkpoint emission (phase boundaries only) ----
+  const toDirectionSnapshot = (d: Direction): V2DirectionSnapshot => ({ ...d, authorSet: [...d.authorSet] });
+  const buildV2State = (phase: string): V2CheckpointState => {
+    const idx = V2_PHASE_ORDER.indexOf(phase);
+    if (!ctx.admission) throw new Error('checkpoint: admission missing at checkpoint time');
+    const state: V2CheckpointState = {
+      startedAt,
+      runId,
+      admission: { ...ctx.admission },
+      phases: phases.map((p) => ({ ...p })),
+      parseErrors: [...parseErrors],
+      degraded: degraded.map((d) => ({ ...d })),
+      frozenE: [...ctx.frozenE],
+      consensus_v2: { ...c2 },
+      calls: calls.snapshot(),
+      tokens: tokens.snapshot(),
+      usage: structuredClone(usage),
+      risks: structuredClone(risks),
+      pendingRisks: structuredClone(pendingRisks),
+      finalGaps: structuredClone(finalGaps),
+      finalGapsBlock,
+    };
+    if (idx >= 0) state.proposals = structuredClone(proposals);
+    if (idx >= 1) {
+      state.validBallots = structuredClone(validBallots);
+      state.ranked = structuredClone(ranked);
+      state.selected = structuredClone(selected);
+      state.K_eff = K_eff;
+    }
+    if (idx >= 2) {
+      state.directions = directions.map(toDirectionSnapshot);
+      state.candidateCatalog = candidateCatalog.map(toDirectionSnapshot);
+      state.dirIndex = [...dirIndex.entries()];
+      state.grayPairsUsed = grayPairsUsed;
+    }
+    if (idx >= 3) {
+      state.refined = [...refined.entries()].map(([id, r]) => [id, {
+        actions: structuredClone(r.actions), conclusion: r.conclusion, peerReview: r.peerReview,
+      }]);
+      state.directionBlocked = [...directionBlocked];
+      state.viable = viable.map((d) => d.direction_id);
+    }
+    if (idx >= 4) {
+      state.selectedDirectionId = selectedDirectionId;
+      state.decisionRationale = decisionRationale;
+      state.finalPkg = structuredClone(finalPkg);
+      state.dissentItems = structuredClone(dissentItems);
+      state.mergedIds = [...mergedIds];
+      state.snapshot = structuredClone(snapshot);
+      state.material_hash = material_hash;
+      state.materialVersion = materialVersion;
+    }
+    if (idx >= 5) {
+      // A phase6 checkpoint is emitted only after final_validation,
+      // which a null level never reaches (it ends the run first).
+      if (level === null) throw new Error('checkpoint: consensus level missing at checkpoint time');
+      state.confirmRound = confirmRound;
+      state.revotesUsed = revotesUsed;
+      state.finalA = finalA;
+      state.respondents = respondents;
+      state.accepts = [...accepts];
+      state.level = level;
+      state.authorized = authorized;
+    }
+    return state;
+  };
+  function emitCheckpointFor(phase: string): void {
+    if (!opts.onCheckpoint || !opts.checkpointJobId) return;
+    if (!frozenRoster) throw new Error('checkpoint: frozen roster missing at checkpoint time');
+    opts.onCheckpoint({
+      schema_version: 1,
+      job_id: opts.checkpointJobId,
+      protocol: 'v2',
+      phase,
+      state: buildV2State(phase),
+      audit_digest: { count: audit.totalEvents, tail: audit.snapshot().chain_head },
+      calls_made: scheduler.callsMade,
+      topic,
+      roles: { deliberators: [...frozenRoster.deliberators], decider: frozenRoster.decider },
+      frozen_roster: frozenRoster,
+      runtime_metadata: effortDiagnostics.length > 0 ? [...effortDiagnostics] : undefined,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  // 配置快照（脱敏）入审计（R-19）。仅 fresh 局记录：续跑局的前缀
+  // 已有此事件；重记不仅重复，还会用当前配置的 roles（可能已被
+  // 用户改过）覆盖冻结 roles 的事实，造成审计误导。
+  if (!restored) audit.record('config_snapshot', {
     run_id: runId, topic_hash: sha256Hex(topic).slice(0, 16),
     consensus_v2: { ...c2 },
     deliberators: config.roles.deliberators, decider: config.roles.decider,
@@ -898,13 +1202,67 @@ export async function deliberateV2(
   };
 
   try {
+    // ---- 1. Admission (fresh) or frozen-roster rebuild (resume) ----
+    let available: Map<string, AIProvider>;
+    let deliberators: { id: string; provider: AIProvider }[];
+    // Narrowed to AIProvider by the unavailable-decider guard below (fresh) / getP (resume).
+    let deciderProvider: AIProvider | undefined;
+    let deciderId: string;
+    if (resume) {
+      frozenRoster = resume.frozen_roster;
+      if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
+        throw new Error('checkpoint: frozen base_url carried embedded auth; refusing resume');
+      }
+      // Pre-scheduling credential boundary (mirrors v1): a frozen
+      // participant whose credential no longer resolves refuses the
+      // whole resume BEFORE any call is scheduled (never charge first,
+      // fail later). Availability is NOT re-probed: membership comes
+      // from the frozen roster, so a post-crash outage cannot change
+      // the participant set mid-deliberation.
+      const create: (id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider =
+        opts.createProvider ?? createProvider;
+      const providers = new Map<string, AIProvider>();
+      for (const p of frozenRoster.participants) {
+        const current = config.participants[p.id];
+        if (!current) {
+          throw new Error(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
+        }
+        if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
+          throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
+        }
+        const cfg: ParticipantConfig = {
+          transport: p.transport,
+          model: p.model,
+          base_url: p.base_url,
+          reasoning_effort: p.reasoning_effort,
+          system_prompt: p.system_prompt,
+          quota: p.quota,
+          quota_group: p.quota_group,
+          free_tier: p.free_tier,
+          api_key: current.api_key,
+        };
+        providers.set(p.id, create(p.id, cfg, p.reasoning_effort));
+      }
+      const getP = (id: string): AIProvider => {
+        const pr = providers.get(id);
+        if (!pr) throw new Error(`checkpoint: frozen roster is missing provider for "${id}"`);
+        return pr;
+      };
+      available = providers;
+      deliberators = frozenRoster.deliberators.map((id) => ({ id, provider: getP(id) }));
+      deciderId = frozenRoster.decider;
+      deciderProvider = getP(deciderId);
+      // Budgets, audit prefix and frozen E were restored above; the
+      // admission audit events already live in the prefix — never
+      // re-record them. Effort diagnostics carry over verbatim.
+      opts.onEffortDiagnostics?.(effortDiagnostics);
+    } else {
     // ---- 准入：resolve deliberators + decider ----
     const needed = [...new Set([...config.roles.deliberators, config.roles.decider])];
     // reasoning_effort snapshot (runtime spec §2): collect each
     // participant's frozen diagnostic as its provider is constructed;
     // the snapshot freezes here, at run preparation, and is handed to
     // reporting surfaces only — never to protocol decisions.
-    const effortDiagnostics: EffortDiagnostic[] = [];
     const seenEffort = new Set<string>();
     const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, {
       onProvider: (provider) => {
@@ -916,7 +1274,7 @@ export async function deliberateV2(
       },
     });
     opts.onEffortDiagnostics?.(effortDiagnostics);
-    const available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));
+    available = new Map(resolved.filter((r) => r.status.available).map((r) => [r.id, r.provider]));
     for (const r of resolved.filter((r) => !r.status.available)) {
       degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });
       emit(`participant ${r.id} unavailable (${r.status.reason}), excluded`);
@@ -941,14 +1299,14 @@ export async function deliberateV2(
       );
     }
 
-    const deliberators = config.roles.deliberators
+    deliberators = config.roles.deliberators
       .map((id) => ({ id, provider: available.get(id)! }))
       .filter((x) => x.provider);
-    const deciderProvider = available.get(config.roles.decider);
+    deciderProvider = available.get(config.roles.decider);
     if (!deciderProvider) {
       return blocked('provider_failure', `Decider "${config.roles.decider}" unavailable and no fallback is configured.`);
     }
-    const deciderId = config.roles.decider;
+    deciderId = config.roles.decider;
 
     // ---- R-01 预算准入：名义估算 + 上界，原子检查（零调用前） ----
     try {
@@ -966,7 +1324,81 @@ export async function deliberateV2(
       throw err;
     }
 
+    // Frozen roster: explicit projection only — api_key never copied,
+    // URL-embedded auth stripped with a flag (resume refuses it).
+    const frozenParticipants: FrozenParticipant[] = [];
+    const seenFrozen = new Set<string>();
+    for (const id of [...deliberators.map((d) => d.id), deciderId]) {
+      if (seenFrozen.has(id)) continue;
+      seenFrozen.add(id);
+      frozenParticipants.push(projectFrozenParticipant(id, config.participants[id]));
+    }
+    frozenRoster = {
+      deliberators: deliberators.map((d) => d.id),
+      decider: deciderId,
+      degraded: [...degraded],
+      participants: frozenParticipants,
+    };
+    }
+
+    // Admission settled: the roster outputs never change after this
+    // point, so a const alias preserves narrowing inside phase closures
+    // (a let read inside a closure would stay possibly-undefined).
+    const deciderP = deciderProvider;
+
+    /**
+     * R-08：批评者看到的完整风险材料 —— 含主张者的 handling、linked_actions
+     * 及关联行动正文（去标识），并绑定草案版本哈希，审查结论只对该版本有效。
+     * （定义在 Phase 4 循环外，Phase 4 与 Phase 6 共用。）
+     */
+    const riskTextFull = (list: RiskRecord[], actions: { id: string; text: string }[], draftHash: string): string =>
+      list.map((r) => {
+        const linkedDesc = (r.linked_actions ?? []).map((aid) => {
+          const a = actions.find((x) => x.id === aid);
+          return a ? `${aid}「${a.text.slice(0, 100)}」` : `${aid}（未知行动）`;
+        }).join('；') || '（未关联行动）';
+        return [
+          `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}`,
+          `  主张者处理意见：${r.handling ?? '（未提供）'}`,
+          `  关联行动：${linkedDesc}`,
+          `  草案版本：${draftHash}`,
+          `  处理版本：${r.handling_draft_hash ?? '（无有效处理）'}`,
+        ].join('\n');
+      }).join('\n') || '(无)';
+
+    // 每方向淘汰前至多一次，最终包至多一次；与准入/调用预算使用相同上限。
+    const disposeOpenBlockers = async (
+      d: Direction, actions: ConsensusActionItem[], scope: RiskRecord[], mayReject: Set<string>, what: string
+    ): Promise<void> => {
+      const open = scope.filter((r) => r.status === 'open' && r.severity === 'blocker');
+      if (open.length === 0) return;
+      const draftHash = actionDraftHash(actions);
+      const env = proposalById.get(d.representative)!;
+      const material = canonicalize({
+        direction_id: d.direction_id, draft_hash: draftHash, proposal: env.data,
+        action_items: actions,
+        source_proposals: [...new Set(open.map((r) => r.origin))]
+          .map((origin) => proposalById.get(origin)?.data).filter((p) => !!p),
+      });
+      audit.record('risk_disposition_pending', { direction: d.direction_id, draft_hash: draftHash, risk_ids: open.map((r) => r.source_risk_id), what });
+      // 用户权限只能由 host 的明确批准回调提供，模型不能代替用户批准。
+      if (c2.risk_accept_authority === 'user' && opts.requestRiskDecisions) {
+        const decisions = await opts.requestRiskDecisions({
+          topic, direction_id: d.direction_id, draft_hash: draftHash,
+          action_items: structuredClone(actions), risks: structuredClone(open),
+        });
+        applyRiskDecisions(decisions, open, actions, 'user', true, mayReject, what, ctx);
+      }
+      const remaining = open.filter((r) => r.status === 'open');
+      if (remaining.length === 0 || (c2.risk_accept_authority === 'user' && mayReject.size === 0)) return;
+      const text = await call('riskDisposition', deciderId, deciderP,
+        RISK_DISPOSITION_PROMPT(topic, material, riskTextFull(remaining, actions, draftHash), c2.risk_accept_authority === 'decider'), what);
+      const raw = parseJsonBlock(text, ctx, what) as { risk_decisions?: unknown } | null;
+      applyRiskDecisions(raw?.risk_decisions, remaining, actions, deciderId, c2.risk_accept_authority === 'decider', mayReject, what, ctx);
+    };
+
     // ---- Phase 1：独立发言 ----
+    if (!completed('phase1')) {
     emit('phase 1/6: independent proposals (blind)');
     const p1 = await Promise.all(
       deliberators.map(async ({ id, provider }) => {
@@ -993,7 +1425,7 @@ export async function deliberateV2(
     });
 
     // 信封：proposal_id + 风险 ID/键
-    const proposals: ProposalEnvelope[] = okP1.map((x, i) => {
+    proposals = okP1.map((x, i) => {
       const proposal_id = `p-${String(i + 1).padStart(2, '0')}`;
       const riskRecs: RiskRecord[] = x.data!.key_risks.map((r, j) => ({
         source_risk_id: `r-${proposal_id}-${j + 1}`,
@@ -1006,13 +1438,12 @@ export async function deliberateV2(
       risks.push(...riskRecs);
       return { proposal_id, author: x.id, data: x.data!, risks: riskRecs };
     });
-    const proposalById = new Map(proposals.map((p) => [p.proposal_id, p]));
-    const proposalIds = new Set(proposals.map((p) => p.proposal_id));
+    rebuildProposalIndex();
 
     // ---- 冻结 E + quorum 准入 ----
-    const E = proposals.map((p) => p.author);
+    E = proposals.map((p) => p.author);
     ctx.frozenE = [...E];
-    const W_E = E.length; // 等权
+    W_E = E.length; // 等权
     const q = checkQuorum(E.length, E.length, c2.quorum_min);
     if (!q.ok) {
       phases.push({ phase: 'admission', status: 'failed', detail: q.reason });
@@ -1020,8 +1451,11 @@ export async function deliberateV2(
     }
     audit.record('frozen_E', { E, W_E });
     emit(`frozen E: ${E.join(',')}`);
+    emitCheckpointFor('phase1');
+    }
 
     // ---- Phase 2：摘要盲投 ----
+    if (!completed('phase2')) {
     emit('phase 2/6: blind ballot on summaries');
     const ballotResults = await Promise.all(
       proposals.map(async (p) => {
@@ -1071,7 +1505,7 @@ export async function deliberateV2(
         return check.ballot!;
       })
     );
-    const validBallots = ballotResults.filter((b): b is ValidBallot => b !== null);
+    validBallots = ballotResults.filter((b): b is ValidBallot => b !== null);
     // R-03：quorum 只计合法且非弃权的票；弃权保留为审计记录
     const nonAbstain = validBallots.filter((b) => b.rankedIds.length > 0).length;
     const abstains = validBallots.length - nonAbstain;
@@ -1088,16 +1522,16 @@ export async function deliberateV2(
 
     // 聚合 + 多数保护 + K_eff（有效票 = 非弃权合法票）
     const agg0 = aggregateBallots(validBallots);
-    let ranked = rankCandidates(agg0);
+    ranked = rankCandidates(agg0);
     const supported = ranked.filter((c) => c.top1 > 0).length;
     if (supported === 0) {
       phases.push({ phase: 'phase2', status: 'failed', detail: 'no supported candidates' });
       return blocked('no_candidates', 'No candidate received any top-1 vote.');
     }
-    const K_eff = Math.min(c2.K_select, supported);
+    K_eff = Math.min(c2.K_select, supported);
     const protectedSet = majorityProtected(ranked, nonAbstain);
     // 边界平票：取前 K_eff 时若平票组横跨边界 → decider 裁决（有界 1 次）
-    let selected = ranked.slice(0, K_eff);
+    selected = ranked.slice(0, K_eff);
     {
       const boundary = ranked[K_eff];
       const lastIn = selected[selected.length - 1];
@@ -1144,19 +1578,21 @@ export async function deliberateV2(
     }
     audit.record('phase2_selected', { selected: selected.map((c) => c.proposalId), K_eff });
     emit(`selected: ${selected.map((c) => c.proposalId).join(',')}`);
+    emitCheckpointFor('phase2');
+    }
 
     // ---- Phase 3：去重合并 ----
+    if (!completed('phase3')) {
     emit('phase 3/6: dedup & merge');
     const embedding: EmbeddingProvider = opts.embedding ?? new NullEmbeddingProvider();
     const embSpec = embedding.describe();
     audit.record('embedding_spec', { name: embedding.name, ...embSpec });
-    const directions: Direction[] = [];
+    directions = [];
     // 完整候选目录：含仅用于异议的初投落选项；精修仍只遍历 directions。
-    const candidateCatalog: Direction[] = [];
-    // proposal_id → direction_id 映射（Phase 3 块内填充，Phase 4/5 复用）
-    const dirIndex = new Map<string, string>();
-    const dirOf = (pid: string): string => dirIndex.get(pid) ?? pid;
-    let grayPairsUsed = 0;
+    candidateCatalog = [];
+    // proposal_id → direction_id 映射（Phase 3 块内填充，Phase 4/5 复用；dirOf 已提升至顶层）
+    dirIndex = new Map<string, string>();
+    grayPairsUsed = 0;
     {
       const selectedIds = selected.map((c) => c.proposalId);
       const clusters: string[][] = []; // proposal_id 簇
@@ -1400,68 +1836,18 @@ export async function deliberateV2(
     if (M === 0) {
       return blocked('no_candidates', 'No directions survived Phase 3.');
     }
-    const dirById = new Map(candidateCatalog.map((d) => [d.direction_id, d]));
+    rebuildDirectionIndex();
     // 初投超级多数方向（R-07 推翻检查用；合并后 top1 口径）
-    const phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
+    phase2Supermajority = directions.find((d) => 3 * d.top1 >= 2 * W_E)?.direction_id ?? null;
     if (phase2Supermajority) audit.record('phase2_supermajority', { direction: phase2Supermajority });
+    emitCheckpointFor('phase3');
+    }
 
     // ---- Phase 4：定向精修 ----
-    emit(`phase 4/6: refine ${M} direction(s)`);
-    const refined = new Map<string, { actions: ConsensusActionItem[]; conclusion: string; peerReview: string }>();
-    const directionBlocked = new Set<string>();
-    const riskIds = () => new Set(risks.map((r) => r.source_risk_id));
-    const dirRisks = (d: Direction) => risks.filter((r) => d.members.includes(r.origin) || r.origin === d.direction_id);
-
-    /**
-     * R-08：批评者看到的完整风险材料 —— 含主张者的 handling、linked_actions
-     * 及关联行动正文（去标识），并绑定草案版本哈希，审查结论只对该版本有效。
-     * （定义在 Phase 4 循环外，Phase 4 与 Phase 6 共用。）
-     */
-    const riskTextFull = (list: RiskRecord[], actions: { id: string; text: string }[], draftHash: string): string =>
-      list.map((r) => {
-        const linkedDesc = (r.linked_actions ?? []).map((aid) => {
-          const a = actions.find((x) => x.id === aid);
-          return a ? `${aid}「${a.text.slice(0, 100)}」` : `${aid}（未知行动）`;
-        }).join('；') || '（未关联行动）';
-        return [
-          `- ${r.source_risk_id} [${r.severity}/${r.status}]: ${r.text}`,
-          `  主张者处理意见：${r.handling ?? '（未提供）'}`,
-          `  关联行动：${linkedDesc}`,
-          `  草案版本：${draftHash}`,
-          `  处理版本：${r.handling_draft_hash ?? '（无有效处理）'}`,
-        ].join('\n');
-      }).join('\n') || '(无)';
-
-    // 每方向淘汰前至多一次，最终包至多一次；与准入/调用预算使用相同上限。
-    const disposeOpenBlockers = async (
-      d: Direction, actions: ConsensusActionItem[], scope: RiskRecord[], mayReject: Set<string>, what: string
-    ): Promise<void> => {
-      const open = scope.filter((r) => r.status === 'open' && r.severity === 'blocker');
-      if (open.length === 0) return;
-      const draftHash = actionDraftHash(actions);
-      const env = proposalById.get(d.representative)!;
-      const material = canonicalize({
-        direction_id: d.direction_id, draft_hash: draftHash, proposal: env.data,
-        action_items: actions,
-        source_proposals: [...new Set(open.map((r) => r.origin))]
-          .map((origin) => proposalById.get(origin)?.data).filter((p) => !!p),
-      });
-      audit.record('risk_disposition_pending', { direction: d.direction_id, draft_hash: draftHash, risk_ids: open.map((r) => r.source_risk_id), what });
-      // 用户权限只能由 host 的明确批准回调提供，模型不能代替用户批准。
-      if (c2.risk_accept_authority === 'user' && opts.requestRiskDecisions) {
-        const decisions = await opts.requestRiskDecisions({
-          topic, direction_id: d.direction_id, draft_hash: draftHash,
-          action_items: structuredClone(actions), risks: structuredClone(open),
-        });
-        applyRiskDecisions(decisions, open, actions, 'user', true, mayReject, what, ctx);
-      }
-      const remaining = open.filter((r) => r.status === 'open');
-      if (remaining.length === 0 || (c2.risk_accept_authority === 'user' && mayReject.size === 0)) return;
-      const text = await call('riskDisposition', deciderId, deciderProvider,
-        RISK_DISPOSITION_PROMPT(topic, material, riskTextFull(remaining, actions, draftHash), c2.risk_accept_authority === 'decider'), what);
-      const raw = parseJsonBlock(text, ctx, what) as { risk_decisions?: unknown } | null;
-      applyRiskDecisions(raw?.risk_decisions, remaining, actions, deciderId, c2.risk_accept_authority === 'decider', mayReject, what, ctx);
-    };
+    if (!completed('phase4')) {
+    emit(`phase 4/6: refine ${directions.length} direction(s)`);
+    refined = new Map();
+    directionBlocked = new Set();
 
     for (const d of directions) {
       const repEnv = proposalById.get(d.representative)!;
@@ -1715,11 +2101,11 @@ export async function deliberateV2(
         break; // Converged, or no repair rounds remain.
       }
     }
-    const viable = directions.filter((d) => !directionBlocked.has(d.direction_id));
+    viable = directions.filter((d) => !directionBlocked.has(d.direction_id));
     phases.push({
       phase: 'phase4',
-      status: viable.length === M ? 'ok' : viable.length > 0 ? 'partial' : 'failed',
-      detail: `${viable.length}/${M} directions viable`,
+      status: viable.length === directions.length ? 'ok' : viable.length > 0 ? 'partial' : 'failed',
+      detail: `${viable.length}/${directions.length} directions viable`,
     });
     audit.record('phase4_viable', {
       viable: viable.map((d) => d.direction_id),
@@ -1729,20 +2115,18 @@ export async function deliberateV2(
     if (viable.length === 0) {
       return blocked('no_candidates', 'All directions blocked in Phase 4 (unresolved blocking risks).', 'no_actionable_issues');
     }
+    emitCheckpointFor('phase4');
+    }
 
     // ---- Phase 5：收敛判定 ----
+    if (!completed('phase5')) {
     emit('phase 5/6: convergence');
-    const mergedIds = new Set<string>();
+    mergedIds = new Set<string>();
     for (const d of directions) for (const m of d.merged_from) mergedIds.add(m);
 
-    interface FinalPackage {
-      conclusion: string;
-      actions: ConsensusActionItem[];
-      confidence: 'high' | 'medium' | 'low';
-    }
-    let selectedDirectionId: string;
-    let decisionRationale: string;
-    let finalPkg: FinalPackage;
+    // FinalPackage is the outer finalPkg's shape (declared at the top);
+    // assembledBy / selectedRiskDecisions / selectionRiskScope stay
+    // phase-5-local: no later phase reads them.
     let assembledBy: string;
     let selectedRiskDecisions: unknown;
     const selectionRiskScope = new Set<string>();
@@ -1897,7 +2281,7 @@ export async function deliberateV2(
     phases.push({ phase: 'phase5', status: 'ok', detail: `selected ${selectedDirectionId} (assembled by ${assembledBy})` });
 
     // M=1：host 按证据表合成 dissent（R-05：真实引用与处置依据，非固定模板）
-    let dissentItems: ConsensusDissent[] =
+    dissentItems =
       (ctx as unknown as { _dissent?: ConsensusDissent[] })._dissent ?? [];
     if (viable.length === 1) {
       const d = viable[0];
@@ -1973,39 +2357,29 @@ export async function deliberateV2(
     await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'phase5:riskDisposition');
 
     // ---- 最终包快照（R-14）：不可变、规范化；哈希对快照计算 ----
-    let materialVersion = 1;
-    const repProposal = proposalById.get(selectedDir0.representative)!;
-    const buildSnapshot = (): FinalPackageSnapshot => ({
-      version: materialVersion,
-      selected_direction_id: selectedDirectionId,
-      conclusion: finalPkg.conclusion,
-      action_items: finalPkg.actions.map((a) => ({ ...a, risk_refs: [...a.risk_refs] })),
-      key_constraints: {
-        goal: repProposal.data.goal,
-        constraints: [...repProposal.data.constraints],
-        numeric_conditions: [...repProposal.data.numeric_conditions],
-      },
-      risks: risks
-        .map((r) => structuredClone(r)), // 完整台账包含低票风险及其明确处置依据。
-      dissent: dissentItems.map((x) => ({ ...x })),
-    });
-    let snapshot = buildSnapshot();
-    let material_hash = materialHash(materialVersion, snapshot);
+    // repProposal / buildSnapshot are hoisted (Phase 6 revisions rebuild
+    // the snapshot too); here they just run against Phase 5's values.
+    materialVersion = 1;
+    snapshot = buildSnapshot();
+    material_hash = materialHash(materialVersion, snapshot);
     audit.record('package_snapshot', {
       version: materialVersion, material_hash,
       snapshot_hash: sha256Hex(canonicalize(snapshot)).slice(0, 16),
     });
     emit(`package v${materialVersion}: ${material_hash}`);
+    emitCheckpointFor('phase5');
+    }
 
     // ---- Phase 6：最终确认 ----
+    if (!completed('phase6')) {
     emit('phase 6/6: final confirmation');
     const selectedDir = dirById.get(selectedDirectionId)!;
     const authorSet = selectedDir.authorSet;
-    let confirmRound = 0;
-    let revotesUsed = 0; // 整场共享计数，不重置（§5 Phase 6）
-    let finalA = 0;
-    let respondents = 0;
-    let accepts: string[] = [];
+    confirmRound = 0;
+    revotesUsed = 0; // 整场共享计数，不重置（§5 Phase 6）
+    finalA = 0;
+    respondents = 0;
+    accepts = [];
 
     const renderPackageText = (): string =>
       [
@@ -2013,9 +2387,9 @@ export async function deliberateV2(
         '行动：',
         ...finalPkg.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
         '关键约束：',
-        `- 目标：${repProposal.data.goal}`,
-        ...repProposal.data.constraints.map((c) => `- 约束：${c}`),
-        ...repProposal.data.numeric_conditions.map((c) => `- 数值条件：${c}`),
+        `- 目标：${repProposal().data.goal}`,
+        ...repProposal().data.constraints.map((c) => `- 约束：${c}`),
+        ...repProposal().data.numeric_conditions.map((c) => `- 数值条件：${c}`),
         `版本：v${materialVersion} ${material_hash}`,
       ].join('\n');
     const renderRiskText = (): string =>
@@ -2150,7 +2524,7 @@ export async function deliberateV2(
         'revise6', advocateId, advProvider,
         FIX_PROMPT(topic, selectedDirectionId,
           `确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`,
-          `${repProposal.data.proposal}\n${draftText}`),
+          `${repProposal().data.proposal}\n${draftText}`),
         'phase6:revise');
       const revRaw = parseJsonBlock(revText, ctx, 'phase6:revise') as {
         action_items?: { id?: string; text?: string; owner?: string; risk_refs?: string[] }[];
@@ -2256,13 +2630,13 @@ export async function deliberateV2(
       );
     }
 
-    let level = computeConsensusLevel({
+    level = computeConsensusLevel({
       acceptWeight: finalA, frozenWeight: W_E,
       independentSupport, deciderAuthorized: false,
     });
 
     // 低于阈值 → decider 授权调用（整场 ≤1 次）；refuse/undecidable → deadlock；调用失败 → blocked
-    let authorized: 'authorize' | 'refuse' | 'undecidable' | null = null;
+    authorized = null;
     if (level === null) {
       const text = await call(
         'authorize', deciderId, deciderProvider,
@@ -2345,7 +2719,13 @@ export async function deliberateV2(
       return blocked('validation_failed', `Final validation failed: ${finalErrors.join('; ')}.`);
     }
     phases.push({ phase: 'final_validation', status: 'ok', detail: `level=${level}` });
+    emitCheckpointFor('phase6');
+    }
 
+    // ---- 结果拼装 tail（fresh 与 phase6 断点续跑共用） ----
+    // 到达这里时 level 必非空：fresh 路径上 null level 在终态校验前已
+    // 终结（blocked/deadlock）；phase6 断点上的 level 经校验亦非空。
+    if (level === null) throw new Error('checkpoint: consensus level missing at assembly');
     // pending 非阻断风险并入台账（审计附注保留，不改写已确认快照，R-15）
     for (const pr of pendingRisks.splice(0)) {
       risks.push(pr);
