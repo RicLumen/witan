@@ -447,6 +447,11 @@ export class JobManager {
       const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups });
 
       const topic = buildTopic(args);
+      // Item 4 slice 3: the holder exposes this run's in-flight pending
+      // so shutdown() can flush it (pause semantics). Registered before
+      // the protocol dispatch, dropped in run()'s finally below.
+      const pendingHolder: { current: PendingStage | undefined } = { current: undefined };
+      this.pendingHolders.set(job.id, pendingHolder);
       if (args.protocol === 'v2') {
         const { deliberateV2 } = await import('../consensus/protocol.js');
         // Item 4 slice 3: v2 jobs checkpoint exactly like v1 (slice 2
@@ -458,6 +463,7 @@ export class JobManager {
           onEvent: push,
           scheduler,
           onEffortDiagnostics,
+          pendingHolder,
           checkpointJobId: checkpointStore ? job.id : undefined,
           onCheckpoint: checkpointStore ? (cp) => {
             // Same P1-2 write-disable guard as the v1 sink below.
@@ -485,11 +491,6 @@ export class JobManager {
       };
 
       const checkpointStore = this.checkpointStore;
-      // Item 4 slice 3: the holder exposes this run's in-flight pending
-      // so shutdown() can flush it (pause semantics). Registered before
-      // the call, dropped in the finally below.
-      const pendingHolder: { current: PendingStage | undefined } = { current: undefined };
-      this.pendingHolders.set(job.id, pendingHolder);
       const result = await deliberate(topic, config, {
         onEvent: push,
         // Shared ledger: rpm/rpd enforced across jobs (R02).
@@ -661,6 +662,10 @@ export class JobManager {
         checkpointStore.save([...kept, ncp]);
       } : undefined;
 
+      // Item 4 slice 3: hoisted holder (same discipline as run()): the
+      // resumed run's in-flight pending is pausable the same way.
+      const pendingHolder: { current: PendingStage | undefined } = { current: undefined };
+      this.pendingHolders.set(job.id, pendingHolder);
       if (cp.protocol === 'v2') {
         const { deliberateV2 } = await import('../consensus/protocol.js');
         const v2 = await deliberateV2(cp.topic, config, {
@@ -670,6 +675,7 @@ export class JobManager {
           resumeFrom: cp,
           checkpointJobId: job.id,
           onCheckpoint,
+          pendingHolder,
         });
         throwIfAborted(signal);
         clearTimeout(budgetTimer);
@@ -684,10 +690,6 @@ export class JobManager {
 
       // v1 resume: frozen max_rounds from the checkpoint governs; the
       // current config's deliberation.max_rounds is NOT overridden.
-      // The holder is registered like a fresh run's, so a shutdown
-      // during the resumed run pauses it the same way.
-      const pendingHolder: { current: PendingStage | undefined } = { current: undefined };
-      this.pendingHolders.set(job.id, pendingHolder);
       const result = await deliberate(cp.topic, config, {
         onEvent: push,
         scheduler,

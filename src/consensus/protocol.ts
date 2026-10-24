@@ -16,6 +16,8 @@ import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps, type InformationGap } from '../deliberation/output.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
+import type { PendingStage } from '../deliberation/checkpoint.js';
+import { currentSignal } from '../utils/cancellation.js';
 import {
   type AuthorizeVerdict,
   type BallotV1,
@@ -111,17 +113,21 @@ export interface ConsensusOptions {
   /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
   scheduler?: QuotaScheduler;
   /**
-   * Checkpoint resume (item 4 slice 2; mirrors the v1 contract).
+   * Checkpoint resume (item 4 slices 2–3; mirrors the v1 contract).
    * resumeFrom carries the run's identity: topic, frozen roster and
    * frozen protocol parameters come from it, never from fresh config.
    * checkpointJobId + onCheckpoint enable boundary checkpoint emission
    * (sync sink; a sink failure fails the run, same fail-stop as v1).
-   * Boundary resume only in slice 2: a v2 checkpoint carrying pending
-   * (graceful-pause output) is refused by validation until slice 3.
+   * Slice 3 consumes a checkpoint's pending (graceful-pause output):
+   * the in-flight phase's settled calls restore verbatim, absent ones
+   * re-issue. pendingHolder carries the current run's in-flight pending
+   * out to the caller (shutdown flush) — absent = pause at boundary
+   * granularity only.
    */
   resumeFrom?: Checkpoint;
   checkpointJobId?: string;
   onCheckpoint?: (cp: Checkpoint) => void;
+  pendingHolder?: { current: PendingStage | undefined };
   /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
   requestRiskDecisions?: (request: {
     topic: string;
@@ -917,13 +923,52 @@ export async function deliberateV2(
     admission: restored ? { ...restored.admission } : null,
     startedAt,
   };
-  const call = (
+  // Item 4 slice 3: graceful-pause pending (v1 pattern, phase-keyed).
+  // The holder's current pending is replaced at each phase start and
+  // filled as that phase's calls settle; a resumed run restores
+  // recorded calls verbatim (no charge, no new attempt, no audit
+  // record) and re-issues only the absent ones. Restored failures stay
+  // failures: a settled null is a settled outcome, not a retry ticket.
+  // `what` keys are phase-prefixed by construction, so a stale pending
+  // can never match a later phase's calls even if the phase gate below
+  // were skipped.
+  const resumePending = resume?.pending;
+  let pendingPhase = '';
+  const setPhasePending = (phase: string): void => {
+    // Tracked unconditionally: restore gating is engine state (which
+    // phase is executing), not holder state — a holder-less caller
+    // (direct deliberateV2) must still restore, it just cannot pause.
+    pendingPhase = phase;
+    if (!opts.pendingHolder) return;
+    const restored = resumePending?.phase === phase ? resumePending : undefined;
+    opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+  };
+  const recordPending = (what: string, resp: { ok: boolean; text?: string; error?: string }): void => {
+    const cur = opts.pendingHolder?.current;
+    if (cur && cur.phase === pendingPhase) {
+      cur.responses = { ...(cur.responses ?? {}), [what]: resp };
+    }
+  };
+  const call = async (
     cls: CallClass, providerId: string, provider: AIProvider,
     prompt: string, what: string, extra: { timeoutMs?: number } = {}
-  ): Promise<string | null> =>
-    meteredCall(ctx, cls, providerId, provider, prompt, what, {
+  ): Promise<string | null> => {
+    const restored = resumePending?.phase === pendingPhase ? resumePending.responses?.[what] : undefined;
+    if (restored) {
+      return restored.ok ? (restored.text ?? null) : null;
+    }
+    const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
       scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
     });
+    // Record settled outcomes only: an abort-cancelled call is NOT a
+    // settled failure (v1 rule) — it must be re-issued on resume.
+    // (meteredCall returns null for aborts too; the caller signal tells
+    // them apart from genuine failures.)
+    if (!currentSignal()?.aborted) {
+      recordPending(what, text !== null ? { ok: true, text } : { ok: false, error: 'provider call failed' });
+    }
+    return text;
+  };
 
   // ---- Cross-phase products (restored or built by their phase) ----
   // Definite-assignment is honest here, not a shortcut: the validator
@@ -1399,6 +1444,7 @@ export async function deliberateV2(
 
     // ---- Phase 1：独立发言 ----
     if (!completed('phase1')) {
+    setPhasePending('phase1');
     emit('phase 1/6: independent proposals (blind)');
     const p1 = await Promise.all(
       deliberators.map(async ({ id, provider }) => {
@@ -1456,18 +1502,43 @@ export async function deliberateV2(
 
     // ---- Phase 2：摘要盲投 ----
     if (!completed('phase2')) {
+    setPhasePending('phase2');
     emit('phase 2/6: blind ballot on summaries');
+    // Item 4 slice 3: the anonymized label mapping is per-voter
+    // randomness that ballot interpretation depends on. A resumed run
+    // must reuse the paused run's maps (for every voter, restored or
+    // not — all ballots of one run are interpreted under one map set),
+    // or re-shuffling would silently re-target restored voters' ranked
+    // labels. Maps are computed once here and frozen into the holder,
+    // so a second pause during the resumed phase 2 keeps them. Fresh
+    // prompts are byte-identical to before: labels are assigned in
+    // LABELS order over the shuffled ids, and materials iterate in
+    // label order, which is the same sequence as the old code.
+    const labelMaps = new Map<string, Map<string, string>>();
+    for (const p of proposals) {
+      const reused = resumePending?.phase === 'phase2' ? resumePending.labelMaps?.[p.author] : undefined;
+      const mapping = new Map<string, string>();
+      if (reused) {
+        for (const [label, pid] of Object.entries(reused)) mapping.set(label, pid);
+      } else {
+        const others = shuffled(proposals.map((x) => x.proposal_id));
+        others.forEach((pid, i) => mapping.set(LABELS[i], pid));
+      }
+      labelMaps.set(p.author, mapping);
+    }
+    if (opts.pendingHolder?.current?.phase === 'phase2') {
+      opts.pendingHolder.current.labelMaps = Object.fromEntries(
+        [...labelMaps.entries()].map(([voter, m]) => [voter, Object.fromEntries(m)]),
+      );
+    }
     const ballotResults = await Promise.all(
       proposals.map(async (p) => {
-        // 每人独立的匿名标签映射（含自己；prompt 禁止自投）
-        const others = shuffled(proposals.map((x) => x.proposal_id));
-        const labelToProposal = new Map<string, string>();
-        others.forEach((pid, i) => labelToProposal.set(LABELS[i], pid));
+        const labelToProposal = labelMaps.get(p.author)!;
         const ownLabel = [...labelToProposal.entries()].find(([, pid]) => pid === p.proposal_id)![0];
-        const materials: BallotMaterial[] = others.map((pid) => {
+        const materials: BallotMaterial[] = [...labelToProposal.entries()].map(([label, pid]) => {
           const env = proposalById.get(pid)!;
           return {
-            label: [...labelToProposal.entries()].find(([, v]) => v === pid)![0],
+            label,
             summary: env.data.summary,
             keyRisks: env.data.key_risks.map((r) => `${r.text} (${r.severity})`).join('; ') || '无',
             appliesWhen: env.data.applies_when || '未声明',
@@ -1583,6 +1654,7 @@ export async function deliberateV2(
 
     // ---- Phase 3：去重合并 ----
     if (!completed('phase3')) {
+    setPhasePending('phase3');
     emit('phase 3/6: dedup & merge');
     const embedding: EmbeddingProvider = opts.embedding ?? new NullEmbeddingProvider();
     const embSpec = embedding.describe();
@@ -1845,6 +1917,7 @@ export async function deliberateV2(
 
     // ---- Phase 4：定向精修 ----
     if (!completed('phase4')) {
+    setPhasePending('phase4');
     emit(`phase 4/6: refine ${directions.length} direction(s)`);
     refined = new Map();
     directionBlocked = new Set();
@@ -2120,6 +2193,7 @@ export async function deliberateV2(
 
     // ---- Phase 5：收敛判定 ----
     if (!completed('phase5')) {
+    setPhasePending('phase5');
     emit('phase 5/6: convergence');
     mergedIds = new Set<string>();
     for (const d of directions) for (const m of d.merged_from) mergedIds.add(m);
@@ -2372,6 +2446,7 @@ export async function deliberateV2(
 
     // ---- Phase 6：最终确认 ----
     if (!completed('phase6')) {
+    setPhasePending('phase6');
     emit('phase 6/6: final confirmation');
     const selectedDir = dirById.get(selectedDirectionId)!;
     const authorSet = selectedDir.authorSet;

@@ -245,11 +245,19 @@ describe('v2 断点校验', () => {
     expect(() => validateCheckpoint(e)).toThrow(/non-negative integer/);
   });
 
-  it('v2 断点带 pending 拒绝（切片 3 才消费）', () => {
+  it('v2 断点带 pending 可接受（切片 3 消费）', () => {
     const e = envelope('phase1', stateFor('phase1'), {
-      pending: { phase: 'phase2' },
+      pending: {
+        phase: 'phase2',
+        responses: { 'phase2:alice': { ok: true, text: 'ballot' } },
+        labelMaps: { alice: { A: 'p-01', B: 'p-02' } },
+      },
     });
-    expect(() => validateCheckpoint(e)).toThrow(/pending is not consumable/);
+    const cp = validateCheckpoint(e);
+    expect(cp.protocol).toBe('v2');
+    expect(cp.pending?.phase).toBe('phase2');
+    expect(cp.pending?.responses?.['phase2:alice']).toMatchObject({ ok: true, text: 'ballot' });
+    expect(cp.pending?.labelMaps).toEqual({ alice: { A: 'p-01', B: 'p-02' } });
   });
 
   it('frozen roster 含 api_key 拒绝', () => {

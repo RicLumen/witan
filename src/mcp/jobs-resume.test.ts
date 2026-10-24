@@ -253,6 +253,37 @@ describe('shutdown pause (item 4 slice 3)', () => {
     }
   }, 30000);
 
+  it('flushes v2 phase-2 pending (incl. label maps) and never fails the job', async () => {
+    const cp = await captureV2Checkpoint('witan-pause-v2');
+    const stores = memStores();
+    stores.checkpointStore.save([{ ...cp, updated_at: '2000-01-01T00:00:00.000Z' }]);
+    const manager = new JobManager(v2Config, stores);
+    try {
+      fakeRunningJob(manager, 'witan-pause-v2', {
+        current: {
+          phase: 'phase2',
+          responses: { 'phase2:alice': { ok: true, text: 'ballot-a' } },
+          labelMaps: { alice: { A: 'p-01', B: 'p-02' } },
+        },
+      });
+      await manager.shutdown(50);
+      // Not failed, no terminal record persisted...
+      expect(manager.get('witan-pause-v2')?.status).toBe('running');
+      expect(stores.jobStore.load()).toEqual([]);
+      // ...and the stored checkpoint now carries the pending, maps included.
+      const stored = stores._getCps().find((c) => c.job_id === 'witan-pause-v2')!;
+      expect(stored.phase).toBe('phase1');
+      expect(stored.pending).toEqual({
+        phase: 'phase2',
+        responses: { 'phase2:alice': { ok: true, text: 'ballot-a' } },
+        labelMaps: { alice: { A: 'p-01', B: 'p-02' } },
+      });
+      expect(stored.updated_at).not.toBe('2000-01-01T00:00:00.000Z');
+    } finally {
+      await manager.shutdown();
+    }
+  }, 30000);
+
   it('leaves a boundary checkpoint untouched when nothing is in flight', async () => {
     const cp = await captureV1Checkpoint('witan-pause-2');
     const stores = memStores();

@@ -87,6 +87,15 @@ export interface PendingStage {
   views?: Record<string, { name: string; text: string }[]>;
   /** Settled single-call-stage result; absent = not executed. */
   result?: { ok: true; output: string } | { ok: false; error: string };
+  /**
+   * v2 phase 2 only: per-voter anonymized label mapping (voter →
+   * label → proposal_id), frozen once at phase start. Ballot
+   * interpretation depends on it, so a resumed run must reuse the
+   * paused run's maps for restored voters — re-shuffling would
+   * silently re-target their ranked labels (v1's frozen-views rule,
+   * same problem). Absent = no phase-2 mapping frozen yet.
+   */
+  labelMaps?: Record<string, Record<string, string>>;
 }
 
 /** v1 engine state at a completed phase boundary. */
@@ -356,6 +365,17 @@ function validatePending(v: unknown): PendingStage {
       views[k] = view as { name: string; text: string }[];
     }
     pending.views = views;
+  }
+  if (v.labelMaps !== undefined) {
+    if (!isObj(v.labelMaps)) fail('pending.labelMaps must be an object');
+    const labelMaps: Record<string, Record<string, string>> = {};
+    for (const [voter, map] of Object.entries(v.labelMaps)) {
+      if (!isObj(map) || Object.values(map).some((pid) => typeof pid !== 'string')) {
+        fail(`pending.labelMaps[${voter}] must be an object of label → proposal_id strings`);
+      }
+      labelMaps[voter] = map as Record<string, string>;
+    }
+    pending.labelMaps = labelMaps;
   }
   if (v.result !== undefined) {
     if (!isObj(v.result) || typeof v.result.ok !== 'boolean') fail('pending.result.ok must be a boolean');
@@ -1089,12 +1109,11 @@ export function validateCheckpoint(v: unknown): Checkpoint {
 
   // v2: state shape + mandatory audit prefix digest.
   validateV2CheckpointState(v.state, base.phase);
-  // Slice 2 consumes boundary checkpoints only: a v2 checkpoint
-  // carrying pending (graceful-pause output, slice 3's scope) must not
-  // be silently resumed as a boundary checkpoint — its settled
-  // in-phase outputs would be dropped and the phase fully re-run.
-  // Refuse now; slice 3 lifts this once pending consumption lands.
-  if (pending !== undefined) fail('v2 pending is not consumable by this build (graceful-pause resume arrives in slice 3)');
+  // Item 4 slice 3: v2 pending is consumable now (graceful-pause resume).
+  // Shape is validated by validatePending above; the engine consumes it
+  // phase-gated (only the in-flight phase's calls restore), so a stale
+  // pending (e.g. a pause during the phase6 assembly tail) is safely
+  // ignored rather than rejected.
   if (!isObj(v.audit_digest)) fail('v2 audit_digest is required');
   if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {
     fail('v2 audit_digest.count must be a non-negative integer');
@@ -1111,6 +1130,7 @@ export function validateCheckpoint(v: unknown): Checkpoint {
       summarizer: v.roles.summarizer !== undefined ? reqString(v.roles.summarizer, 'roles.summarizer') : undefined,
       verifier: v.roles.verifier !== undefined ? reqString(v.roles.verifier, 'roles.verifier') : undefined,
     },
+    pending,
     audit_digest: v.audit_digest as { count: number; tail: string },
     runtime_metadata,
   };
