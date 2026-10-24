@@ -26,7 +26,7 @@ codex mcp add witan -- node "$PWD/dist/cli.js" mcp -c "$HOME/.witan/config.yaml"
 
 [server.ts](../../src/mcp/server.ts) 是 tools-only stdio 实现，声明协议版本 `2024-11-05`。报文为换行分隔 JSON-RPC 2.0，日志走 stderr，工具业务结果位于 `result.content[0].text` 的 JSON 文本中；工具失败使用 `isError`，报文错误使用 JSON-RPC error。它不是 HTTP 服务。
 
-握手顺序：`initialize` → `notifications/initialized` → `tools/list` → `tools/call`。工具名为 `deliberate` 和 `deliberation_status`。
+握手顺序：`initialize` → `notifications/initialized` → `tools/list` → `tools/call`。工具名为 `deliberate`、`deliberation_status` 和 `resume_deliberation`（断点续跑，见下）。
 
 | deliberate 参数 | 约束与当前语义 |
 | --- | --- |
@@ -55,9 +55,15 @@ job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之�
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。业务终态为 completed/partial/blocked/failed；Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
+## 断点续跑与 checkpointed 视图
+
+审议跑到一半时（崩溃或 graceful shutdown），最后一个已完成阶段的断点落在 `checkpoints.json`（每 job 仅最新一个，终态结算后删除）。Host 用 `{job_id}` 调用 `resume_deliberation` 续跑：已完成阶段不重跑、已结算调用不重发（v1 轮次文本、v2 阶段调用按 `what` 键恢复，含失败 null；phase 2 的匿名标签映射冻结复用，不重洗）；缺失的调用才发新请求并正常扣账；冻结的 roster/config 不读改动后的配置，凭据从当前来源新鲜解析。resume 的占用在首个异步操作前完成：已有运行任务（含 `timeout` 态）、已终态、无断点、断点无效都会明确报错，绝不静默新开一局。
+
+内存中无该 job 且磁盘断点有效时，`deliberation_status` 返回派生视图 `status: "checkpointed"`（附断点 phase 与 updated_at，不写回 jobs.json，不占用 `Job.status`）；只要内存中有 job（含 timeout 与全部终态），一律返回其真实状态。CLI 首版不提供 `witan resume`，续跑走 MCP。
+
 ## 关闭与验证
 
-stdin EOF、SIGINT、SIGTERM 会进入关闭：拒绝新任务、取消业务上下文并等待受管调用和进程树清理。JobManager 有 5 秒关闭期限，server 有 8 秒宽限及最终 CLI 清理；无法按期清理时记录错误并失败退出。不要把有限期限设计写成对任意外部程序绝无残留的保证。
+stdin EOF、SIGINT、SIGTERM 会进入关闭：拒绝新任务、把进行中 job 的断点（含阶段内已结算调用的 pending）刷盘暂停、取消业务上下文并等待受管调用和进程树清理。暂停的 job 不失败，重启后可 `resume_deliberation` 续跑；被取消的调用不记入 pending，续跑时重发。JobManager 有 5 秒关闭期限，server 有 8 秒宽限及最终 CLI 清理；关闭超时后写盘被停写态拦下，旧边界仍是合法恢复点；无法按期清理时记录错误并失败退出。不要把有限期限设计写成对任意外部程序绝无残留的保证。
 
 JobManager 为 v1/v2 注入共享配额账本，跨同一服务内 job 计 RPM/RPD；这不提供跨进程持久账本，也不把 v2 启发式 token 计量变成真实 usage。原生 v2 结果保留的测试与限流遗留项见[问题台账](../reviews/status.md)。
 
