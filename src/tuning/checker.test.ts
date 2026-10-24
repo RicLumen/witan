@@ -60,4 +60,16 @@ describe('checker', () => {
     });
     expect(out.correct).toBe(true);
   });
+
+  it('blank keywords fail closed on direct calls, bypassing validateTasks (round 2 P2 regression)', () => {
+    // Blank mustContain matches everything after normalization — must not pass.
+    expect(checkTask('', { id: 'x', topic: 't', mustContain: ['   '] }).correct).toBe(false);
+    expect(checkTask('anything', { id: 'x', topic: 't', mustContain: ['   '] }).correct).toBe(false);
+    // Blank mustContain mixed with a hit key still fails the whole task.
+    expect(checkTask('法国的首都是巴黎。', { id: 'x', topic: 't', mustContain: ['巴黎', ' '] }).correct).toBe(false);
+    // Blank forbidden keyword fails closed too, even when all keys hit.
+    expect(
+      checkTask('法国的首都是巴黎。', { id: 'x', topic: 't', mustContain: ['巴黎'], mustNotContain: ['  '] }).correct,
+    ).toBe(false);
+  });
 });
