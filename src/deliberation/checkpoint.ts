@@ -15,7 +15,18 @@
  */
 import type { ParticipantConfig } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
-import type { RoundResult, StageStatus, VerificationResult } from './output.js';
+import type {
+  ConsensusActionItem,
+  ConsensusDissent,
+  ConsensusV2Config,
+  FinalPackageSnapshot,
+  ProposalEnvelope,
+  RiskRecord,
+  ValidBallot,
+} from '../consensus/types.js';
+import type { RankedCandidate } from '../consensus/host.js';
+import type { AttemptUsage } from '../consensus/metering.js';
+import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
 
 // ---------------------------------------------------------------- types
 
@@ -38,9 +49,15 @@ export interface FrozenParticipant {
 export interface FrozenRoster {
   deliberators: string[];
   decider: string;
-  summarizer: string;
-  summarizerFallback: boolean;
-  verifier: string | null;
+  /**
+   * v1-only roles: v2 has no summarizer/verifier seats, so v2 rosters
+   * omit them. v1 validation still requires all three (see
+   * validateFrozenRoster); v1 engine code narrows via the CheckpointV1
+   * union member, not via this shared shape.
+   */
+  summarizer?: string;
+  summarizerFallback?: boolean;
+  verifier?: string | null;
   degraded: { id: string; reason?: string; detail?: string }[];
   participants: FrozenParticipant[];
 }
@@ -76,25 +93,142 @@ export interface V1CheckpointState {
   startedAt: string;
 }
 
-export interface Checkpoint {
+/** v2 direction in checkpoint (serialized) form: authorSet is a string[] on disk, a Set in memory. */
+export interface V2DirectionSnapshot {
+  direction_id: string;
+  members: string[];
+  representative: string;
+  merged_from: string[];
+  co_authors: string[];
+  authorSet: string[];
+  top1: number;
+  score: number;
+}
+
+/** v2 refined-direction product (one entry of the refined map). */
+export interface V2RefinedSnapshot {
+  actions: ConsensusActionItem[];
+  conclusion: string;
+  peerReview: 'ok' | 'failed' | 'skipped_unavailable';
+}
+
+/**
+ * v2 engine state at a completed phase boundary (item 4 slice 2; this
+ * closes the spec's "v2 断点 state 的精确字段集" open item).
+ *
+ * Cumulative by phase: every checkpoint carries the base fields plus
+ * all products of completed phases. Phase products are OPTIONAL in the
+ * type (absent = phase not completed yet); validateV2CheckpointState
+ * enforces the per-phase required set, so a checkpoint can never claim
+ * a phase without its products.
+ *
+ * Deliberately NOT stored: evidenceTable (recomputable from
+ * candidateCatalog + validBallots + proposals + risks), filteredTop1Pre
+ * and selectionRiskScope (phase-5-internal only), audit EVENTS
+ * (prefix digest only, see audit_digest), and providers (rebuilt from
+ * frozen_roster + fresh credentials).
+ */
+export interface V2CheckpointState {
+  startedAt: string;
+  runId: string;
+  /** Admission summary; never null on a checkpoint (admission precedes phase 1). */
+  admission: { upper: number; nominal: number };
+  /**
+   * Completed phases in order. The wire type admits the full Ctx
+   * status union (the engine's live array has it); the validator
+   * restricts checkpoint phases[] to ok|partial — a failed phase ends
+   * the run and never checkpoints.
+   */
+  phases: { phase: string; status: 'ok' | 'partial' | 'failed' | 'skipped'; detail?: string }[];
+  parseErrors: string[];
+  degraded: { id: string; reason?: string; detail?: string }[];
+  /** Frozen voter set E (proposal authors in proposal order). */
+  frozenE: string[];
+  /** Frozen resolved consensus parameters (protocol behavior must not drift across resume). */
+  consensus_v2: Required<ConsensusV2Config>;
+  /** CallBudget counts per class (logical calls; the v2 result's callsMade). */
+  calls: Record<string, number>;
+  /** TokenBudget snapshot (consumed + admission bound). */
+  tokens: { consumed: number; bound: number };
+  usage: AttemptUsage[];
+  risks: RiskRecord[];
+  pendingRisks: RiskRecord[];
+  finalGaps: InformationGap[];
+  finalGapsBlock: boolean;
+  // Phase 1 products
+  proposals?: ProposalEnvelope[];
+  // Phase 2 products
+  validBallots?: ValidBallot[];
+  ranked?: RankedCandidate[];
+  selected?: RankedCandidate[];
+  K_eff?: number;
+  // Phase 3 products
+  directions?: V2DirectionSnapshot[];
+  candidateCatalog?: V2DirectionSnapshot[];
+  dirIndex?: [string, string][];
+  grayPairsUsed?: number;
+  // Phase 4 products
+  refined?: [string, V2RefinedSnapshot][];
+  directionBlocked?: string[];
+  /** Viable direction ids, in directions order (resolved via candidateCatalog on restore). */
+  viable?: string[];
+  // Phase 5 products
+  selectedDirectionId?: string;
+  decisionRationale?: string;
+  finalPkg?: { conclusion: string; actions: ConsensusActionItem[]; confidence: 'high' | 'medium' | 'low' };
+  dissentItems?: ConsensusDissent[];
+  mergedIds?: string[];
+  snapshot?: FinalPackageSnapshot;
+  material_hash?: string;
+  materialVersion?: number;
+  // Phase 6 products (checkpoint emitted after final_validation, before assembly)
+  confirmRound?: number;
+  revotesUsed?: number;
+  finalA?: number;
+  respondents?: number;
+  accepts?: string[];
+  /** Never null on a phase6 checkpoint (a null level ends the run before final_validation). */
+  level?: 'unanimous' | 'supermajority' | 'plurality_decider';
+  /** Present (possibly null) on a phase6 checkpoint: null = level granted without an authorize call. */
+  authorized?: 'authorize' | 'refuse' | 'undecidable' | null;
+}
+
+interface CheckpointBase {
   schema_version: 1;
   job_id: string;
-  protocol: 'v1' | 'v2';
-  /** Last completed phase boundary: v1 'preflight' | 'round:N' | 'summarize' | 'verify'; v2 a phase name. */
   phase: string;
   state: unknown;
   /** Only on graceful-pause checkpoints; crash checkpoints never carry it (memory-only). */
   pending?: PendingStage;
-  audit_digest?: { count: number; tail: string };
   /** Scheduler attempt count at checkpoint time; resume seeds from it (report scope). */
   calls_made: number;
   topic: string;
-  max_rounds: number;
-  roles: { deliberators: string[]; decider: string; summarizer: string; verifier: string };
   frozen_roster: FrozenRoster;
   runtime_metadata?: EffortDiagnostic[];
   updated_at: string;
 }
+
+/** v1 checkpoint: max_rounds + full roles are mandatory. */
+export interface CheckpointV1 extends CheckpointBase {
+  protocol: 'v1';
+  /** Last completed phase boundary: 'preflight' | 'round:N' | 'summarize' | 'verify'. */
+  phase: string;
+  max_rounds: number;
+  roles: { deliberators: string[]; decider: string; summarizer: string; verifier: string };
+  audit_digest?: { count: number; tail: string };
+}
+
+/** v2 checkpoint: no max_rounds (v2 loops are bounded by consensus_v2 params, frozen in state). */
+export interface CheckpointV2 extends CheckpointBase {
+  protocol: 'v2';
+  /** Last completed phase boundary: a phase name ('phase1'..'phase6'). */
+  phase: string;
+  roles: { deliberators: string[]; decider: string; summarizer?: string; verifier?: string };
+  /** v2 REQUIRED: the audit prefix digest (event count + tail hash). The resumed ledger chains from it. */
+  audit_digest: { count: number; tail: string };
+}
+
+export type Checkpoint = CheckpointV1 | CheckpointV2;
 
 // ------------------------------------------------------- frozen projection
 
@@ -226,13 +360,21 @@ function validatePending(v: unknown): PendingStage {
   return pending;
 }
 
-function validateFrozenRoster(v: unknown): FrozenRoster {
+function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
   if (!isObj(v)) fail('frozen_roster must be an object');
   if (!Array.isArray(v.deliberators) || v.deliberators.some((d) => typeof d !== 'string')) fail('frozen_roster.deliberators must be string[]');
   reqString(v.decider, 'frozen_roster.decider');
-  reqString(v.summarizer, 'frozen_roster.summarizer');
-  if (typeof v.summarizerFallback !== 'boolean') fail('frozen_roster.summarizerFallback must be a boolean');
-  if (v.verifier !== null && typeof v.verifier !== 'string') fail('frozen_roster.verifier must be a string or null');
+  // v1 requires the summarizer/verifier seats; v2 has no such seats and
+  // omits them (if present on a v2 roster, they must still be well-typed).
+  if (protocol === 'v1') {
+    reqString(v.summarizer, 'frozen_roster.summarizer');
+    if (typeof v.summarizerFallback !== 'boolean') fail('frozen_roster.summarizerFallback must be a boolean');
+    if (v.verifier !== null && typeof v.verifier !== 'string') fail('frozen_roster.verifier must be a string or null');
+  } else {
+    if (v.summarizer !== undefined) reqString(v.summarizer, 'frozen_roster.summarizer');
+    if (v.summarizerFallback !== undefined && typeof v.summarizerFallback !== 'boolean') fail('frozen_roster.summarizerFallback must be a boolean');
+    if (v.verifier !== undefined && v.verifier !== null && typeof v.verifier !== 'string') fail('frozen_roster.verifier must be a string or null');
+  }
   if (!Array.isArray(v.degraded) || v.degraded.some((d) => !isObj(d) || typeof d.id !== 'string')) fail('frozen_roster.degraded must be { id }[]');
   if (!Array.isArray(v.participants) || v.participants.some((p) => !isObj(p) || typeof p.id !== 'string' || typeof p.transport !== 'string')) {
     fail('frozen_roster.participants must be { id, transport }[]');
@@ -337,49 +479,470 @@ export function validateV1CheckpointState(v: unknown, phase: string, maxRounds: 
   return v as unknown as V1CheckpointState;
 }
 
+/** v2 phase names in order; a checkpoint phase is one of these (shared with the v2 engine's skip logic). */
+export const V2_PHASE_ORDER = ['phase1', 'phase2', 'phase3', 'phase4', 'phase5', 'phase6'];
+
+/**
+ * Call-class universe for v2 checkpoint validation. MUST match
+ * CALL_CLASSES in consensus/metering.ts (a test pins them equal);
+ * kept as a local list here so this module never runtime-imports the
+ * consensus metering module (metering -> scheduler -> stores ->
+ * checkpoint would be an import cycle).
+ */
+export const V2_CALL_CLASSES = [
+  'phase1', 'phase2', 'tiebreak', 'gray',
+  'advocate', 'critic', 'fix4', 'fixReview4', 'substitute',
+  'select', 'authorize', 'riskDisposition',
+  'confirm', 'revise6', 'revise6Review',
+];
+
+function reqNum(v: unknown, field: string, min: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < min) fail(`${field} must be a finite number >= ${min}`);
+  return v;
+}
+
+function reqStringArray(v: unknown, field: string): string[] {
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) fail(`${field} must be string[]`);
+  return v as string[];
+}
+
+function validateDegraded(v: unknown, field: string): { id: string; reason?: string; detail?: string }[] {
+  if (!Array.isArray(v)) fail(`${field} must be an array`);
+  for (let i = 0; i < v.length; i++) {
+    const d = v[i];
+    if (!isObj(d) || typeof d.id !== 'string' || !d.id ||
+        (d.reason !== undefined && typeof d.reason !== 'string') || (d.detail !== undefined && typeof d.detail !== 'string')) {
+      fail(`${field}[${i}] must be { id: string, reason?: string, detail?: string }`);
+    }
+  }
+  return v as { id: string; reason?: string; detail?: string }[];
+}
+
+function validateRiskRecord(v: unknown, field: string): void {
+  if (!isObj(v)) fail(`${field} must be an object`);
+  reqString(v.source_risk_id, `${field}.source_risk_id`);
+  reqString(v.risk_key, `${field}.risk_key`);
+  reqString(v.text, `${field}.text`);
+  if (!['blocker', 'major', 'minor'].includes(v.severity as string)) fail(`${field}.severity must be blocker|major|minor`);
+  if (!['open', 'mitigated', 'accepted', 'rejected'].includes(v.status as string)) fail(`${field}.status must be open|mitigated|accepted|rejected`);
+  reqString(v.origin, `${field}.origin`);
+  for (const f of ['handling', 'handling_draft_hash', 'review_draft_hash', 'decision_draft_hash', 'decision_reason', 'actor', 'decided_by']) {
+    if (v[f] !== undefined && typeof v[f] !== 'string') fail(`${field}.${f} must be a string`);
+  }
+  if (v.linked_actions !== undefined) reqStringArray(v.linked_actions, `${field}.linked_actions`);
+}
+
+function validateRiskList(v: unknown, field: string): void {
+  if (!Array.isArray(v)) fail(`${field} must be an array`);
+  v.forEach((r, i) => validateRiskRecord(r, `${field}[${i}]`));
+}
+
+function validateActionItem(v: unknown, field: string): void {
+  if (!isObj(v)) fail(`${field} must be an object`);
+  reqString(v.id, `${field}.id`);
+  reqString(v.text, `${field}.text`);
+  reqString(v.owner, `${field}.owner`);
+  reqStringArray(v.risk_refs, `${field}.risk_refs`);
+}
+
+function validateActionList(v: unknown, field: string, nonEmpty: boolean): void {
+  if (!Array.isArray(v) || (nonEmpty && v.length === 0)) fail(`${field} must be a ${nonEmpty ? 'non-empty ' : ''}array`);
+  v.forEach((a, i) => validateActionItem(a, `${field}[${i}]`));
+}
+
+function validateDissent(v: unknown, field: string): void {
+  if (!isObj(v)) fail(`${field} must be an object`);
+  reqString(v.direction_id, `${field}.direction_id`);
+  if (typeof v.strongest_argument_ref !== 'string') fail(`${field}.strongest_argument_ref must be a string`);
+  if (typeof v.rejected_because !== 'string') fail(`${field}.rejected_because must be a string`);
+}
+
+function validateProposalData(v: unknown, field: string): void {
+  if (!isObj(v)) fail(`${field} must be an object`);
+  for (const f of ['direction', 'proposal', 'goal', 'summary']) reqString(v[f], `${field}.${f}`);
+  for (const f of ['constraints', 'key_actions', 'numeric_conditions']) reqStringArray(v[f], `${field}.${f}`);
+  if (typeof v.applies_when !== 'string' || typeof v.not_applies_when !== 'string') fail(`${field}.applies_when/not_applies_when must be strings`);
+  if (!['high', 'medium', 'low'].includes(v.confidence as string)) fail(`${field}.confidence must be high|medium|low`);
+  if (!Array.isArray(v.key_risks)) fail(`${field}.key_risks must be an array`);
+  for (let i = 0; i < (v.key_risks as unknown[]).length; i++) {
+    const r = (v.key_risks as unknown[])[i];
+    if (!isObj(r) || typeof r.text !== 'string' || !r.text || !['blocker', 'major', 'minor'].includes(r.severity as string)) {
+      fail(`${field}.key_risks[${i}] must be { text: string, severity: blocker|major|minor }`);
+    }
+  }
+}
+
+function validateConsensusV2Frozen(v: unknown): Required<ConsensusV2Config> {
+  if (!isObj(v)) fail('v2 state.consensus_v2 must be an object');
+  for (const f of ['k_top', 'K_select', 'quorum_min', 'dedup_tau_auto', 'dedup_tau_low', 'refine_rounds',
+    'confirm_revote_max', 'confirm_window_ms', 'max_pairs', 'budget_cap_tokens']) {
+    reqNum(v[f], `v2 state.consensus_v2.${f}`, 0);
+  }
+  for (const f of ['dedup_strict', 'require_peer_review', 'gray_zone_batch']) {
+    if (typeof v[f] !== 'boolean') fail(`v2 state.consensus_v2.${f} must be a boolean`);
+  }
+  if (typeof v.dedup_model !== 'string') fail('v2 state.consensus_v2.dedup_model must be a string');
+  if (v.risk_accept_authority !== 'decider' && v.risk_accept_authority !== 'user') {
+    fail('v2 state.consensus_v2.risk_accept_authority must be decider|user');
+  }
+  if (v.weights !== 'equal') fail('v2 state.consensus_v2.weights must be "equal"');
+  return v as unknown as Required<ConsensusV2Config>;
+}
+
+/** Validate the v2 engine state inside a checkpoint (shape + phase consistency + cross-references). */
+export function validateV2CheckpointState(v: unknown, phase: string): V2CheckpointState {
+  if (!isObj(v)) fail('v2 state must be an object');
+  const phaseIdx = V2_PHASE_ORDER.indexOf(phase);
+  if (phaseIdx < 0) fail(`v2 checkpoint phase "${phase}" is not a valid boundary (expected one of ${V2_PHASE_ORDER.join(', ')})`);
+
+  // ---- base fields (every v2 checkpoint) ----
+  reqString(v.startedAt, 'v2 state.startedAt');
+  reqString(v.runId, 'v2 state.runId');
+  if (!isObj(v.admission)) fail('v2 state.admission must be an object');
+  reqNum((v.admission as Record<string, unknown>).upper, 'v2 state.admission.upper', 0);
+  reqNum((v.admission as Record<string, unknown>).nominal, 'v2 state.admission.nominal', 0);
+  if (!Array.isArray(v.phases)) fail('v2 state.phases must be an array');
+  // phases[] must be exactly phase1..phaseK in order (a failed phase
+  // ends the run and never checkpoints), optionally ending with a
+  // single final_validation entry on phase6 checkpoints.
+  const phaseNames = (v.phases as unknown[]).map((p) => {
+    if (!isObj(p) || typeof p.phase !== 'string' || !['ok', 'partial'].includes(p.status as string) ||
+        (p.detail !== undefined && typeof p.detail !== 'string')) {
+      fail('v2 state.phases entries must be { phase: string, status: ok|partial, detail?: string }');
+    }
+    return p.phase;
+  });
+  const expected = V2_PHASE_ORDER.slice(0, phaseIdx + 1);
+  const trailingFinal = phaseNames[phaseNames.length - 1] === 'final_validation' ? 1 : 0;
+  const core = trailingFinal ? phaseNames.slice(0, -1) : phaseNames;
+  if (trailingFinal && phase !== 'phase6') fail('v2 state.phases must not contain final_validation before phase6');
+  if (core.length !== expected.length || core.some((n, i) => n !== expected[i])) {
+    fail(`v2 state.phases must be exactly [${expected.join(', ')}] for phase "${phase}"`);
+  }
+  if (!Array.isArray(v.parseErrors) || v.parseErrors.some((e) => typeof e !== 'string')) fail('v2 state.parseErrors must be string[]');
+  validateDegraded(v.degraded, 'v2 state.degraded');
+  const frozenE = reqStringArray(v.frozenE, 'v2 state.frozenE');
+  if (frozenE.length === 0) fail('v2 state.frozenE must be non-empty');
+  const c2 = validateConsensusV2Frozen(v.consensus_v2);
+  if (!isObj(v.calls)) fail('v2 state.calls must be an object');
+  for (const [cls, n] of Object.entries(v.calls as Record<string, unknown>)) {
+    if (!V2_CALL_CLASSES.includes(cls)) fail(`v2 state.calls has unknown call class "${cls}"`);
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) fail(`v2 state.calls["${cls}"] must be a non-negative integer`);
+  }
+  if (!isObj(v.tokens)) fail('v2 state.tokens must be an object');
+  reqNum((v.tokens as Record<string, unknown>).consumed, 'v2 state.tokens.consumed', 0);
+  reqNum((v.tokens as Record<string, unknown>).bound, 'v2 state.tokens.bound', 0);
+  if ((v.tokens as Record<string, unknown>).consumed as number > c2.budget_cap_tokens ||
+      (v.tokens as Record<string, unknown>).bound as number > c2.budget_cap_tokens) {
+    fail('v2 state.tokens must not exceed consensus_v2.budget_cap_tokens (admission would have blocked such a run)');
+  }
+  if (!Array.isArray(v.usage)) fail('v2 state.usage must be an array');
+  for (let i = 0; i < (v.usage as unknown[]).length; i++) {
+    const u = (v.usage as unknown[])[i];
+    if (!isObj(u) || typeof u.cls !== 'string' || !V2_CALL_CLASSES.includes(u.cls) ||
+        typeof u.provider !== 'string' || !u.provider ||
+        typeof u.inputTokens !== 'number' || typeof u.outputTokens !== 'number' ||
+        typeof u.reserved !== 'number' || typeof u.settled !== 'number' || typeof u.ok !== 'boolean') {
+      fail(`v2 state.usage[${i}] must be { cls: call class, provider: string, inputTokens/outputTokens/reserved/settled: number, ok: boolean }`);
+    }
+  }
+  validateRiskList(v.risks, 'v2 state.risks');
+  validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');
+  if (!Array.isArray(v.finalGaps)) fail('v2 state.finalGaps must be an array');
+  for (let i = 0; i < (v.finalGaps as unknown[]).length; i++) {
+    const g = (v.finalGaps as unknown[])[i];
+    if (!isObj(g) || typeof g.id !== 'string' || typeof g.question !== 'string' || typeof g.why_needed !== 'string' ||
+        (g.suggested_source !== undefined && typeof g.suggested_source !== 'string')) {
+      fail(`v2 state.finalGaps[${i}] must be { id: string, question: string, why_needed: string, suggested_source?: string }`);
+    }
+  }
+  if (typeof v.finalGapsBlock !== 'boolean') fail('v2 state.finalGapsBlock must be a boolean');
+
+  // ---- cumulative phase products ----
+  // Phase 1: proposals; frozenE must be exactly the proposal authors in order.
+  const proposalIds = new Set<string>();
+  if (phaseIdx >= 0) {
+    if (!Array.isArray(v.proposals) || v.proposals.length === 0) fail('v2 state.proposals must be a non-empty array for phase "phase1" and later');
+    for (let i = 0; i < (v.proposals as unknown[]).length; i++) {
+      const p = (v.proposals as unknown[])[i];
+      if (!isObj(p)) fail(`v2 state.proposals[${i}] must be an object`);
+      reqString(p.proposal_id, `v2 state.proposals[${i}].proposal_id`);
+      reqString(p.author, `v2 state.proposals[${i}].author`);
+      validateProposalData(p.data, `v2 state.proposals[${i}].data`);
+      validateRiskList(p.risks, `v2 state.proposals[${i}].risks`);
+      proposalIds.add(p.proposal_id as string);
+    }
+    const authors = (v.proposals as Record<string, unknown>[]).map((p) => p.author);
+    if (authors.length !== frozenE.length || authors.some((a, i) => a !== frozenE[i])) {
+      fail('v2 state.frozenE must equal the proposal authors in proposal order');
+    }
+  }
+  const directionIds = new Set<string>();
+  const checkCandidate = (c: unknown, field: string): void => {
+    if (!isObj(c) || typeof c.proposalId !== 'string' || !proposalIds.has(c.proposalId) ||
+        typeof c.top1 !== 'number' || typeof c.score !== 'number' ||
+        typeof c.rank !== 'number' || !Number.isInteger(c.rank) || (c.rank as number) < 1) {
+      fail(`${field} must be { proposalId: known proposal, top1: number, score: number, rank: int >= 1 }`);
+    }
+  };
+  if (phaseIdx >= 1) {
+    if (!Array.isArray(v.validBallots)) fail('v2 state.validBallots must be an array for phase "phase2" and later');
+    const voters = new Set<string>();
+    for (let i = 0; i < (v.validBallots as unknown[]).length; i++) {
+      const b = (v.validBallots as unknown[])[i];
+      if (!isObj(b) || typeof b.voter !== 'string' || !frozenE.includes(b.voter)) fail(`v2 state.validBallots[${i}].voter must be a frozen voter`);
+      if (voters.has(b.voter as string)) fail('v2 state.validBallots voters must be unique (one ballot per proposal author)');
+      voters.add(b.voter as string);
+      if (!Array.isArray(b.rankedIds) || b.rankedIds.some((id) => typeof id !== 'string' || !proposalIds.has(id))) {
+        fail(`v2 state.validBallots[${i}].rankedIds must be known proposal ids`);
+      }
+      if (!isObj(b.scoresById) || Object.entries(b.scoresById).some(([id, s]) => !proposalIds.has(id) || typeof s !== 'number')) {
+        fail(`v2 state.validBallots[${i}].scoresById must map known proposal ids to numbers`);
+      }
+      if (!isObj(b.reasonsById) || Object.entries(b.reasonsById).some(([id, s]) => !proposalIds.has(id) || typeof s !== 'string')) {
+        fail(`v2 state.validBallots[${i}].reasonsById must map known proposal ids to strings`);
+      }
+    }
+    if (!Array.isArray(v.ranked)) fail('v2 state.ranked must be an array for phase "phase2" and later');
+    (v.ranked as unknown[]).forEach((c, i) => checkCandidate(c, `v2 state.ranked[${i}]`));
+    if (!Array.isArray(v.selected) || v.selected.length === 0) fail('v2 state.selected must be a non-empty array for phase "phase2" and later');
+    const rankedIds = new Set((v.ranked as Record<string, unknown>[]).map((c) => c.proposalId));
+    (v.selected as unknown[]).forEach((c, i) => {
+      checkCandidate(c, `v2 state.selected[${i}]`);
+      if (!rankedIds.has((c as Record<string, unknown>).proposalId as string)) fail(`v2 state.selected[${i}] must come from ranked`);
+    });
+    if (typeof v.K_eff !== 'number' || !Number.isInteger(v.K_eff) || v.K_eff < 1 || v.K_eff > (v.selected as unknown[]).length) {
+      fail('v2 state.K_eff must be an integer within [1, selected.length]');
+    }
+  }
+  const checkDirection = (d: unknown, field: string): void => {
+    if (!isObj(d)) fail(`${field} must be an object`);
+    reqString(d.direction_id, `${field}.direction_id`);
+    if (!Array.isArray(d.members) || d.members.length === 0 || d.members.some((m) => typeof m !== 'string' || !proposalIds.has(m))) {
+      fail(`${field}.members must be a non-empty array of known proposal ids`);
+    }
+    if (typeof d.representative !== 'string' || !(d.members as string[]).includes(d.representative)) {
+      fail(`${field}.representative must be one of its members`);
+    }
+    if (!Array.isArray(d.merged_from) || d.merged_from.some((m) => typeof m !== 'string' || !proposalIds.has(m))) {
+      fail(`${field}.merged_from must be known proposal ids`);
+    }
+    if (!Array.isArray(d.co_authors) || d.co_authors.some((a) => typeof a !== 'string' || !frozenE.includes(a))) {
+      fail(`${field}.co_authors must be frozen voters`);
+    }
+    if (!Array.isArray(d.authorSet) || d.authorSet.some((a) => typeof a !== 'string' || !frozenE.includes(a))) {
+      fail(`${field}.authorSet must be frozen voters (serialized Set)`);
+    }
+    if (typeof d.top1 !== 'number' || typeof d.score !== 'number') fail(`${field}.top1/score must be numbers`);
+    directionIds.add(d.direction_id as string);
+  };
+  if (phaseIdx >= 2) {
+    if (!Array.isArray(v.directions) || v.directions.length === 0) fail('v2 state.directions must be a non-empty array for phase "phase3" and later');
+    (v.directions as unknown[]).forEach((d, i) => checkDirection(d, `v2 state.directions[${i}]`));
+    if (!Array.isArray(v.candidateCatalog) || v.candidateCatalog.length === 0) fail('v2 state.candidateCatalog must be a non-empty array for phase "phase3" and later');
+    const dirIdSet = new Set<string>();
+    (v.candidateCatalog as unknown[]).forEach((d, i) => {
+      checkDirection(d, `v2 state.candidateCatalog[${i}]`);
+      dirIdSet.add((d as Record<string, unknown>).direction_id as string);
+    });
+    for (const d of v.directions as Record<string, unknown>[]) {
+      if (!dirIdSet.has(d.direction_id as string)) fail('v2 state.directions must be a subset of candidateCatalog');
+    }
+    if (!Array.isArray(v.dirIndex)) fail('v2 state.dirIndex must be an array for phase "phase3" and later');
+    for (let i = 0; i < (v.dirIndex as unknown[]).length; i++) {
+      const e = (v.dirIndex as unknown[])[i];
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || !proposalIds.has(e[0]) ||
+          typeof e[1] !== 'string' || !dirIdSet.has(e[1])) {
+        fail(`v2 state.dirIndex[${i}] must be [known proposal id, known direction id]`);
+      }
+    }
+    if (typeof v.grayPairsUsed !== 'number' || !Number.isInteger(v.grayPairsUsed) || v.grayPairsUsed < 0) {
+      fail('v2 state.grayPairsUsed must be a non-negative integer');
+    }
+  }
+  if (phaseIdx >= 3) {
+    if (!Array.isArray(v.refined)) fail('v2 state.refined must be an array for phase "phase4" and later');
+    const refinedIds = new Set<string>();
+    for (let i = 0; i < (v.refined as unknown[]).length; i++) {
+      const e = (v.refined as unknown[])[i];
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || !directionIds.has(e[0]) || !isObj(e[1])) {
+        fail(`v2 state.refined[${i}] must be [known direction id, { actions, conclusion, peerReview }]`);
+      }
+      validateActionList((e[1] as Record<string, unknown>).actions, `v2 state.refined[${i}].actions`, true);
+      if (typeof (e[1] as Record<string, unknown>).conclusion !== 'string') fail(`v2 state.refined[${i}].conclusion must be a string`);
+      if (!['ok', 'failed', 'skipped_unavailable'].includes((e[1] as Record<string, unknown>).peerReview as string)) {
+        fail(`v2 state.refined[${i}].peerReview must be ok|failed|skipped_unavailable`);
+      }
+      refinedIds.add(e[0] as string);
+    }
+    if (!Array.isArray(v.directionBlocked)) fail('v2 state.directionBlocked must be an array for phase "phase4" and later');
+    for (const id of v.directionBlocked as unknown[]) {
+      if (typeof id !== 'string' || !directionIds.has(id)) fail('v2 state.directionBlocked must be known direction ids');
+      if (refinedIds.has(id)) fail('v2 state.directionBlocked must not intersect refined (a direction is either refined or blocked)');
+    }
+    if (!Array.isArray(v.viable) || v.viable.length === 0) fail('v2 state.viable must be a non-empty array for phase "phase4" and later');
+    for (const id of v.viable as unknown[]) {
+      if (typeof id !== 'string' || !directionIds.has(id)) fail('v2 state.viable must be known direction ids');
+    }
+    // Every non-blocked direction completes refinement exactly once.
+    const viableSet = new Set(v.viable as string[]);
+    if (viableSet.size !== refinedIds.size || [...viableSet].some((id) => !refinedIds.has(id))) {
+      fail('v2 state.viable must equal the refined direction set (every non-blocked direction is refined)');
+    }
+  }
+  if (phaseIdx >= 4) {
+    if (typeof v.selectedDirectionId !== 'string' || !directionIds.has(v.selectedDirectionId)) {
+      fail('v2 state.selectedDirectionId must be a known direction id for phase "phase5" and later');
+    }
+    if (!(v.viable as string[]).includes(v.selectedDirectionId as string)) {
+      fail('v2 state.selectedDirectionId must be one of the viable directions');
+    }
+    reqString(v.decisionRationale, 'v2 state.decisionRationale');
+    if (!isObj(v.finalPkg)) fail('v2 state.finalPkg must be an object for phase "phase5" and later');
+    if (typeof (v.finalPkg as Record<string, unknown>).conclusion !== 'string') fail('v2 state.finalPkg.conclusion must be a string');
+    validateActionList((v.finalPkg as Record<string, unknown>).actions, 'v2 state.finalPkg.actions', true);
+    if (!['high', 'medium', 'low'].includes((v.finalPkg as Record<string, unknown>).confidence as string)) {
+      fail('v2 state.finalPkg.confidence must be high|medium|low');
+    }
+    if (!Array.isArray(v.dissentItems)) fail('v2 state.dissentItems must be an array for phase "phase5" and later');
+    (v.dissentItems as unknown[]).forEach((d, i) => {
+      validateDissent(d, `v2 state.dissentItems[${i}]`);
+      if (!directionIds.has((d as Record<string, unknown>).direction_id as string)) fail(`v2 state.dissentItems[${i}].direction_id must be a known direction`);
+    });
+    if (!Array.isArray(v.mergedIds) || v.mergedIds.some((m) => typeof m !== 'string' || !proposalIds.has(m))) {
+      fail('v2 state.mergedIds must be known proposal ids');
+    }
+    if (!isObj(v.snapshot)) fail('v2 state.snapshot must be an object for phase "phase5" and later');
+    const snap = v.snapshot as Record<string, unknown>;
+    if (typeof snap.version !== 'number' || !Number.isInteger(snap.version) || (snap.version as number) < 1) {
+      fail('v2 state.snapshot.version must be an integer >= 1');
+    }
+    if (snap.selected_direction_id !== v.selectedDirectionId) fail('v2 state.snapshot.selected_direction_id must equal selectedDirectionId');
+    if (typeof snap.conclusion !== 'string') fail('v2 state.snapshot.conclusion must be a string');
+    validateActionList(snap.action_items, 'v2 state.snapshot.action_items', true);
+    if (!isObj(snap.key_constraints) || typeof (snap.key_constraints as Record<string, unknown>).goal !== 'string' ||
+        !Array.isArray((snap.key_constraints as Record<string, unknown>).constraints) ||
+        !Array.isArray((snap.key_constraints as Record<string, unknown>).numeric_conditions)) {
+      fail('v2 state.snapshot.key_constraints must be { goal: string, constraints: string[], numeric_conditions: string[] }');
+    }
+    validateRiskList(snap.risks, 'v2 state.snapshot.risks');
+    if (!Array.isArray(snap.dissent)) fail('v2 state.snapshot.dissent must be an array');
+    (snap.dissent as unknown[]).forEach((d, i) => validateDissent(d, `v2 state.snapshot.dissent[${i}]`));
+    if (typeof v.material_hash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(v.material_hash)) {
+      fail('v2 state.material_hash must be "sha256:<64 hex>"');
+    }
+    if (typeof v.materialVersion !== 'number' || !Number.isInteger(v.materialVersion) || v.materialVersion < 1 ||
+        v.materialVersion !== snap.version) {
+      fail('v2 state.materialVersion must be an integer >= 1 equal to snapshot.version');
+    }
+  }
+  if (phaseIdx >= 5) {
+    if (typeof v.confirmRound !== 'number' || !Number.isInteger(v.confirmRound) || v.confirmRound < 1) {
+      fail('v2 state.confirmRound must be an integer >= 1');
+    }
+    if (typeof v.revotesUsed !== 'number' || !Number.isInteger(v.revotesUsed) || (v.revotesUsed as number) < 0) {
+      fail('v2 state.revotesUsed must be a non-negative integer');
+    }
+    if ((v.revotesUsed as number) > c2.confirm_revote_max) {
+      fail('v2 state.revotesUsed must not exceed consensus_v2.confirm_revote_max');
+    }
+    if (typeof v.finalA !== 'number' || !Number.isInteger(v.finalA) || v.finalA < 0) {
+      fail('v2 state.finalA must be a non-negative integer');
+    }
+    if (typeof v.respondents !== 'number' || !Number.isInteger(v.respondents) || v.respondents < 1) {
+      fail('v2 state.respondents must be an integer >= 1');
+    }
+    if (!Array.isArray(v.accepts) || v.accepts.some((a) => typeof a !== 'string' || !frozenE.includes(a))) {
+      fail('v2 state.accepts must be frozen voters');
+    }
+    if ((v.accepts as string[]).length !== v.finalA) fail('v2 state.finalA must equal accepts.length');
+    if ((v.accepts as string[]).length > (v.respondents as number)) fail('v2 state.accepts must not exceed respondents');
+    if ((v.respondents as number) > frozenE.length) fail('v2 state.respondents must not exceed frozenE.length');
+    if (!['unanimous', 'supermajority', 'plurality_decider'].includes(v.level as string)) {
+      fail('v2 state.level must be unanimous|supermajority|plurality_decider (a null level never reaches final_validation)');
+    }
+    if (!('authorized' in (v as Record<string, unknown>)) ||
+        !(['authorize', 'refuse', 'undecidable', null].includes(v.authorized as string | null))) {
+      fail('v2 state.authorized must be present as authorize|refuse|undecidable|null for phase "phase6"');
+    }
+  }
+  return v as unknown as V2CheckpointState;
+}
+
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
 export function validateCheckpoint(v: unknown): Checkpoint {
   if (!isObj(v)) fail('top level must be an object');
   if (v.schema_version !== 1) fail(`unsupported schema_version ${JSON.stringify(v.schema_version)} (this build supports 1)`);
-  const cp: Checkpoint = {
-    schema_version: 1,
+  if (v.protocol !== 'v1' && v.protocol !== 'v2') fail('protocol must be "v1" or "v2"');
+  const protocol = v.protocol;
+  // Shared envelope (both protocols). State is validated per protocol
+  // below — a corrupt checkpoints.json must fail the startup gate,
+  // not only fail when someone tries to resume it (v1 P2-1 lesson).
+  const base = {
+    schema_version: 1 as const,
     job_id: reqString(v.job_id, 'job_id'),
-    protocol: v.protocol === 'v1' || v.protocol === 'v2' ? v.protocol : fail('protocol must be "v1" or "v2"'),
     phase: reqString(v.phase, 'phase'),
     state: v.state,
     calls_made: reqInt(v.calls_made, 'calls_made', 0),
     topic: reqString(v.topic, 'topic'),
-    max_rounds: reqInt(v.max_rounds, 'max_rounds', 1),
-    roles: (() => {
-      if (!isObj(v.roles)) fail('roles must be an object');
-      if (!Array.isArray(v.roles.deliberators) || v.roles.deliberators.some((d) => typeof d !== 'string')) fail('roles.deliberators must be string[]');
-      return {
-        deliberators: v.roles.deliberators as string[],
-        decider: reqString(v.roles.decider, 'roles.decider'),
-        summarizer: reqString(v.roles.summarizer, 'roles.summarizer'),
-        verifier: reqString(v.roles.verifier, 'roles.verifier'),
-      };
-    })(),
-    frozen_roster: validateFrozenRoster(v.frozen_roster),
+    frozen_roster: validateFrozenRoster(v.frozen_roster, protocol),
     updated_at: reqString(v.updated_at, 'updated_at'),
   };
-  // P2-1: a v1 checkpoint's state is validated here, not only at
-  // resume time — otherwise a corrupt checkpoints.json passes the
-  // startup gate and only fails when someone tries to resume it,
-  // contradicting the "corrupt checkpoint fails startup" promise.
-  // (v2 state shapes are slice 2's job; the envelope above still
-  // applies to them.)
-  if (cp.protocol === 'v1') validateV1CheckpointState(cp.state, cp.phase, cp.max_rounds);
-  if (v.pending !== undefined) cp.pending = validatePending(v.pending);
-  if (v.audit_digest !== undefined) {
-    if (!isObj(v.audit_digest) || typeof v.audit_digest.count !== 'number' || typeof v.audit_digest.tail !== 'string') {
-      fail('audit_digest must be { count: number, tail: string }');
-    }
-    cp.audit_digest = v.audit_digest as { count: number; tail: string };
+  if (!isObj(v.roles)) fail('roles must be an object');
+  if (!Array.isArray(v.roles.deliberators) || v.roles.deliberators.some((d) => typeof d !== 'string')) fail('roles.deliberators must be string[]');
+  const decider = reqString(v.roles.decider, 'roles.decider');
+  const pending = v.pending !== undefined ? validatePending(v.pending) : undefined;
+  const runtime_metadata = v.runtime_metadata !== undefined
+    ? (Array.isArray(v.runtime_metadata) ? v.runtime_metadata as EffortDiagnostic[] : fail('runtime_metadata must be an array'))
+    : undefined;
+
+  if (protocol === 'v1') {
+    validateV1CheckpointState(v.state, base.phase, reqInt(v.max_rounds, 'max_rounds', 1));
+    return {
+      ...base,
+      protocol: 'v1',
+      max_rounds: v.max_rounds as number,
+      roles: {
+        deliberators: v.roles.deliberators as string[],
+        decider,
+        summarizer: reqString(v.roles.summarizer, 'roles.summarizer'),
+        verifier: reqString(v.roles.verifier, 'roles.verifier'),
+      },
+      pending,
+      audit_digest: v.audit_digest !== undefined
+        ? (isObj(v.audit_digest) && typeof v.audit_digest.count === 'number' && typeof v.audit_digest.tail === 'string'
+          ? v.audit_digest as { count: number; tail: string }
+          : fail('audit_digest must be { count: number, tail: string }'))
+        : undefined,
+      runtime_metadata,
+    };
   }
-  if (v.runtime_metadata !== undefined) {
-    if (!Array.isArray(v.runtime_metadata)) fail('runtime_metadata must be an array');
-    cp.runtime_metadata = v.runtime_metadata as EffortDiagnostic[];
+
+  // v2: state shape + mandatory audit prefix digest.
+  validateV2CheckpointState(v.state, base.phase);
+  // Slice 2 consumes boundary checkpoints only: a v2 checkpoint
+  // carrying pending (graceful-pause output, slice 3's scope) must not
+  // be silently resumed as a boundary checkpoint — its settled
+  // in-phase outputs would be dropped and the phase fully re-run.
+  // Refuse now; slice 3 lifts this once pending consumption lands.
+  if (pending !== undefined) fail('v2 pending is not consumable by this build (graceful-pause resume arrives in slice 3)');
+  if (!isObj(v.audit_digest)) fail('v2 audit_digest is required');
+  if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {
+    fail('v2 audit_digest.count must be a non-negative integer');
   }
-  return cp;
+  if (typeof v.audit_digest.tail !== 'string' || !/^[0-9a-f]{64}$/.test(v.audit_digest.tail)) {
+    fail('v2 audit_digest.tail must be a 64-hex hash (the prefix chain head)');
+  }
+  return {
+    ...base,
+    protocol: 'v2',
+    roles: {
+      deliberators: v.roles.deliberators as string[],
+      decider,
+      summarizer: v.roles.summarizer !== undefined ? reqString(v.roles.summarizer, 'roles.summarizer') : undefined,
+      verifier: v.roles.verifier !== undefined ? reqString(v.roles.verifier, 'roles.verifier') : undefined,
+    },
+    audit_digest: v.audit_digest as { count: number; tail: string },
+    runtime_metadata,
+  };
 }

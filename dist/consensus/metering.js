@@ -97,7 +97,33 @@ export class TokenBudget {
     get bound() {
         return this.upperBound;
     }
+    /** 断点快照：已结算消费 + 准入上界（在途预留恒为 0：阶段边界无在途调用）。 */
+    snapshot() {
+        return { consumed: this.consumedTotal, bound: this.upperBound };
+    }
+    /**
+     * 从断点恢复。Fail-closed：消费与上界都不得超过 cap（准入本就会拒绝
+     * 上界超 cap 的运行，故超 cap 的快照只能是损坏或伪造）。
+     * 在途预留不恢复——阶段边界上不存在在途调用。
+     */
+    restore(snap) {
+        if (typeof snap.consumed !== 'number' || !Number.isFinite(snap.consumed) || snap.consumed < 0 || snap.consumed > this.cap) {
+            throw new Error(`TokenBudget restore: consumed must be a finite number within [0, ${this.cap}]`);
+        }
+        if (typeof snap.bound !== 'number' || !Number.isFinite(snap.bound) || snap.bound < 0 || snap.bound > this.cap) {
+            throw new Error(`TokenBudget restore: bound must be a finite number within [0, ${this.cap}]`);
+        }
+        this.consumedTotal = snap.consumed;
+        this.upperBound = snap.bound;
+    }
 }
+/** 全部调用类（与 CallBudget caps 的键集一致；断点校验用它拒绝未知类）。 */
+export const CALL_CLASSES = [
+    'phase1', 'phase2', 'tiebreak', 'gray',
+    'advocate', 'critic', 'fix4', 'fixReview4', 'substitute',
+    'select', 'authorize', 'riskDisposition',
+    'confirm', 'revise6', 'revise6Review',
+];
 /** §7.3 逻辑调用计数硬上限（R-13：各类独立计数器）。 */
 export class CallBudget {
     caps;
@@ -120,6 +146,24 @@ export class CallBudget {
         for (const v of this.counts.values())
             t += v;
         return t;
+    }
+    /** 断点快照：每类已用计数（纯数据，可 JSON 落盘）。 */
+    snapshot() {
+        return Object.fromEntries(this.counts);
+    }
+    /**
+     * 从断点恢复计数。Fail-closed：未知类、非整数、负数、超上限一律拒绝——
+     * 恢复的预算若被低估，续跑会超发调用；若被高估，续跑会被误拒。
+     */
+    restore(counts) {
+        for (const [cls, n] of Object.entries(counts)) {
+            if (!(cls in this.caps))
+                throw new Error(`CallBudget restore: unknown call class "${cls}"`);
+            if (!Number.isInteger(n) || n < 0 || n > this.caps[cls]) {
+                throw new Error(`CallBudget restore: count for "${cls}" must be an integer within [0, ${this.caps[cls]}]`);
+            }
+            this.counts.set(cls, n);
+        }
     }
 }
 /**

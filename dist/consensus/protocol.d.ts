@@ -14,6 +14,7 @@ import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { type ConsensusActionItem, type ConsensusResultV2, type RiskDecisionInput, type RiskRecord, type ValidBallot } from './types.js';
 import { EmbeddingProvider } from './embedding.js';
+import { type Checkpoint } from '../deliberation/checkpoint.js';
 export interface ConsensusOptions {
     onEvent?: (event: string) => void;
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
@@ -21,6 +22,18 @@ export interface ConsensusOptions {
     runId?: string;
     /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */
     scheduler?: QuotaScheduler;
+    /**
+     * Checkpoint resume (item 4 slice 2; mirrors the v1 contract).
+     * resumeFrom carries the run's identity: topic, frozen roster and
+     * frozen protocol parameters come from it, never from fresh config.
+     * checkpointJobId + onCheckpoint enable boundary checkpoint emission
+     * (sync sink; a sink failure fails the run, same fail-stop as v1).
+     * Boundary resume only in slice 2: a v2 checkpoint carrying pending
+     * (graceful-pause output) is refused by validation until slice 3.
+     */
+    resumeFrom?: Checkpoint;
+    checkpointJobId?: string;
+    onCheckpoint?: (cp: Checkpoint) => void;
     /** risk_accept_authority=user：由 host 收集当前草案的用户书面批准。缺省保持 open。 */
     requestRiskDecisions?: (request: {
         topic: string;

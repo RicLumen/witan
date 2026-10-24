@@ -83,7 +83,23 @@ export declare class TokenBudget {
     get consumed(): number;
     get inFlight(): number;
     get bound(): number;
+    /** 断点快照：已结算消费 + 准入上界（在途预留恒为 0：阶段边界无在途调用）。 */
+    snapshot(): {
+        consumed: number;
+        bound: number;
+    };
+    /**
+     * 从断点恢复。Fail-closed：消费与上界都不得超过 cap（准入本就会拒绝
+     * 上界超 cap 的运行，故超 cap 的快照只能是损坏或伪造）。
+     * 在途预留不恢复——阶段边界上不存在在途调用。
+     */
+    restore(snap: {
+        consumed: number;
+        bound: number;
+    }): void;
 }
+/** 全部调用类（与 CallBudget caps 的键集一致；断点校验用它拒绝未知类）。 */
+export declare const CALL_CLASSES: readonly CallClass[];
 /** §7.3 逻辑调用计数硬上限（R-13：各类独立计数器）。 */
 export declare class CallBudget {
     private readonly caps;
@@ -92,6 +108,13 @@ export declare class CallBudget {
     consume(cls: CallClass): void;
     count(cls: CallClass): number;
     get total(): number;
+    /** 断点快照：每类已用计数（纯数据，可 JSON 落盘）。 */
+    snapshot(): Record<string, number>;
+    /**
+     * 从断点恢复计数。Fail-closed：未知类、非整数、负数、超上限一律拒绝——
+     * 恢复的预算若被低估，续跑会超发调用；若被高估，续跑会被误拒。
+     */
+    restore(counts: Record<string, number>): void;
 }
 /** 每次实际尝试的 usage 记录（R-01 可观测）。 */
 export interface AttemptUsage {

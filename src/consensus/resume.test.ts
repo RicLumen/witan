@@ -1,0 +1,438 @@
+/**
+ * 切片 2：v2 阶段边界续跑（deliberateV2 resumeFrom）。
+ *
+ * 剧本复用 src/consensus.test.ts 的 3 人 e2e（alice/bob/carol，
+ * decider=carol，K_select=1，M=1 host 组装，全员 accept → unanimous）：
+ * 先跑一局 golden 捕获 phase1..phase6 全部断点（JSON 往返冻结，
+ * 模拟真实 FileCheckpointStore 路径），再从每个边界续跑。
+ *
+ * 断言分层：
+ * - 续跑结果与 golden 结果的关键字段一致（material_hash、行动项）；
+ * - 续跑后首次发出的断点 state 与 golden 同阶段断点 state 逐字节一致
+ *   （已完成阶段不重跑；仅排除信封的 audit_digest/updated_at，
+ *   审计事件含时间戳，tail 本就不可比）；
+ * - 审计链跨崩溃连续：首个新事件 seq=前缀 count+1、prev=前缀 tail；
+ * - 凭据边界：缺失参与者 / 失效 api_key 在任何调用前拒绝；
+ * - 冻结配置：续跑创建 provider 时拿到的是冻结值；
+ * - 共享账本：续跑只给新增调用记账，冻结组不变、改后组零记账。
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import { deliberateV2, type ConsensusOptions } from './protocol.js';
+import { MockProvider } from '../providers/mock.js';
+import type { ChatMessage } from '../providers/types.js';
+import type { WitanConfig } from '../config/types.js';
+import type { ParticipantConfig } from '../config/types.js';
+import type { AIProvider } from '../providers/types.js';
+import type { Checkpoint } from '../deliberation/checkpoint.js';
+import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
+import type { QuotaSnapshot } from '../persistence/stores.js';
+
+const TOPIC = '如何降低系统 P99 延迟？';
+
+const json = (v: unknown) => '```json\n' + JSON.stringify(v) + '\n```';
+
+const proposalJson = (summaryTag: string, direction: string, riskText: string) =>
+  json({
+    direction,
+    proposal: `${direction}的详细方案正文。`,
+    goal: '降低系统 P99 延迟',
+    constraints: ['不丢失数据'],
+    key_actions: ['部署', '验证'],
+    numeric_conditions: ['TTL=60s'],
+    applies_when: '读多写少',
+    not_applies_when: '强一致场景',
+    confidence: 'high',
+    key_risks: [{ text: riskText, severity: 'major' }],
+    summary: `${summaryTag} ${direction}摘要。`,
+  });
+
+function scripted(handlers: Record<string, (msgs: ChatMessage[]) => string>) {
+  return (_callIndex: number, messages: ChatMessage[]) => {
+    const text = messages.map((m) => m.content).join('\n');
+    for (const [marker, fn] of Object.entries(handlers)) {
+      if (text.includes(marker)) return fn(messages);
+    }
+    throw new Error(`no scripted reply for prompt: ${text.slice(0, 160)}`);
+  };
+}
+
+function ballotReply(ownTag: string, firstTag: string, secondTag: string) {
+  return scripted({
+    '[witan-v2:phase-2-ballot]': (messages) => {
+      const text = messages.map((m) => m.content).join('\n');
+      const labelOf = (tag: string): string => {
+        const parts = text.split(/--- 方案 (\S+) ---/);
+        for (let i = 1; i + 1 < parts.length; i += 2) {
+          if (parts[i + 1].includes(tag)) return parts[i];
+        }
+        throw new Error(`label not found for ${tag}`);
+      };
+      const first = labelOf(firstTag);
+      const second = labelOf(secondTag);
+      const own = labelOf(ownTag);
+      if (first === own || second === own) throw new Error('mock voted for self');
+      return json({
+        ranked: [first, second],
+        scores: { [first]: 9, [second]: 7 },
+        reasons: { [first]: '最符合目标', [second]: '备选可行' },
+        reason: '按目标匹配度排序',
+      });
+    },
+  });
+}
+
+const advocateReply = (riskId: string) =>
+  scripted({
+    '[witan-v2:phase-4-advocate]': () =>
+      json({
+        direction: '缓存优先方案',
+        action_items: [
+          { id: 'a-01', text: '网关部署本地缓存', owner: 'executor', risk_refs: [] },
+          { id: 'a-02', text: '配置 TTL 60s 与穿透保护', owner: 'executor', risk_refs: [riskId] },
+        ],
+        risk_handling: [{ risk_id: riskId, handling: '布隆过滤器拦截非法 key', linked_actions: ['a-02'] }],
+        residual_risks: [],
+      }),
+  });
+
+const criticPassReply = () =>
+  scripted({
+    '[witan-v2:phase-4-critic]': () =>
+      json({ blocking_unresolved: [], new_risks: [], verdict: 'pass' }),
+  });
+
+const confirmAcceptReply = () =>
+  scripted({
+    '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [] }),
+  });
+
+function combine(...fns: ((i: number, m: ChatMessage[]) => string)[]) {
+  return (i: number, m: ChatMessage[]) => {
+    for (const fn of fns) {
+      try {
+        return fn(i, m);
+      } catch {
+        // 不是这个 handler 的标记，试下一个
+      }
+    }
+    throw new Error('no scripted reply matched');
+  };
+}
+
+function e2eConfig(): WitanConfig {
+  return {
+    version: 1,
+    participants: {
+      alice: { transport: 'mock' },
+      bob: { transport: 'mock' },
+      carol: { transport: 'mock' },
+    },
+    roles: {
+      deliberators: ['alice', 'bob', 'carol'],
+      decider: 'carol',
+      summarizer: 'carol',
+      verifier: 'bob',
+    },
+    consensus_v2: { K_select: 1, confirm_window_ms: 5000 },
+  };
+}
+
+const phase1: Record<string, string> = {
+  alice: proposalJson('SUMMARY-A', '缓存优先方案', '缓存穿透导致 DB 过载'),
+  bob: proposalJson('SUMMARY-B', '队列削峰方案', '队列堆积延迟增高'),
+  carol: proposalJson('SUMMARY-C', '限流降级方案', '限流阈值误伤正常流量'),
+};
+
+function makeMocks(): Record<string, MockProvider> {
+  return {
+    alice: new MockProvider('alice', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => phase1.alice }),
+        ballotReply('SUMMARY-A', 'SUMMARY-B', 'SUMMARY-C'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmAcceptReply()
+      ),
+    }),
+    bob: new MockProvider('bob', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => phase1.bob }),
+        ballotReply('SUMMARY-B', 'SUMMARY-A', 'SUMMARY-C'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmAcceptReply()
+      ),
+    }),
+    carol: new MockProvider('carol', {
+      replies: combine(
+        scripted({ '[witan-v2:phase-1-proposal]': () => phase1.carol }),
+        ballotReply('SUMMARY-C', 'SUMMARY-A', 'SUMMARY-B'),
+        advocateReply('r-p-01-1'),
+        criticPassReply(),
+        confirmAcceptReply()
+      ),
+    }),
+  };
+}
+
+/** JSON 往返：模拟真实 FileCheckpointStore 的序列化路径。 */
+const roundTrip = (cp: Checkpoint): Checkpoint => JSON.parse(JSON.stringify(cp)) as Checkpoint;
+
+describe('v2 阶段边界续跑', () => {
+  const goldenCps = new Map<string, Checkpoint>();
+  let goldenResult: Awaited<ReturnType<typeof deliberateV2>>;
+
+  beforeAll(async () => {
+    const mocks = makeMocks();
+    const opts: ConsensusOptions = {
+      createProvider: (id) => mocks[id],
+      checkpointJobId: 'golden',
+      onCheckpoint: (cp) => { goldenCps.set(cp.phase, roundTrip(cp)); },
+    };
+    goldenResult = await deliberateV2(TOPIC, e2eConfig(), opts);
+    expect(goldenResult.status).toBe('completed');
+  }, 120000);
+
+  it('golden 局：6 个阶段断点齐全，unanimous', () => {
+    expect([...goldenCps.keys()]).toEqual(['phase1', 'phase2', 'phase3', 'phase4', 'phase5', 'phase6']);
+    if (goldenResult.status !== 'completed') throw new Error('Expected completed golden result');
+    expect(goldenResult.consensus_level).toBe('unanimous');
+    expect(goldenResult.action_items).toHaveLength(2);
+    expect(goldenResult.stop_reason).toBe('confirmed');
+    expect(goldenResult.confirmation?.A).toBe(3);
+    expect(goldenResult.confirmation?.W_E).toBe(3);
+  });
+
+  it('从 phase1..phase5 任一边界续跑：结果与 golden 一致', async () => {
+    if (goldenResult.status !== 'completed') throw new Error('Expected completed golden result');
+    for (const phase of ['phase1', 'phase2', 'phase3', 'phase4', 'phase5']) {
+      const mocks = makeMocks();
+      const result = await deliberateV2(TOPIC, e2eConfig(), {
+        createProvider: (id) => mocks[id],
+        resumeFrom: goldenCps.get(phase)!,
+        checkpointJobId: 'golden',
+      });
+      expect(result.status).toBe('completed');
+      if (result.status !== 'completed') throw new Error(`Expected completed result resuming from ${phase}`);
+      expect(result.consensus_level).toBe('unanimous');
+      expect(result.action_items).toHaveLength(2);
+      expect(result.stop_reason).toBe('confirmed');
+      expect(result.material_hash).toBe(goldenResult.material_hash);
+      expect(result.action_items).toEqual(goldenResult.action_items);
+    }
+  }, 180000);
+
+  it('续跑后首次断点 state 与 golden 同阶段断点逐字节一致', async () => {
+    // 续跑自 phaseK → 首次发出的是 phaseK+1 断点；其 state 必须与
+    // golden 的同阶段 state 完全一致（已完成阶段不重跑、不重算）。
+    const pairs: [string, string][] = [
+      ['phase1', 'phase2'], ['phase2', 'phase3'], ['phase3', 'phase4'],
+      ['phase4', 'phase5'], ['phase5', 'phase6'],
+    ];
+    for (const [from, next] of pairs) {
+      const mocks = makeMocks();
+      const emitted: Checkpoint[] = [];
+      await deliberateV2(TOPIC, e2eConfig(), {
+        createProvider: (id) => mocks[id],
+        resumeFrom: goldenCps.get(from)!,
+        checkpointJobId: 'golden',
+        onCheckpoint: (cp) => { emitted.push(roundTrip(cp)); },
+      });
+      const resumedNext = emitted.find((c) => c.phase === next);
+      expect(resumedNext).toBeDefined();
+      const goldenNext = goldenCps.get(next)!;
+      expect(resumedNext!.state).toEqual(goldenNext.state);
+      expect(resumedNext!.calls_made).toBe(goldenNext.calls_made);
+      expect(resumedNext!.frozen_roster).toEqual(goldenNext.frozen_roster);
+      expect(resumedNext!.topic).toBe(goldenNext.topic);
+      expect(resumedNext!.roles).toEqual(goldenNext.roles);
+    }
+  }, 180000);
+
+  it('从 phase6 续跑：零新增调用，仅拼装终态', async () => {
+    if (goldenResult.status !== 'completed') throw new Error('Expected completed golden result');
+    const mocks = makeMocks();
+    const phase6 = goldenCps.get('phase6')!;
+    const result = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: phase6,
+      checkpointJobId: 'golden',
+    });
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed') throw new Error('Expected completed result');
+    expect(result.material_hash).toBe(goldenResult.material_hash);
+    expect(result.action_items).toEqual(goldenResult.action_items);
+    // 拼装 tail 只写 terminal 一条审计事件，且链从前缀续上。
+    expect(result.audit.events).toHaveLength(1);
+    const ev = result.audit.events[0];
+    expect(ev.kind).toBe('terminal');
+    expect(ev.seq).toBe(phase6.audit_digest!.count + 1);
+    expect(ev.prev).toBe(phase6.audit_digest!.tail);
+    expect(result.audit.chain_head).toBe(ev.hash);
+  }, 60000);
+
+  it('审计链跨崩溃连续（phase3 与 phase5 续跑）', async () => {
+    for (const from of ['phase3', 'phase5']) {
+      const mocks = makeMocks();
+      const prefix = goldenCps.get(from)!;
+      const result = await deliberateV2(TOPIC, e2eConfig(), {
+        createProvider: (id) => mocks[id],
+        resumeFrom: prefix,
+        checkpointJobId: 'golden',
+      });
+      expect(result.status).toBe('completed');
+      if (result.status !== 'completed') throw new Error('Expected completed result');
+      const events = result.audit.events;
+      expect(events.length).toBeGreaterThan(0);
+      expect(events[0].seq).toBe(prefix.audit_digest!.count + 1);
+      expect(events[0].prev).toBe(prefix.audit_digest!.tail);
+      for (let i = 1; i < events.length; i++) {
+        expect(events[i].seq).toBe(events[i - 1].seq + 1);
+        expect(events[i].prev).toBe(events[i - 1].hash);
+      }
+      expect(result.audit.chain_head).toBe(events[events.length - 1].hash);
+    }
+  }, 120000);
+
+  it('digest 缺失 / 损坏拒绝续跑', async () => {
+    const base = goldenCps.get('phase3')!;
+    const noDigest = { ...base } as unknown as Record<string, unknown>;
+    delete noDigest.audit_digest;
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => makeMocks()[id],
+      resumeFrom: noDigest as unknown as Checkpoint,
+      checkpointJobId: 'golden',
+    })).rejects.toThrow(/audit_digest/);
+    const badTail = {
+      ...base,
+      audit_digest: { count: base.audit_digest!.count, tail: 'zz' },
+    } as unknown as Checkpoint;
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => makeMocks()[id],
+      resumeFrom: badTail,
+      checkpointJobId: 'golden',
+    })).rejects.toThrow(/64-hex/);
+    const negCount = {
+      ...base,
+      audit_digest: { count: -1, tail: base.audit_digest!.tail },
+    } as unknown as Checkpoint;
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => makeMocks()[id],
+      resumeFrom: negCount,
+      checkpointJobId: 'golden',
+    })).rejects.toThrow(/non-negative integer/);
+  }, 60000);
+
+  it('凭据边界：参与者被删，任何调用前拒绝', async () => {
+    const mocks = makeMocks();
+    const config = e2eConfig();
+    delete (config.participants as Record<string, unknown>).bob;
+    // v2 外层 catch 把续跑拒绝转成 blocked 结果（v1 是 throw）；
+    // 拒绝本身仍发生在任何调用之前，结论里带原文。
+    const result = await deliberateV2(TOPIC, config, {
+      createProvider: (id) => mocks[id],
+      resumeFrom: goldenCps.get('phase3')!,
+      checkpointJobId: 'golden',
+    });
+    expect(result.status).toBe('blocked');
+    expect(result.conclusion).toMatch(/no longer configured/);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('凭据边界：api_key 被清空，任何调用前拒绝', async () => {
+    // 含 api_key 的 golden：alice 的 had_credential 为 true。
+    const keyMocks = makeMocks();
+    const keyConfig = e2eConfig();
+    keyConfig.participants.alice = { transport: 'mock', api_key: 'key-1' };
+    let keyCp: Checkpoint | undefined;
+    await deliberateV2(TOPIC, keyConfig, {
+      createProvider: (id) => keyMocks[id],
+      checkpointJobId: 'key-golden',
+      onCheckpoint: (cp) => { if (cp.phase === 'phase3') keyCp = roundTrip(cp); },
+    });
+    expect(keyCp).toBeDefined();
+    const mocks = makeMocks();
+    const resumedConfig = e2eConfig();
+    resumedConfig.participants.alice = { transport: 'mock', api_key: '' };
+    const result = await deliberateV2(TOPIC, resumedConfig, {
+      createProvider: (id) => mocks[id],
+      resumeFrom: keyCp!,
+      checkpointJobId: 'key-golden',
+    });
+    expect(result.status).toBe('blocked');
+    expect(result.conclusion).toMatch(/no longer resolves/);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 120000);
+
+  it('冻结配置胜过改后配置（model / quota_group / system_prompt）', async () => {
+    const frozenConfig = e2eConfig();
+    frozenConfig.participants.alice = {
+      transport: 'mock', model: 'frozen-model',
+      quota_group: 'g-old', system_prompt: 'frozen-prompt',
+    };
+    let frozenCp: Checkpoint | undefined;
+    const frozenMocks = makeMocks();
+    await deliberateV2(TOPIC, frozenConfig, {
+      createProvider: (id) => frozenMocks[id],
+      checkpointJobId: 'frozen-golden',
+      onCheckpoint: (cp) => { if (cp.phase === 'phase3') frozenCp = roundTrip(cp); },
+    });
+    expect(frozenCp).toBeDefined();
+    const changedConfig = e2eConfig();
+    changedConfig.participants.alice = {
+      transport: 'mock', model: 'changed-model',
+      quota_group: 'g-new', system_prompt: 'changed-prompt',
+    };
+    const mocks = makeMocks();
+    const seenCfg: Record<string, ParticipantConfig> = {};
+    const capturing = ((id: string, cfg: ParticipantConfig): AIProvider => {
+      seenCfg[id] = cfg;
+      return mocks[id];
+    }) as ConsensusOptions['createProvider'];
+    const result = await deliberateV2(TOPIC, changedConfig, {
+      createProvider: capturing,
+      resumeFrom: frozenCp!,
+      checkpointJobId: 'frozen-golden',
+    });
+    expect(seenCfg.alice.model).toBe('frozen-model');
+    expect(seenCfg.alice.quota_group).toBe('g-old');
+    expect(seenCfg.alice.system_prompt).toBe('frozen-prompt');
+    expect(result.status).toBe('completed');
+  }, 120000);
+
+  it('共享账本：续跑只给新增调用记账，冻结组不变、改后组零记账', async () => {
+    const saved: QuotaSnapshot[] = [];
+    const ledger = new QuotaLedger({
+      persistence: { load: () => undefined, save: (s) => { saved.push(s); } },
+    });
+    const groupConfig = e2eConfig();
+    groupConfig.participants.alice = { transport: 'mock', quota_group: 'g-old' };
+    const goldenMocks = makeMocks();
+    let groupCp: Checkpoint | undefined;
+    await deliberateV2(TOPIC, groupConfig, {
+      createProvider: (id) => goldenMocks[id],
+      checkpointJobId: 'ledger-golden',
+      scheduler: new QuotaScheduler(200, ledger),
+      onCheckpoint: (cp) => { if (cp.phase === 'phase3') groupCp = roundTrip(cp); },
+    });
+    expect(groupCp).toBeDefined();
+    const goldenG = saved[saved.length - 1].day_counts['group:g-old']?.count ?? 0;
+    expect(goldenG).toBeGreaterThan(0);
+
+    const changedConfig = e2eConfig();
+    changedConfig.participants.alice = { transport: 'mock', quota_group: 'g-new' };
+    const mocks = makeMocks();
+    await deliberateV2(TOPIC, changedConfig, {
+      createProvider: (id) => mocks[id],
+      resumeFrom: groupCp!,
+      checkpointJobId: 'ledger-golden',
+      scheduler: new QuotaScheduler(200, ledger, { initialCallsMade: groupCp!.calls_made }),
+    });
+    const final = saved[saved.length - 1];
+    // 新增记账 = 续跑局 alice 的实际调用数（phase4+5+6 的 alice 调用），
+    // 不含已恢复阶段的调用；改后组 g-new 全程零记账。
+    expect(final.day_counts['group:g-old']?.count).toBe(goldenG + mocks.alice.calls.length);
+    expect(final.day_counts['group:g-new']).toBeUndefined();
+  }, 120000);
+});

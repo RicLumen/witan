@@ -15,7 +15,10 @@
  */
 import type { ParticipantConfig } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
-import type { RoundResult, StageStatus, VerificationResult } from './output.js';
+import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
+import type { RankedCandidate } from '../consensus/host.js';
+import type { AttemptUsage } from '../consensus/metering.js';
+import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
 export interface FrozenParticipant {
     id: string;
     transport: string;
@@ -37,9 +40,15 @@ export interface FrozenParticipant {
 export interface FrozenRoster {
     deliberators: string[];
     decider: string;
-    summarizer: string;
-    summarizerFallback: boolean;
-    verifier: string | null;
+    /**
+     * v1-only roles: v2 has no summarizer/verifier seats, so v2 rosters
+     * omit them. v1 validation still requires all three (see
+     * validateFrozenRoster); v1 engine code narrows via the CheckpointV1
+     * union member, not via this shared shape.
+     */
+    summarizer?: string;
+    summarizerFallback?: boolean;
+    verifier?: string | null;
     degraded: {
         id: string;
         reason?: string;
@@ -88,22 +97,134 @@ export interface V1CheckpointState {
     }[];
     startedAt: string;
 }
-export interface Checkpoint {
+/** v2 direction in checkpoint (serialized) form: authorSet is a string[] on disk, a Set in memory. */
+export interface V2DirectionSnapshot {
+    direction_id: string;
+    members: string[];
+    representative: string;
+    merged_from: string[];
+    co_authors: string[];
+    authorSet: string[];
+    top1: number;
+    score: number;
+}
+/** v2 refined-direction product (one entry of the refined map). */
+export interface V2RefinedSnapshot {
+    actions: ConsensusActionItem[];
+    conclusion: string;
+    peerReview: 'ok' | 'failed' | 'skipped_unavailable';
+}
+/**
+ * v2 engine state at a completed phase boundary (item 4 slice 2; this
+ * closes the spec's "v2 断点 state 的精确字段集" open item).
+ *
+ * Cumulative by phase: every checkpoint carries the base fields plus
+ * all products of completed phases. Phase products are OPTIONAL in the
+ * type (absent = phase not completed yet); validateV2CheckpointState
+ * enforces the per-phase required set, so a checkpoint can never claim
+ * a phase without its products.
+ *
+ * Deliberately NOT stored: evidenceTable (recomputable from
+ * candidateCatalog + validBallots + proposals + risks), filteredTop1Pre
+ * and selectionRiskScope (phase-5-internal only), audit EVENTS
+ * (prefix digest only, see audit_digest), and providers (rebuilt from
+ * frozen_roster + fresh credentials).
+ */
+export interface V2CheckpointState {
+    startedAt: string;
+    runId: string;
+    /** Admission summary; never null on a checkpoint (admission precedes phase 1). */
+    admission: {
+        upper: number;
+        nominal: number;
+    };
+    /**
+     * Completed phases in order. The wire type admits the full Ctx
+     * status union (the engine's live array has it); the validator
+     * restricts checkpoint phases[] to ok|partial — a failed phase ends
+     * the run and never checkpoints.
+     */
+    phases: {
+        phase: string;
+        status: 'ok' | 'partial' | 'failed' | 'skipped';
+        detail?: string;
+    }[];
+    parseErrors: string[];
+    degraded: {
+        id: string;
+        reason?: string;
+        detail?: string;
+    }[];
+    /** Frozen voter set E (proposal authors in proposal order). */
+    frozenE: string[];
+    /** Frozen resolved consensus parameters (protocol behavior must not drift across resume). */
+    consensus_v2: Required<ConsensusV2Config>;
+    /** CallBudget counts per class (logical calls; the v2 result's callsMade). */
+    calls: Record<string, number>;
+    /** TokenBudget snapshot (consumed + admission bound). */
+    tokens: {
+        consumed: number;
+        bound: number;
+    };
+    usage: AttemptUsage[];
+    risks: RiskRecord[];
+    pendingRisks: RiskRecord[];
+    finalGaps: InformationGap[];
+    finalGapsBlock: boolean;
+    proposals?: ProposalEnvelope[];
+    validBallots?: ValidBallot[];
+    ranked?: RankedCandidate[];
+    selected?: RankedCandidate[];
+    K_eff?: number;
+    directions?: V2DirectionSnapshot[];
+    candidateCatalog?: V2DirectionSnapshot[];
+    dirIndex?: [string, string][];
+    grayPairsUsed?: number;
+    refined?: [string, V2RefinedSnapshot][];
+    directionBlocked?: string[];
+    /** Viable direction ids, in directions order (resolved via candidateCatalog on restore). */
+    viable?: string[];
+    selectedDirectionId?: string;
+    decisionRationale?: string;
+    finalPkg?: {
+        conclusion: string;
+        actions: ConsensusActionItem[];
+        confidence: 'high' | 'medium' | 'low';
+    };
+    dissentItems?: ConsensusDissent[];
+    mergedIds?: string[];
+    snapshot?: FinalPackageSnapshot;
+    material_hash?: string;
+    materialVersion?: number;
+    confirmRound?: number;
+    revotesUsed?: number;
+    finalA?: number;
+    respondents?: number;
+    accepts?: string[];
+    /** Never null on a phase6 checkpoint (a null level ends the run before final_validation). */
+    level?: 'unanimous' | 'supermajority' | 'plurality_decider';
+    /** Present (possibly null) on a phase6 checkpoint: null = level granted without an authorize call. */
+    authorized?: 'authorize' | 'refuse' | 'undecidable' | null;
+}
+interface CheckpointBase {
     schema_version: 1;
     job_id: string;
-    protocol: 'v1' | 'v2';
-    /** Last completed phase boundary: v1 'preflight' | 'round:N' | 'summarize' | 'verify'; v2 a phase name. */
     phase: string;
     state: unknown;
     /** Only on graceful-pause checkpoints; crash checkpoints never carry it (memory-only). */
     pending?: PendingStage;
-    audit_digest?: {
-        count: number;
-        tail: string;
-    };
     /** Scheduler attempt count at checkpoint time; resume seeds from it (report scope). */
     calls_made: number;
     topic: string;
+    frozen_roster: FrozenRoster;
+    runtime_metadata?: EffortDiagnostic[];
+    updated_at: string;
+}
+/** v1 checkpoint: max_rounds + full roles are mandatory. */
+export interface CheckpointV1 extends CheckpointBase {
+    protocol: 'v1';
+    /** Last completed phase boundary: 'preflight' | 'round:N' | 'summarize' | 'verify'. */
+    phase: string;
     max_rounds: number;
     roles: {
         deliberators: string[];
@@ -111,13 +232,45 @@ export interface Checkpoint {
         summarizer: string;
         verifier: string;
     };
-    frozen_roster: FrozenRoster;
-    runtime_metadata?: EffortDiagnostic[];
-    updated_at: string;
+    audit_digest?: {
+        count: number;
+        tail: string;
+    };
 }
+/** v2 checkpoint: no max_rounds (v2 loops are bounded by consensus_v2 params, frozen in state). */
+export interface CheckpointV2 extends CheckpointBase {
+    protocol: 'v2';
+    /** Last completed phase boundary: a phase name ('phase1'..'phase6'). */
+    phase: string;
+    roles: {
+        deliberators: string[];
+        decider: string;
+        summarizer?: string;
+        verifier?: string;
+    };
+    /** v2 REQUIRED: the audit prefix digest (event count + tail hash). The resumed ledger chains from it. */
+    audit_digest: {
+        count: number;
+        tail: string;
+    };
+}
+export type Checkpoint = CheckpointV1 | CheckpointV2;
 /** Project a loader-resolved participant config to its freezable subset. Never copies api_key. */
 export declare function projectFrozenParticipant(id: string, cfg: ParticipantConfig): FrozenParticipant;
 /** Validate the v1 engine state inside a checkpoint (shape + phase consistency). */
 export declare function validateV1CheckpointState(v: unknown, phase: string, maxRounds: number): V1CheckpointState;
+/** v2 phase names in order; a checkpoint phase is one of these (shared with the v2 engine's skip logic). */
+export declare const V2_PHASE_ORDER: string[];
+/**
+ * Call-class universe for v2 checkpoint validation. MUST match
+ * CALL_CLASSES in consensus/metering.ts (a test pins them equal);
+ * kept as a local list here so this module never runtime-imports the
+ * consensus metering module (metering -> scheduler -> stores ->
+ * checkpoint would be an import cycle).
+ */
+export declare const V2_CALL_CLASSES: string[];
+/** Validate the v2 engine state inside a checkpoint (shape + phase consistency + cross-references). */
+export declare function validateV2CheckpointState(v: unknown, phase: string): V2CheckpointState;
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
 export declare function validateCheckpoint(v: unknown): Checkpoint;
+export {};
