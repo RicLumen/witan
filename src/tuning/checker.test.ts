@@ -39,4 +39,25 @@ describe('checker', () => {
     const out = checkTask('anything', { id: 't0', topic: 'x', mustContain: [] });
     expect(out.correct).toBe(false);
   });
+
+  it('correct reasoning that mentions neighbours still passes (round 1 P1 regression)', () => {
+    // "31 + 32 + 33 = 96" is correct reasoning for "middle is 32";
+    // a bare-token anti-fact on 31/33 would have vetoed it.
+    const out = checkTask('中间数为 32，因为 31 + 32 + 33 = 96。', {
+      id: 'arith-001',
+      topic: 'x',
+      mustContain: ['32'],
+    });
+    expect(out.correct).toBe(true);
+    expect(out.missed).toEqual([]);
+  });
+
+  it('exact value passes even when an approximation is also stated', () => {
+    const out = checkTask('光速是 299792458 米每秒，约 3 亿。', {
+      id: 'fact-003',
+      topic: 'x',
+      mustContain: ['299792458'],
+    });
+    expect(out.correct).toBe(true);
+  });
 });

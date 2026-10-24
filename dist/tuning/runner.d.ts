@@ -9,6 +9,6 @@ export interface TuningRunnerOptions {
     corpusVersion: string;
     witanVersion?: string;
 }
-/** 校验任务集：id 唯一、mustContain 非空；否则 fail-fast。 */
+/** 校验任务集：id 唯一、mustContain 非空且归一化后非空；否则 fail-fast。 */
 export declare function validateTasks(tasks: TuningTask[]): void;
 export declare function runTuningGrid(options: TuningRunnerOptions): Promise<TuningReport>;

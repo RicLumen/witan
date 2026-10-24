@@ -25,7 +25,6 @@ const arithTask: TuningTask = {
   id: 'arith-001',
   topic: '请给出答案并说明理由：三个连续整数之和是 96，中间那个数是多少？',
   mustContain: ['32'],
-  mustNotContain: ['31', '33'],
 };
 
 describe('tuning runner', () => {
@@ -70,7 +69,7 @@ describe('tuning runner', () => {
     const arith = cell.rows.find((r) => r.taskId === 'arith-001')!;
     expect(arith.correct).toBe(false);
     expect(arith.missed).toEqual(['32']);
-    expect(arith.forbiddenHit).toEqual(['31']);
+    expect(arith.forbiddenHit).toEqual([]);
     expect(report.observations.length).toBeGreaterThan(0);
     expect(report.observations.at(-1)).toMatch('另行走兼容性决策');
   }, 60000);
@@ -100,5 +99,28 @@ describe('tuning runner', () => {
         { id: 'x', topic: 't', mustContain: ['b'] },
       ]),
     ).toThrow('duplicate id');
+    expect(() => validateTasks([{ id: 'x', topic: 't', mustContain: ['   '] }])).toThrow('blank keyword');
+    expect(() => validateTasks([{ id: 'x', topic: 't', mustContain: ['a'], mustNotContain: [' '] }])).toThrow('blank keyword');
   });
+
+  it('provider-init failure becomes an honest error row, not fabricated metrics', async () => {
+    const report = await runTuningGrid({
+      tasks: [parisTask],
+      grid: { maxRounds: [1], efforts: [undefined] },
+      baseConfig: baseConfig(),
+      createProvider: () => {
+        throw new Error('no provider here');
+      },
+      corpusVersion: 'test-v1',
+    });
+    const row = report.cells[0].rows[0];
+    expect(row.status).toBe('error');
+    expect(row.correct).toBe(false);
+    expect(row.callsMade).toBe(0);
+    expect(row.parseErrorCount).toBe(0);
+    expect(row.error).toMatch('no provider here');
+    // Error rows carry no parse observation: excluded from the denominator.
+    expect(report.cells[0].parseErrorRate).toBe(0);
+    expect(report.cells[0].blockedRate).toBe(1);
+  }, 60000);
 });

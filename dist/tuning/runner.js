@@ -5,10 +5,10 @@
  * 不中断整网。
  */
 import { deliberate } from '../deliberation/protocol.js';
-import { checkTask } from './checker.js';
+import { checkTask, normalizeText } from './checker.js';
 import { meteredProvider, meteredTokens } from './metering.js';
 import { buildObservations } from './report.js';
-/** 校验任务集：id 唯一、mustContain 非空；否则 fail-fast。 */
+/** 校验任务集：id 唯一、mustContain 非空且归一化后非空；否则 fail-fast。 */
 export function validateTasks(tasks) {
     const seen = new Set();
     const bad = [];
@@ -18,6 +18,11 @@ export function validateTasks(tasks) {
         seen.add(task.id);
         if (task.mustContain.length === 0)
             bad.push(`${task.id} (empty mustContain)`);
+        for (const key of [...task.mustContain, ...(task.mustNotContain ?? [])]) {
+            // 归一化后为空的关键字（如纯空白）会匹配任何文本，必须拦截。
+            if (normalizeText(key) === '')
+                bad.push(`${task.id} (blank keyword)`);
+        }
     }
     if (bad.length)
         throw new Error(`invalid tuning tasks: ${bad.join(', ')}`);
@@ -76,6 +81,9 @@ export async function runTuningGrid(options) {
                 }
                 catch (err) {
                     // 单任务失败不中断整网：记为失败行（accuracy 计 0）。
+                    // callsMade 取 wrapper 观测到的实际 chat 调用数（无结果可取）；
+                    // parseErrorCount 无解析观测，恒为 0 且不计入解析错误率分母；
+                    // 异常本身记在 error 字段，不伪装成观测值。
                     row = {
                         taskId: task.id,
                         correct: false,
@@ -83,26 +91,29 @@ export async function runTuningGrid(options) {
                         missed: [...task.mustContain],
                         forbiddenHit: [],
                         status: 'error',
-                        callsMade: 0,
+                        callsMade: calls.length,
                         estimatedTokens: meteredTokens(calls),
                         wallMs: Date.now() - started,
                         verificationPassed: false,
-                        parseErrorCount: 1,
+                        parseErrorCount: 0,
                         actionItemsEmpty: true,
+                        error: err instanceof Error ? err.message : String(err),
                     };
-                    void err;
                 }
                 rows.push(row);
             }
             const n = rows.length;
             const mean = (xs) => (n === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / n);
+            // 解析错误率只按完成运行计：error 行无解析观测，不进分母。
+            const completed = rows.filter((r) => r.status !== 'error');
+            const parseMean = (xs) => (completed.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / completed.length);
             cells.push({
                 maxRounds,
                 effort,
                 taskCount: n,
                 accuracy: n === 0 ? 0 : rows.filter((r) => r.correct).length / n,
                 verificationPassedRate: mean(rows.map((r) => (r.verificationPassed ? 1 : 0))),
-                parseErrorRate: mean(rows.map((r) => (r.parseErrorCount > 0 ? 1 : 0))),
+                parseErrorRate: parseMean(completed.map((r) => (r.parseErrorCount > 0 ? 1 : 0))),
                 blockedRate: mean(rows.map((r) => (r.status === 'blocked' || r.status === 'error' ? 1 : 0))),
                 actionItemsEmptyRate: mean(rows.map((r) => (r.actionItemsEmpty ? 1 : 0))),
                 meanCallsMade: mean(rows.map((r) => r.callsMade)),

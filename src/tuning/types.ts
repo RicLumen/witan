@@ -33,12 +33,22 @@ export interface TuningTaskRow {
   /** 命中的禁用事实。 */
   forbiddenHit: string[];
   status: string;
+  /**
+   * 调用数：完成行取结果调度器计数；error 行无结果，取 metering
+   * wrapper 观测到的实际 chat 调用数（两者在无重试时一致）。
+   */
   callsMade: number;
   estimatedTokens: number;
   wallMs: number;
   verificationPassed: boolean;
+  /**
+   * 完成运行的解析错误数；error 行无解析观测，恒为 0 且不计入
+   * parseErrorRate 的分母（见 runner 聚合），不伪装成观测值。
+   */
   parseErrorCount: number;
   actionItemsEmpty: boolean;
+  /** 仅 error 行有：运行异常信息。 */
+  error?: string;
 }
 
 /** 单个格点的汇总。 */
