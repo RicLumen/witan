@@ -59,6 +59,7 @@ if (isVersion) {
       process.stdout.write(reply(id, { tools: [
         { name: 'deliberate', inputSchema: { properties, required: ['question'] } },
         { name: 'deliberation_status', inputSchema: { properties: { job_id: {} } } },
+        { name: 'resume_deliberation', inputSchema: { properties: { job_id: {} } } },
         { name: 'create_handoff', inputSchema: { properties: { job_id: {} } } },
         { name: 'add_host_action', inputSchema: { properties: { handoff_id: {}, source_action_id: {}, source: {}, host: {} } } },
         { name: 'report_disposition', inputSchema: { properties: { handoff_id: {} } } },

@@ -228,7 +228,9 @@ describe('shutdown pause (item 4 slice 3)', () => {
   it('flushes pending into the boundary checkpoint and never fails the job', async () => {
     const cp = await captureV1Checkpoint('witan-pause-1');
     const stores = memStores();
-    stores.checkpointStore.save([cp]);
+    // Pin updated_at to an old value so the flush's bump is observable
+    // even when capture and flush land in the same millisecond.
+    stores.checkpointStore.save([{ ...cp, updated_at: '2000-01-01T00:00:00.000Z' }]);
     const manager = new JobManager(v1Config, stores);
     try {
       fakeRunningJob(manager, 'witan-pause-1', {
@@ -245,7 +247,7 @@ describe('shutdown pause (item 4 slice 3)', () => {
         phase: 'round:2',
         responses: { alice: { ok: true, text: 'alice round2' } },
       });
-      expect(stored.updated_at).not.toBe(cp.updated_at);
+      expect(stored.updated_at).not.toBe('2000-01-01T00:00:00.000Z');
     } finally {
       await manager.shutdown();
     }
