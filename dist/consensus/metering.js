@@ -189,7 +189,10 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
         mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
         try {
             const messages = [{ role: 'user', content: prompt }];
-            const text = await abortable(provider.chat(messages, undefined, { signal }), signal);
+            const text = await abortable(provider.chat(messages, undefined, {
+                signal,
+                ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs } } : {}),
+            }), signal);
             usage.outputTokens = estimateTokens(text);
             if (usage.outputTokens > OUTPUT_CAPS[cls]) {
                 mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });

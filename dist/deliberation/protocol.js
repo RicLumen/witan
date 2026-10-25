@@ -180,7 +180,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 effortDiagnostics.push(d);
             }
         };
-        const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireZeroTools: true, onProvider: (provider) => { owned.add(provider); collectEffort(provider); } });
+        const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireRestrictedRead: true, evidenceByParticipant: opts.evidenceByParticipant, onProvider: (provider) => { owned.add(provider); collectEffort(provider); } });
         throwIfAborted(signal);
         opts.onEffortDiagnostics?.(effortDiagnostics);
         degraded = resolved.filter((r) => !r.status.available)
@@ -240,6 +240,11 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     }
     const quotaOf = (id) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
     const call = (participantId, fn) => scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
+    /** Restricted-read docs for one call: supplier result, or undefined (prompts unchanged). */
+    const chatOptions = (id, phase) => {
+        const docs = opts.restrictedReadDocs?.(id, phase);
+        return docs && docs.length > 0 ? { restrictedRead: { docs } } : undefined;
+    };
     function emitCheckpointFor(phase) {
         if (!opts.onCheckpoint || !opts.checkpointJobId)
             return;
@@ -311,7 +316,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             const messages = [{ role: 'user', content: roundPrompt }];
             const sysPrompt = participantPrompt(cfgOf(id)?.system_prompt);
             try {
-                const text = await call(id, () => provider.chat(messages, sysPrompt));
+                const text = await call(id, () => provider.chat(messages, sysPrompt, chatOptions(id, 'deliberate')));
                 recordPending(id, { ok: true, text });
                 return { participant: id, ok: true, text };
             }
@@ -378,7 +383,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         else {
             summaryStatus = 'ok';
             try {
-                const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat([{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }], SUMMARIZER_PROMPT));
+                const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat([{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }], SUMMARIZER_PROMPT, chatOptions(roster.summarizer.id, 'summarize')));
                 setPending({ phase: 'summarize', result: { ok: true, output: summaryText } });
                 summaryMarkdown = summaryText;
                 const rawJson = extractJsonBlock(summaryText);
@@ -450,7 +455,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         }
         else {
             try {
-                const verificationText = await call(roster.verifier.id, () => roster.verifier.provider.chat([{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }], VERIFIER_PROMPT));
+                const verificationText = await call(roster.verifier.id, () => roster.verifier.provider.chat([{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }], VERIFIER_PROMPT, chatOptions(roster.verifier.id, 'verify')));
                 setPending({ phase: 'verify', result: { ok: true, output: verificationText } });
                 const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
                 verification = {
@@ -511,7 +516,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                             corrected_summary: verification?.correctedSummary ?? '',
                             raw_text: verification?.rawText ?? '',
                         } }, null, 2)}`,
-                }], DECIDER_PROMPT));
+                }], DECIDER_PROMPT, chatOptions(roster.decider.id, 'decide')));
             setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
         }
         catch (err) {

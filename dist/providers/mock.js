@@ -2,7 +2,7 @@ export class MockProvider {
     name;
     transport = 'mock';
     model = 'mock';
-    /** 测试替身：无工具能力，v2 zero-tool 准入通过。 */
+    /** 测试替身：无工具能力，受限读证据准入按构造通过。 */
     toolPolicy = 'disabled';
     calls = [];
     behavior;

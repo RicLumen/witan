@@ -1,0 +1,78 @@
+export interface WrapperLayout {
+    /** Host path of the published docs dir (already populated by the publisher). */
+    docsDir: string;
+    /** Host path of the per-call private temp dir (bound to /tmp inside). */
+    tempDir: string;
+    /** Real host $HOME (covered). */
+    homeDir: string;
+    /** Additional host trees to cover (repo, state dir). Must already exist; the caller filters. */
+    coverDirs: string[];
+    /** Host dir containing the CLI binary (re-bound read-only). Must not
+     * contain any covered/kept tree or the temp dir: plain binds do not
+     * replicate submounts, so an ancestor binaryDir bound after the covers
+     * would shadow them (and staging mkdir would fail inside it). */
+    binaryDir: string;
+    /**
+     * Additional host trees re-bound read-only AFTER covering (CLI install
+     * subtrees that live under a covered tree, e.g. ~/.npm-global when the
+     * binary is a shim that execs into it). A keepDir must exist, must not
+     * live under /tmp, and must not contain (or equal) any covered tree —
+     * otherwise it would re-expose what covering hid. Kept trees hold
+     * trusted CLI code, same as the read-only system view; they do not
+     * expand the model's Read surface, which the CLI's own working-directory
+     * restriction confines.
+     */
+    keepDirs?: string[];
+}
+export interface RestrictedReadCallOptions {
+    /** Absolute host path of the CLI binary. */
+    binary: string;
+    /** CLI argv (without the binary itself). */
+    args: string[];
+    layout: WrapperLayout;
+    /** Env var carrying the proxy URL (default ANTHROPIC_BASE_URL for claude-code). */
+    proxyEnvVar?: string;
+    /** Host-side proxy URL, e.g. http://127.0.0.1:PORT. */
+    proxyUrl: string;
+    /** Extra allowlisted env vars (no credentials). */
+    extraEnv?: Record<string, string>;
+    /** Prompt text written to the CLI's stdin (claude-code --print reads stdin). Absent = close stdin immediately. */
+    prompt?: string;
+    /** Defaults to 10 minutes; 0 disables the request deadline. */
+    timeoutMs?: number;
+    signal?: AbortSignal;
+}
+export interface RestrictedReadResult {
+    code: number | null;
+    output: string;
+    error: string;
+}
+/**
+ * In-sandbox path of the published docs (always <tempDir>/docs staged,
+ * then visible as /tmp/docs after the rbind). Prompts and Read paths
+ * inside the sandbox must use this path, never host paths.
+ */
+export declare const SANDBOX_DOCS_PATH = "/tmp/docs";
+/** Single-quote a shell word (' -> '\''), the only escaping layer (argv is an array, no shell outside). */
+export declare function shellQuote(word: string): string;
+/** Resolve a binary to an absolute host path (PATH search for bare names); null when not found (fail-closed). */
+export declare function resolveBinaryPath(binary: string): string | null;
+/** Resolve `unshare` via PATH; null when the backend is absent (fail-closed). */
+export declare function findUnshare(): string | null;
+/**
+ * Inner setup script, run as root inside the user namespace. Order matters:
+ * cover first, then re-bind exactly the subtrees the CLI needs (install
+ * tree, docs staging), then recursively bind the temp dir over /tmp so the
+ * docs submount travels with it. The fake /proc comes LAST (after the /tmp
+ * rbind, staged at /tmp/fakeproc): empirically, proc-file binds staged
+ * under tempDir break later binds onto tempDir/* (docs bind fails EPERM),
+ * while dir binds do not — so no proc-file bind may exist under tempDir
+ * before the docs bind. Paths come from the layout, never from $HOME
+ * inside (spawn env sets HOME to the private temp dir).
+ */
+export declare function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[]): string;
+/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
+export declare function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[]): string[];
+/** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
+export declare function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv?: Record<string, string>): Record<string, string>;
+export declare function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult>;

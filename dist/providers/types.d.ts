@@ -12,7 +12,7 @@ export interface ChatMessage {
 /** Availability state of a provider. Never assume a provider is usable. */
 export interface ProviderStatus {
     available: boolean;
-    /** Machine-readable reason, including no_auth, quota_exhausted, not_installed, tool_policy, error. */
+    /** Machine-readable reason, including no_auth, quota_exhausted, not_installed, no_effort_channel, evidence, error. */
     reason?: string;
     /** Human-readable detail. */
     detail?: string;
@@ -25,10 +25,11 @@ export interface AIProvider {
     /** Model identifier as the transport expects it. */
     readonly model: string;
     /**
-     * 工具能力声明（v2 zero-tool 准入用，§2 P5）：
-     * - 'disabled'：可验证的无工具（实现上从不传递 tools 参数，如纯 chat API）；
-     * - 'sandboxed'：沙箱/隔离缓解，但模型仍可能调用工具；
-     * - 'unknown'：未声明。缺省为 'unknown'，v2 准入只接受 'disabled'。
+     * 工具能力声明（受限读证据准入用，spec §8）：
+     * - 'disabled'：可验证的无工具（实现上从不传递 tools 参数，如纯 chat API），
+     *   准入时按构造通过；
+     * - 'sandboxed'：沙箱/隔离缓解，但模型仍可能调用工具，须持验证证据方可准入；
+     * - 'unknown'：未声明。缺省为 'unknown'，CLI 通道无证据时拒绝准入。
      */
     readonly toolPolicy?: 'disabled' | 'sandboxed' | 'unknown';
     /** One actual generation attempt; retries belong to the quota scheduler. */
@@ -40,6 +41,17 @@ export interface AIProvider {
 }
 export interface ProviderCallOptions {
     signal?: AbortSignal;
+    /**
+     * Per-call restricted-read docs (spec §5). When present AND the provider
+     * is configured for restricted read, the call runs sandboxed with exactly
+     * these docs readable; otherwise ignored (direct mode).
+     */
+    restrictedRead?: {
+        docs: {
+            name: string;
+            content: string;
+        }[];
+    };
 }
 /** Quota hints for scheduling (free tiers are thin). */
 export interface QuotaHints {

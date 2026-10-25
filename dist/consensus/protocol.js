@@ -10,6 +10,7 @@ import { NullEmbeddingProvider } from './embedding.js';
 import { AuditLedger } from './audit.js';
 import { BudgetExceeded, CallBudget, TokenBudget, estimateTokens, meteredCall, } from './metering.js';
 import { projectFrozenParticipant, validateCheckpoint, validateV2CheckpointState, V2_PHASE_ORDER, } from '../deliberation/checkpoint.js';
+import { isAdmissibleProvider } from '../admission/evidence.js';
 function parseJsonBlock(text, ctx, what) {
     if (text === null)
         return null;
@@ -723,6 +724,11 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
                 scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
+                // Per-call docs bound to participant × current phase (spec §6):
+                // pendingPhase is set by setPhasePending at each phase's start, so
+                // every fresh call carries its own phase key. Restored calls return
+                // above and never reach the supplier.
+                docs: opts.restrictedReadDocs?.(providerId, pendingPhase),
             });
             // Caller abort stops the run (v1 rule): meteredCall absorbs an
             // abort as a per-call null, but a cancelled run must NOT degrade
@@ -1091,21 +1097,23 @@ export async function deliberateV2(topic, config, opts = {}) {
                     degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });
                     emit(`participant ${r.id} unavailable (${r.status.reason}), excluded`);
                 }
-                // ---- R-02 zero-tool 准入（§2 P5）：只有可验证无工具的 transport 能进 v2 ----
-                const toolOffenders = [];
+                // ---- restricted-read evidence admission (spec §8): tool-free transports
+                // pass by construction; CLI transports need verified evidence for this
+                // implementation + config. Failure blocks the whole session (v1 differs:
+                // it excludes-and-continues) ----
+                const evidenceOffenders = [];
                 for (const r of resolved) {
                     if (!needed.includes(r.id) || !r.status.available)
                         continue;
-                    const policy = r.provider.toolPolicy ?? 'unknown';
-                    audit.record('toolfree_check', { participant: r.id, transport: r.provider.transport, toolPolicy: policy });
-                    if (policy !== 'disabled')
-                        toolOffenders.push(`${r.id} (transport=${r.provider.transport}, toolPolicy=${policy})`);
+                    const verdict = isAdmissibleProvider(r.provider, opts.evidenceByParticipant?.[r.id]);
+                    audit.record('evidence_check', { participant: r.id, transport: r.provider.transport, toolPolicy: r.provider.toolPolicy ?? 'unknown', verified: verdict.verified });
+                    if (!verdict.verified)
+                        evidenceOffenders.push(`${r.id} (transport=${r.provider.transport}, ${verdict.detail ?? verdict.reason ?? 'evidence'})`);
                 }
-                if (toolOffenders.length > 0) {
-                    phases.push({ phase: 'admission', status: 'failed', detail: 'zero-tool' });
-                    return blocked('provider_failure', `zero-tool admission failed (§2 P5): ${toolOffenders.join('; ')}. ` +
-                        `v2 requires providers with verifiably disabled tools (API transports); ` +
-                        `CLI transports keep native tool capability inside their sandbox and cannot be used for v2 deliberation.`, 'quorum_failed');
+                if (evidenceOffenders.length > 0) {
+                    phases.push({ phase: 'admission', status: 'failed', detail: 'evidence' });
+                    return blocked('provider_failure', `restricted-read evidence admission failed: ${evidenceOffenders.join('; ')}. ` +
+                        `v2 requires tool-free transports or CLI transports with verified restricted-read evidence for this implementation + config.`, 'quorum_failed');
                 }
                 deliberators = config.roles.deliberators
                     .map((id) => ({ id, provider: available.get(id) }))

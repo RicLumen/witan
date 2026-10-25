@@ -1,8 +1,9 @@
 /**
  * Codex CLI provider — reuses the user's ChatGPT subscription login.
  *
- * Tools are still possible: zero-tool deliberation explicitly rejects this
- * transport. These official flags only reduce ambient configuration/session use.
+ * Tools are still possible: restricted-read deliberation admits this
+ * transport only with verified evidence for this implementation + config.
+ * These official flags only reduce ambient configuration/session use.
  * https://developers.openai.com/codex/cli/reference/
  */
 import { CliProviderBase, type CliProviderOptions } from './base.js';

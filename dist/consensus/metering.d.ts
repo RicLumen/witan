@@ -148,5 +148,9 @@ export interface MeteringCtx {
 export declare function meteredCall(mctx: MeteringCtx, cls: CallClass, providerId: string, provider: AIProvider, prompt: string, what: string, opts?: {
     scheduler?: QuotaScheduler;
     timeoutMs?: number;
+    docs?: {
+        name: string;
+        content: string;
+    }[];
 }): Promise<string | null>;
 export { QuotaScheduler };
