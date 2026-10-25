@@ -379,8 +379,39 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     return termination;
   };
   const onAbort = () => { void stop(abortError(signal)).catch(() => {}); };
-  child.stdout.on('data', (chunk) => { output += chunk.toString(); });
-  child.stderr.on('data', (chunk) => { error += chunk.toString(); });
+  // P2: stdout/stderr accumulate in host memory — a runaway sandboxed
+  // CLI must not be able to grow them without bound. Breach kills the
+  // child and surfaces as an error at the provider (never silent
+  // truncation: a truncated reply would be misread as the model's
+  // actual output). The breach is a host-integrity failure, so the
+  // provider treats it as a security failure (run-fatal), not an
+  // ordinary provider error.
+  const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+  let outputBytes = 0;
+  let errorBytes = 0;
+  let outputCapped = false;
+  const capCheck = (chunk: unknown, stream: 'stdout' | 'stderr'): string | null => {
+    if (outputCapped) return null;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+    if (stream === 'stdout') {
+      outputBytes += buf.length;
+      if (outputBytes > MAX_OUTPUT_BYTES) {
+        outputCapped = true;
+        void stop(new Error(`restricted-read stdout exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => {});
+        return null;
+      }
+    } else {
+      errorBytes += buf.length;
+      if (errorBytes > MAX_OUTPUT_BYTES) {
+        outputCapped = true;
+        void stop(new Error(`restricted-read stderr exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => {});
+        return null;
+      }
+    }
+    return buf.toString();
+  };
+  child.stdout.on('data', (chunk) => { const text = capCheck(chunk, 'stdout'); if (text !== null) output += text; });
+  child.stderr.on('data', (chunk) => { const text = capCheck(chunk, 'stderr'); if (text !== null) error += text; });
   child.on('error', (err) => { failure ??= new Error(`unshare not available: ${err.message}`); });
   child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
   child.stdin.on('error', (err) => { void stop(new Error(`restricted-read stdin error: ${err.message}`)).catch(() => {}); });

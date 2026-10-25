@@ -44,4 +44,16 @@ describe('publishCallDocs', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('enforces file-count and total-size caps before writing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-publish-test-'));
+    try {
+      const many = Array.from({ length: 101 }, (_, i) => ({ name: `f${i}.md`, content: 'x' }));
+      expect(() => publishCallDocs(dir, many)).toThrow(/exceeds cap/);
+      const big = [{ name: 'big.md', content: 'x'.repeat(1024 * 1024 + 1) }];
+      expect(() => publishCallDocs(dir, big)).toThrow(/exceeds cap/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

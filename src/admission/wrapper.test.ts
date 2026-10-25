@@ -248,3 +248,23 @@ describe.skipIf(!hasBackend)('runRestrictedRead spawn-time manifest verification
     }
   }, 30000);
 });
+
+describe.skipIf(!hasBackend)('runRestrictedRead output caps (P2)', () => {
+  it('kills a runaway stdout producer and surfaces a cap error, never silent truncation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/usr/bin' };
+    mkdirSync(layout.homeDir, { recursive: true });
+    try {
+      await expect(runRestrictedRead({
+        binary: '/usr/bin/yes', args: [],
+        layout, proxyUrl: 'http://127.0.0.1:9',
+      })).rejects.toThrow(/stdout exceeded .* byte cap/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+});
