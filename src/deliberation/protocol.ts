@@ -29,7 +29,7 @@
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
 import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
-import type { AIProvider, ChatMessage } from '../providers/types.js';
+import type { AIProvider, ChatMessage, ProviderCallOptions } from '../providers/types.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
@@ -72,6 +72,16 @@ export interface DeliberationOptions {
    * tool-free transports do not need it.
    */
   evidenceByParticipant?: Record<string, EvidenceCapability>;
+  /**
+   * Per-call docs supplier for restricted-read providers (slice 1 engine
+   * integration): called with (participantId, phase) before each provider
+   * call; a non-empty return is passed as restrictedRead.docs on that
+   * call. Absent/empty leaves prompts unchanged (a configured provider
+   * still sandboxes, with an empty docs dir). Phases: 'deliberate',
+   * 'summarize', 'verify', 'decide'. Restored calls are never re-issued,
+   * so the supplier is only consulted for fresh calls.
+   */
+  restrictedReadDocs?: (participantId: string, phase: string) => { name: string; content: string }[] | undefined;
   /** Override quota scheduler (testing). */
   scheduler?: QuotaScheduler;
   signal?: AbortSignal;
@@ -366,6 +376,11 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   const quotaOf = (id: string) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
   const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> =>
     scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
+  /** Restricted-read docs for one call: supplier result, or undefined (prompts unchanged). */
+  const chatOptions = (id: string, phase: string): ProviderCallOptions | undefined => {
+    const docs = opts.restrictedReadDocs?.(id, phase);
+    return docs && docs.length > 0 ? { restrictedRead: { docs } } : undefined;
+  };
 
   function emitCheckpointFor(phase: string): void {
     if (!opts.onCheckpoint || !opts.checkpointJobId) return;
@@ -439,7 +454,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       const messages: ChatMessage[] = [{ role: 'user', content: roundPrompt }];
       const sysPrompt = participantPrompt(cfgOf(id)?.system_prompt);
       try {
-        const text = await call(id, () => provider.chat(messages, sysPrompt));
+        const text = await call(id, () => provider.chat(messages, sysPrompt, chatOptions(id, 'deliberate')));
         recordPending(id, { ok: true, text });
         return { participant: id, ok: true, text };
       } catch (err) {
@@ -510,7 +525,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       try {
         const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat(
           [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }],
-          SUMMARIZER_PROMPT
+          SUMMARIZER_PROMPT,
+          chatOptions(roster.summarizer.id, 'summarize')
         ));
         setPending({ phase: 'summarize', result: { ok: true, output: summaryText } });
         summaryMarkdown = summaryText;
@@ -580,7 +596,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       try {
         const verificationText = await call(roster.verifier.id, () => roster.verifier!.provider.chat(
           [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }],
-          VERIFIER_PROMPT
+          VERIFIER_PROMPT,
+          chatOptions(roster.verifier!.id, 'verify')
         ));
         setPending({ phase: 'verify', result: { ok: true, output: verificationText } });
         const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
@@ -640,7 +657,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
             raw_text: verification?.rawText ?? '',
           } }, null, 2)}`,
         }],
-        DECIDER_PROMPT
+        DECIDER_PROMPT,
+        chatOptions(roster.decider.id, 'decide')
       ));
       setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
     } catch (err) {

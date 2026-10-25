@@ -259,7 +259,7 @@ export async function meteredCall(
   provider: AIProvider,
   prompt: string,
   what: string,
-  opts: { scheduler?: QuotaScheduler; timeoutMs?: number } = {}
+  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[] } = {}
 ): Promise<string | null> {
   mctx.calls.consume(cls);
   const inputTokens = estimateTokens(prompt);
@@ -281,7 +281,10 @@ export async function meteredCall(
     mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
     try {
       const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
-      const text = await abortable(provider.chat(messages, undefined, { signal }), signal);
+      const text = await abortable(provider.chat(messages, undefined, {
+      signal,
+      ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs } } : {}),
+    }), signal);
       usage.outputTokens = estimateTokens(text);
       if (usage.outputTokens > OUTPUT_CAPS[cls]) {
         mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
