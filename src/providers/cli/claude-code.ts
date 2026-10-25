@@ -4,12 +4,14 @@
  * Two modes:
  * - direct (default): the historical argv (empty toolset + MCP deny).
  *   Still not admissible for deliberation without verified evidence.
- * - restricted-read (when constructed with `restrictedRead` AND the call
- *   passes `restrictedRead.docs`): the call runs sandboxed via the
- *   unshare wrapper (spec §5) with `--tools 'Read'` + a settings overlay
- *   blocking reads outside the working directory (which is /tmp/docs,
- *   the published docs dir), auth via the host-side proxy URL only, and
- *   per-call docs published + verified before spawn and removed after.
+ * - restricted-read (when constructed with `restrictedRead`): every call
+ *   runs sandboxed via the unshare wrapper (spec §5) with `--tools 'Read'`
+ *   + a settings overlay blocking reads outside the working directory
+ *   (which is /tmp/docs, the published docs dir), auth via the host-side
+ *   proxy URL only, and per-call docs published + verified before spawn
+ *   and removed after. With no caller-supplied docs the docs dir is empty
+ *   (the stdin prompt alone is host-provided, so the readable surface
+ *   stays within host-provided content).
  *   Config-file wiring of `restrictedRead` is follow-up; probes and
  *   tests pass it programmatically.
  * https://code.claude.com/docs/en/cli-reference
@@ -68,13 +70,17 @@ export class ClaudeCodeProvider extends CliProviderBase {
   }
 
   override async chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string> {
-    if (options?.restrictedRead && this.restrictedReadConfig) {
-      return this.chatRestrictedRead(messages, systemPrompt, options);
+    // Configured restricted-read means sandboxed calls, always: with docs
+    // from the caller when supplied, otherwise with an empty docs dir (the
+    // stdin prompt alone is host-provided, so the readable surface stays
+    // within host-provided content). Unconfigured providers keep direct mode.
+    if (this.restrictedReadConfig) {
+      return this.chatRestrictedRead(messages, systemPrompt, options?.restrictedRead?.docs ?? [], options);
     }
     return super.chat(messages, systemPrompt, options);
   }
 
-  private async chatRestrictedRead(messages: ChatMessage[], systemPrompt: string | undefined, options: ProviderCallOptions): Promise<string> {
+  private async chatRestrictedRead(messages: ChatMessage[], systemPrompt: string | undefined, docs: { name: string; content: string }[], options: ProviderCallOptions | undefined): Promise<string> {
     const config = this.restrictedReadConfig!;
     const homeDir = config.homeDir ?? process.env.HOME;
     if (!homeDir) throw new Error('restricted-read requires a home directory to cover (fail-closed)');
@@ -83,7 +89,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
     const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
     const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
     try {
-      publishCallDocs(docsDir, options.restrictedRead!.docs);
+      publishCallDocs(docsDir, docs);
       const result = await runRestrictedRead({
         binary: binaryPath,
         args: this.buildRestrictedArgs(),
@@ -91,7 +97,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
         proxyUrl: config.proxyUrl,
         proxyEnvVar: config.proxyEnvVar,
         prompt: this.buildPrompt(messages, systemPrompt),
-        signal: currentSignal(options.signal),
+        signal: currentSignal(options?.signal),
       });
       if (result.code !== 0) throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
       return this.parseOutput(result.output);
