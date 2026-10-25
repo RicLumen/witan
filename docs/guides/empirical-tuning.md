@@ -1,0 +1,64 @@
+# 实测调优指南（ROADMAP 第 8 项）
+
+> 状态：切片 1（harness 核心）已落地；`witan tune` CLI 与真实模型
+> 试点在切片 2。本指南随切片推进补齐。
+
+## 这是什么
+
+用真实运行数据回答：v1 的轮数与思考强度如何影响讨论效果与 token
+消耗，并产出**建议**默认参数。只产出建议，不改任何现有默认值；
+改默认值需另行走兼容性决策。完整设计见
+[实测调优 spec](../protocols/empirical-tuning.md)。
+
+## 怎么跑（切片 1：库级）
+
+```ts
+import { runTuningGrid } from './src/tuning/runner.js';
+import { TUNING_CORPUS_V1, CORPUS_VERSION } from './src/tuning/corpus.js';
+import { renderReportMarkdown } from './src/tuning/report.js';
+
+const report = await runTuningGrid({
+  tasks: TUNING_CORPUS_V1,
+  grid: { maxRounds: [1, 2, 3], efforts: [undefined, 'medium', 'high'] },
+  baseConfig, // WitanConfig：roster、角色、模型固定
+  createProvider, // 引擎注入点：mock 用于测试，真实 transport 用于实测
+  corpusVersion: CORPUS_VERSION,
+});
+console.log(renderReportMarkdown(report));
+```
+
+`witan tune` CLI（切片 2）将把上述调用包成命令行：读任务集与网格
+配置文件，写 `report.md` + `report.json`。
+
+## 怎么读报告
+
+- 主指标是 `accuracy`（标准答案命中率）；稳健性信号（核验通过率、
+  解析错误率、blocked 率、空行动项率）是辅助，不替代 accuracy。
+- 成本看 `callsMade`（硬计数）与 `estimatedTokens`（字符估算，
+  chars/4，**不是账单口径**；跨 provider/模型比较时只看相对关系）。
+- “观测与建议”段落只陈述数据关系；任何默认值变更都必须另行走
+  兼容性决策，报告本身不决定默认值。
+
+## 怎么加任务
+
+任务 JSON 字段：`id`（唯一）、`topic`（发给 v1 的话题）、
+`mustContain`（全命中才判对，至少 1 条）、`mustNotContain`
+（任一命中即判错）、`notes`（出题意图，不进入 checker）。
+
+checker 是归一化子串匹配（小写折叠 + 删除全部空白），不依赖模型
+裁判。写题时注意：
+
+- 答案须有区分度（轮数/档位变化能改变结果），避免全对或全错的
+  无效题；
+- 多关键字 AND（如“可变”+“默认参数”）比单字答案更抗误判；
+- `mustNotContain` 只用于正确结论绝不会陈述的短语，**禁止裸
+  token**（邻数、错误选项）：正确结论常在推导中提及邻数或排除
+  错误选项，子串否决会把解释更充分的回答静默判错；
+- 单字/单数字答案误判风险高，尽量用短语或双关键字。
+
+## 已知局限（不回避）
+
+- token 是字符估算，不是账单口径；provider 真实 usage 回传是独立
+  后续工作，报告格式已预留 `usageSource` 字段。
+- 任务集之外的结论不外推：报告只给“在该任务集上观测到的”关系。
+- 网格只含轮数与档位；roster 规模、v2 参数、提示词本身不在本项。
