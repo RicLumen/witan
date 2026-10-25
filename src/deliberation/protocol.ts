@@ -59,6 +59,7 @@ import {
   type Checkpoint, type FrozenParticipant, type FrozenRoster, type PendingStage,
 } from './checkpoint.js';
 import type { EvidenceCapability } from '../admission/evidence.js';
+import { SecurityFailure } from '../admission/security.js';
 
 export type { DeliberationResult };
 
@@ -177,6 +178,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   }
   if (resume && topic !== resume.topic) {
     throw new Error('checkpoint: topic does not match resumeFrom.topic');
+  }
+  if (resume?.security_failed) {
+    throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
   }
   const effectiveTopic = resume ? resume.topic : topic;
   const maxRounds = resume ? resume.max_rounds : (config.deliberation?.max_rounds ?? 3);
@@ -458,6 +462,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         recordPending(id, { ok: true, text });
         return { participant: id, ok: true, text };
       } catch (err) {
+        // Security failures are run-fatal, never a degraded participant:
+        // rethrow so the run aborts instead of recording a failure.
+        if (err instanceof SecurityFailure) throw err;
         const msg = err instanceof QuotaExceededError
           ? `quota: ${err.message}`
           : (err as Error).message?.slice(0, 300) ?? 'unknown error';
@@ -537,8 +544,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         // Abort-cancel is NOT a settled failure: rethrow before recording
         // anything, or resume would treat a cancelled call as failed and
         // skip re-issuing it (and a boundary checkpoint would claim the
-        // stage completed).
+        // stage completed). Security failures likewise abort the run.
         if (signal?.aborted) throw err;
+        if (err instanceof SecurityFailure) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         setPending({ phase: 'summarize', result: { ok: false, error: msg } });
         summaryStatus = 'failed';
@@ -612,6 +620,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
       } catch (err) {
         if (signal?.aborted) throw err;
+        if (err instanceof SecurityFailure) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         setPending({ phase: 'verify', result: { ok: false, error: msg } });
         verification = {
@@ -663,6 +672,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
     } catch (err) {
       if (signal?.aborted) throw err;
+      if (err instanceof SecurityFailure) throw err;
       decisionError = (err as Error).message?.slice(0, 200) ?? 'unknown error';
       setPending({ phase: 'decide', result: { ok: false, error: decisionError } });
     }

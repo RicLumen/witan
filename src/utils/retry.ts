@@ -1,6 +1,7 @@
 // Retry with exponential backoff. Only transient errors are retried.
 // Quota (429) uses longer backoff — free tiers are thin.
 import { currentSignal, delay, throwIfAborted } from './cancellation.js';
+import { SecurityFailure } from '../admission/security.js';
 
 export interface RetryOptions {
   maxAttempts?: number;
@@ -21,6 +22,9 @@ export function isQuotaError(error: unknown): boolean {
 
 export function isTransientError(error: unknown): boolean {
   if (error == null) return false;
+  // Security failures are never transient: retrying a tampered or
+  // un-isolated call cannot make it safe.
+  if (error instanceof SecurityFailure) return false;
   const err = error as { code?: string; message?: string; name?: string };
   if (err.name === 'AbortError' || err.name === 'QuotaExceededError') return false;
   if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.code ?? '') ||

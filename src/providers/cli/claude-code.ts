@@ -25,6 +25,7 @@ import { publishCallDocs } from '../../admission/publisher.js';
 import { resolveBinaryPath, runRestrictedRead } from '../../admission/wrapper.js';
 import { hashCanonicalConfig } from '../../admission/evidence.js';
 import { issueCallSnapshot, type CallSnapshot, type DocumentManifest } from '../../admission/manifest.js';
+import { SecurityFailure } from '../../admission/security.js';
 import type { ChatMessage, ProviderCallOptions } from '../types.js';
 import { currentSignal } from '../../utils/cancellation.js';
 
@@ -136,21 +137,32 @@ export class ClaudeCodeProvider extends CliProviderBase {
     const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
     const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
     try {
-      const { manifest } = publishCallDocs(docsDir, docs);
-      // Bind the call to participant × phase × manifest BEFORE spawn, so
-      // the snapshot exists for the whole call (including in-flight).
-      const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
-      this.lastCallSnapshot = { snapshot, manifest };
-      const result = await runRestrictedRead({
-        binary: binaryPath,
-        args: this.buildRestrictedArgs(),
-        layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
-        proxyUrl: config.proxyUrl,
-        proxyEnvVar: config.proxyEnvVar,
-        prompt: this.buildPrompt(messages, systemPrompt),
-        signal: currentSignal(options?.signal),
-        manifest,
-      });
+      let result;
+      try {
+        const { manifest } = publishCallDocs(docsDir, docs);
+        // Bind the call to participant × phase × manifest BEFORE spawn, so
+        // the snapshot exists for the whole call (including in-flight).
+        const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
+        this.lastCallSnapshot = { snapshot, manifest };
+        result = await runRestrictedRead({
+          binary: binaryPath,
+          args: this.buildRestrictedArgs(),
+          layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
+          proxyUrl: config.proxyUrl,
+          proxyEnvVar: config.proxyEnvVar,
+          prompt: this.buildPrompt(messages, systemPrompt),
+          signal: currentSignal(options?.signal),
+          manifest,
+        });
+      } catch (err) {
+        // Publish/verification/sandbox-setup failures mean isolation could
+        // not be established: security failure, never an ordinary call
+        // failure. Abort is not a security failure.
+        if (err instanceof SecurityFailure) throw err;
+        if ((err as Error).name === 'AbortError' || currentSignal(options?.signal)?.aborted) throw err;
+        throw new SecurityFailure(`restricted-read call setup failed: ${(err as Error).message}`);
+      }
+      if (result.code === 125) throw new SecurityFailure('spawn-time snapshot verification failed: staged docs differ from the call manifest');
       if (result.code !== 0) throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
       return this.parseOutput(result.output);
     } finally {

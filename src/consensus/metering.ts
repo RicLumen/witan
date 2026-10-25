@@ -22,6 +22,7 @@
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
+import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import type { AuditLedger } from './audit.js';
 
@@ -314,6 +315,8 @@ export async function meteredCall(
       : attempt());
   } catch (err) {
     if (err instanceof BudgetExceeded) throw err;
+    // Security failures are run-fatal: never absorbed as an absent vote.
+    if (err instanceof SecurityFailure) throw err;
     if (deadline.signal.aborted) {
       mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);
     } else if (err instanceof QuotaExceededError) {

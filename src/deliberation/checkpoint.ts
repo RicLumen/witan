@@ -225,6 +225,14 @@ interface CheckpointBase {
   frozen_roster: FrozenRoster;
   runtime_metadata?: EffortDiagnostic[];
   updated_at: string;
+  /**
+   * Security-failure terminal marker (spec §6): a run that aborted on a
+   * security failure must never resume. Engines never write a checkpoint
+   * with this set (they abort instead); the field exists so a checkpoint
+   * that somehow carries it is refused at resume validation, and so the
+   * runner can persist the marker on the job record.
+   */
+  security_failed?: boolean;
 }
 
 /** v1 checkpoint: max_rounds + full roles are mandatory. */
@@ -1076,6 +1084,9 @@ export function validateCheckpoint(v: unknown): Checkpoint {
     topic: reqString(v.topic, 'topic'),
     frozen_roster: validateFrozenRoster(v.frozen_roster, protocol),
     updated_at: reqString(v.updated_at, 'updated_at'),
+    security_failed: v.security_failed === undefined
+      ? undefined
+      : (typeof v.security_failed === 'boolean' ? v.security_failed : fail('security_failed must be a boolean')),
   };
   if (!isObj(v.roles)) fail('roles must be an object');
   if (!Array.isArray(v.roles.deliberators) || v.roles.deliberators.some((d) => typeof d !== 'string')) fail('roles.deliberators must be string[]');

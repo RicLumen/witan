@@ -105,6 +105,7 @@ import {
   V2_PHASE_ORDER,
 } from '../deliberation/checkpoint.js';
 import { isAdmissibleProvider, type EvidenceCapability } from '../admission/evidence.js';
+import { SecurityFailure } from '../admission/security.js';
 
 export interface ConsensusOptions {
   onEvent?: (event: string) => void;
@@ -850,6 +851,9 @@ export async function deliberateV2(
   }
   if (resume && topic !== resume.topic) {
     throw new Error('checkpoint: topic does not match resumeFrom.topic');
+  }
+  if (resume?.security_failed) {
+    throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
   }
   const restored = resume ? validateV2CheckpointState(resume.state, resume.phase) : undefined;
   const resumePhaseIdx = restored ? V2_PHASE_ORDER.indexOf(resume!.phase) : -1;
@@ -2892,8 +2896,10 @@ export async function deliberateV2(
     // A cancelled run is not a result: rethrow so the caller sees the
     // abort (JobManager pause-marks) instead of a blocked settlement
     // that would delete the pause checkpoint. No terminal audit event:
-    // the run is paused, not terminal.
+    // the run is paused, not terminal. Security failures likewise
+    // rethrow: they are run-fatal, never a blocked result.
     if (currentSignal()?.aborted) throw err;
+    if (err instanceof SecurityFailure) throw err;
     if (err instanceof BudgetExceeded) {
       audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
       // 注意：此时可能零调用（准入失败）—— frozenE 可能为空，属正常

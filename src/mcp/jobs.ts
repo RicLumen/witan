@@ -26,6 +26,7 @@ import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { validateCheckpoint, type Checkpoint, type PendingStage } from '../deliberation/checkpoint.js';
+import { SecurityFailure } from '../admission/security.js';
 
 /** Durable job backing (spec: docs/architecture/persistence.md). */
 export interface JobStore {
@@ -67,6 +68,12 @@ export interface Job {
   /** Latest checkpoint summary (item 4 slice 1; slice 3 surfaces it as the checkpointed view). Cleared at terminal settlement. */
   checkpoint?: { phase: string; updated_at: string };
   error?: string;
+  /**
+   * Security-failure terminal marker (spec §6): set when the run aborted
+   * on a SecurityFailure. The checkpoint is voided by terminal settlement
+   * and a run carrying this marker permanently refuses resume.
+   */
+  securityFailed?: boolean;
   /**
    * reasoning_effort diagnostics snapshot (runtime spec §5): one
    * frozen record per participant, captured at run preparation and
@@ -591,6 +598,10 @@ export class JobManager {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
         job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        if (err instanceof SecurityFailure) {
+          job.securityFailed = true;
+          push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+        }
         push(`failed: ${job.error}`);
       }
     } finally {
@@ -808,6 +819,10 @@ export class JobManager {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
         job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        if (err instanceof SecurityFailure) {
+          job.securityFailed = true;
+          push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+        }
         push(`failed: ${job.error}`);
       }
     } finally {
