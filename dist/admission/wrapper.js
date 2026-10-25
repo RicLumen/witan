@@ -72,20 +72,38 @@ export class RestrictedReadSetupError extends Error {
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export const SETUP_OK_MARKER = '.setup-ok';
 /**
- * Pure end-of-run classification for runRestrictedRead (round-3 item 6b),
+ * Pure end-of-run classification for runRestrictedRead (round-4 item 2),
  * unit-tested without a sandbox. The marker is the signal ONLY when the
- * child exited on its own (no failure set). A host-killed run — timeout,
- * stdin/write error, abort — never established isolation but also never
- * breached it, so its failure keeps its own class instead of being
- * upgraded to a setup/security failure merely because the marker is
- * absent. Throws the failure (or a setup error) or returns void.
+ * child exited on its own (no failure set). With no marker, setup never
+ * completed, and the failure's class must reflect WHO ended the run:
+ * - AbortError: a pause during setup is a pause, not a failure.
+ * - SecurityFailure / RestrictedReadSetupError: pass through.
+ * - TimeoutError (the host timer's named error): the host killed a
+ *   slow-but-healthy setup — ordinary and retryable.
+ * - Anything else (stdin EPIPE, spawn/transport errors): the setup
+ *   failure itself or its consequence (a child that exits early breaks
+ *   the stdin pipe) — fail closed as a setup failure, never an
+ *   ordinary error. Reporting it as ordinary would lose the security
+ *   terminal semantics for a real integrity failure.
+ * With the marker present, the CLI ran, so any failure keeps its own
+ * class (a timeout or I/O failure after exec is ordinary).
  */
 export function classifyRestrictedReadEnd(failure, markerPresent) {
-    if (failure)
-        throw failure;
-    if (!markerPresent) {
+    if (markerPresent) {
+        if (failure)
+            throw failure;
+        return;
+    }
+    if (!failure) {
         throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
     }
+    if (failure.name === 'AbortError')
+        throw failure;
+    if (failure instanceof SecurityFailure || failure instanceof RestrictedReadSetupError)
+        throw failure;
+    if (failure.name === 'TimeoutError')
+        throw failure;
+    throw new RestrictedReadSetupError(`restricted-read setup did not complete: ${failure.message}`);
 }
 /**
  * In-sandbox path of the published docs (always <tempDir>/docs staged,
@@ -357,15 +375,19 @@ export async function runRestrictedRead(options) {
         // which is already aborted when a security failure cancels the
         // run, so the wait threw AbortError immediately and SIGKILL never
         // ran. A plain setTimeout sleep is signal-free by construction.
+        // Round-4 item P2: a signal-killed child has exitCode null and
+        // signalCode set — checking exitCode alone misjudges a SIGKILLed
+        // child as unreaped and waits out both graces for nothing.
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const exited = () => child.exitCode !== null || child.signalCode !== null;
         for (const [sig, grace] of [['SIGTERM', TERM_GRACE_MS], ['SIGKILL', KILL_GRACE_MS]]) {
-            if (child.exitCode !== null)
+            if (exited())
                 return;
             await killGroup(sig);
             const until = Date.now() + grace;
-            while (child.exitCode === null && Date.now() < until)
+            while (!exited() && Date.now() < until)
                 await sleep(20);
-            if (child.exitCode !== null)
+            if (exited())
                 return;
         }
         throw new Error('restricted-read child could not be reaped after SIGKILL');
@@ -374,13 +396,27 @@ export async function runRestrictedRead(options) {
     const stop = (reason) => {
         failure ??= reason;
         // Preserve the failure class through cleanup: a cleanup failure must
-        // not demote a security/setup failure to an ordinary error.
+        // not demote a security/setup failure — or a pause (AbortError) —
+        // to an ordinary error. (Round-4 item P2: the old fallthrough
+        // wrapped AbortError in a plain Error, turning a pause into an
+        // ordinary failure.)
         termination ??= terminate().then(interrupt, (err) => {
             const prev = failure;
             const suffix = `cleanup failed: ${err.message}`;
-            failure = prev instanceof SecurityFailure ? new SecurityFailure(`${prev.message}; ${suffix}`)
-                : prev instanceof RestrictedReadSetupError ? new RestrictedReadSetupError(`${prev.message}; ${suffix}`)
-                    : new Error(`${prev?.message ?? 'restricted-read'}; ${suffix}`);
+            if (prev instanceof SecurityFailure) {
+                failure = new SecurityFailure(`${prev.message}; ${suffix}`);
+            }
+            else if (prev instanceof RestrictedReadSetupError) {
+                failure = new RestrictedReadSetupError(`${prev.message}; ${suffix}`);
+            }
+            else if (prev?.name === 'AbortError') {
+                const aborted = new Error(`${prev.message}; ${suffix}`);
+                aborted.name = 'AbortError';
+                failure = aborted;
+            }
+            else {
+                failure = new Error(`${prev?.message ?? 'restricted-read'}; ${suffix}`);
+            }
             interrupt();
         });
         return termination;
@@ -426,7 +462,15 @@ export async function runRestrictedRead(options) {
     child.on('error', (err) => { failure ??= new RestrictedReadSetupError(`unshare not available: ${err.message}`); });
     child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
     child.stdin.on('error', (err) => { void stop(new Error(`restricted-read stdin error: ${err.message}`)).catch(() => { }); });
-    const timer = timeoutMs > 0 ? setTimeout(() => { void stop(new Error(`restricted-read timed out after ${timeoutMs}ms`)).catch(() => { }); }, timeoutMs) : undefined;
+    // The host timer's error carries a distinct name so the end-of-run
+    // classification can tell a host-killed slow setup (ordinary,
+    // retryable) from a setup failure or its consequent I/O errors
+    // (round-4 item 2).
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+        const timeoutErr = new Error(`restricted-read timed out after ${timeoutMs}ms`);
+        timeoutErr.name = 'TimeoutError';
+        void stop(timeoutErr).catch(() => { });
+    }, timeoutMs) : undefined;
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
         if (signal?.aborted)
@@ -451,10 +495,11 @@ export async function runRestrictedRead(options) {
                 void closedPromise.then(() => { clearTimeout(exitTimer); resolve(); });
             });
         }
-        // Setup/verification classification (round-3 item 6b, pure helper
-        // classifyRestrictedReadEnd above): the marker is the signal ONLY
-        // when the child exited on its own (no failure set). A host-killed
-        // run keeps its own failure class.
+        // End-of-run classification (round-4 item 2, pure helper
+        // classifyRestrictedReadEnd above): with the marker present the
+        // CLI ran and any failure keeps its class; without it, only a
+        // host timeout stays ordinary — every other failure is the setup
+        // failure itself or its consequence.
         classifyRestrictedReadEnd(failure, existsSync(join(options.layout.tempDir, SETUP_OK_MARKER)));
         return { code, output, error };
     }

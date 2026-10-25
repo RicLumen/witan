@@ -745,28 +745,27 @@ export async function deliberateV2(topic, config, opts = {}) {
             if (opts.pendingHolder) {
                 opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
             }
-            // Round-3 item 1a: the pre-gate must check a frozen entry against
-            // the caller that WILL issue that what — checking it against the
-            // snapshot's own participantId is a self-comparison (a
-            // 'phase2:bob' entry carrying alice's snapshot would verify
-            // against alice and pass, and only bob's per-call gate would catch
-            // it, after alice's concurrent ballot already dispatched). The
-            // concurrent phases are exactly the participant-keyed ones, so
-            // their callers are derivable from the what key; role calls
-            // (tiebreak, gray, select, authorize, phase4 advocate/critic) are
-            // sequential, so their per-call gates — which know the real
-            // caller — run before dispatch and the pre-gate defers identity
-            // to them (docs are still verified here).
+            // Round-4 item 1: exact roster matching, NOT regex parsing.
+            // Config ids may contain ':' (e.g. 'org:bob'), which [^:]+
+            // cannot parse, and a deliberator literally named 'tiebreak'
+            // collided with the role call's key. The role call is renamed
+            // below to 'phase2:tiebreak:decider', so 'phase2:tiebreak' now
+            // means the ballot unambiguously. Callers are the frozen
+            // deliberators (ballots, phase-1 statements, phase-6 confirms
+            // are all issued by deliberators); a what matching no
+            // deliberator is a role call — those are sequential, so their
+            // per-call gates (which know the real caller) run before
+            // dispatch and the pre-gate defers identity to them (docs are
+            // still verified here).
             const expectedCallerForWhat = (what) => {
-                const m1 = /^phase1:([^:]+)$/.exec(what);
-                if (m1)
-                    return m1[1];
-                const m2 = /^phase2:([^:]+)$/.exec(what);
-                if (m2 && m2[1] !== 'tiebreak')
-                    return m2[1];
-                const m6 = /^phase6:([^:]+):r\d+$/.exec(what);
-                if (m6)
-                    return m6[1];
+                const deliberators = frozenRoster?.deliberators ?? [];
+                for (const id of deliberators) {
+                    if (what === `phase1:${id}` || what === `phase2:${id}`)
+                        return id;
+                    const prefix = `phase6:${id}:r`;
+                    if (what.startsWith(prefix) && /^\d+$/.test(what.slice(prefix.length)))
+                        return id;
+                }
                 return undefined;
             };
             // Round-2 item 2 phase-start pre-gate + item 3 carry-over: verify
@@ -1579,7 +1578,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     if (straddles) {
                         const tied = ranked.filter((c) => c.top1 === lastIn.top1 && c.score === lastIn.score).map((c) => c.proposalId);
                         emit(`tie at selection boundary (${tied.join(',')}), decider tie-break`);
-                        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak');
+                        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak:decider');
                         const raw = parseJsonBlock(text, ctx, 'phase2:tiebreak');
                         const ordered = raw?.ordered_ids;
                         const isPermutation = Array.isArray(ordered) && ordered.length === tied.length &&
