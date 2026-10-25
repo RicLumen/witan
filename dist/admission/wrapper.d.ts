@@ -13,42 +13,25 @@ export declare class RestrictedReadSetupError extends Error {
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export declare const SETUP_OK_MARKER = ".setup-ok";
 /**
- * Final exit state of the sandboxed child, observed at classification
- * time (round-7 item P2): 'own' — the child ended by itself
- * (exitCode set); 'killed' — it was ended by a signal OUR terminate()
- * sent (signalCode set, terminate ran); 'external-signal' — it died by
- * a signal nobody in this run sent (signalCode set, terminate never
- * ran: self-kill, OOM killer, an external killer); 'unknown' — no exit
- * delivered yet. signalCode alone proves nothing about cause: our own
- * SIGTERM after an EPIPE can mask the child's imminent self-exit, and
- * an external signal during setup is a setup-side event, not proof of
- * a host transport fault.
- */
-export type RestrictedReadExitState = 'own' | 'killed' | 'external-signal' | 'unknown';
-/**
- * Pure end-of-run classification for runRestrictedRead (round-7 item
- * P2), unit-tested without a sandbox. The exit state MUST be the
- * final one, observed after the child has exited — NOT a snapshot
- * taken when the failure was recorded: Node delivers a stdin EPIPE
- * before the exit event (verified: /bin/false + 1 MiB stdin reports
- * EPIPE with exitCode and signalCode both null), so a stop-time
- * snapshot misreads a self-failed child as "still alive".
- * With the marker present the CLI ran, so any failure keeps its class;
+ * Pure end-of-run classification for runRestrictedRead (round-8 items
+ * P2-1/P2-2), unit-tested without a sandbox. Earlier rounds tried to
+ * infer the cause from exit state, grace expiry, and whether our
+ * terminate() ran — all three are refuted: Node delivers EPIPE before
+ * the exit event; any grace duration is arbitrary (a child slower
+ * than the grace still gets masked); and terminate() entry does not
+ * prove our signal caused the death (an external signal plus a
+ * stdio-holding grandchild reaches terminate with the mark set but
+ * no signal sent). The failure's own errno is the source evidence:
+ * with the marker present the CLI ran, so any failure keeps its class;
  * without it:
  * - no failure → setup failure;
  * - AbortError, SecurityFailure, RestrictedReadSetupError → as-is;
  * - TimeoutError (the host timer's named error) → ordinary, retryable;
- * - any other failure with the child ended on its own → setup failure
- *   (the setup failure itself or its consequence, e.g. the EPIPE from
- *   its early exit);
- * - any other failure with the child killed by our terminate() →
- *   ordinary (it was alive when stop ran, so the failure is a host
- *   transport issue);
- * - any other failure with the child dead by an external signal, or
- *   with no exit delivered → setup failure (fail closed: setup never
- *   completed and no host cause is proven).
+ * - stdin EPIPE → setup failure (the read end vanished, so the child
+ *   went away before setup completed);
+ * - any other failure → ordinary (a host transport fault).
  */
-export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitState: RestrictedReadExitState): void;
+export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean): void;
 /**
  * Pure failure-class preservation for stop()'s cleanup path (round-5
  * item P2): a cleanup failure must not demote the original failure's
