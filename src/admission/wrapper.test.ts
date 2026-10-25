@@ -58,6 +58,26 @@ describe('classifyRestrictedReadEnd (round-8 items P2-1/P2-2)', () => {
     expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
   });
 
+  it('an explicit non-EPIPE code wins over a message mentioning EPIPE (round-9 item P3)', () => {
+    const conflict = new Error('restricted-read stdin error: write EIO; previous EPIPE');
+    (conflict as { code?: string }).code = 'EIO';
+    expect(() => classifyRestrictedReadEnd(conflict, false)).toThrow(conflict);
+  });
+
+  it('a cleanup reconstruction preserves the errno code, so the EPIPE chain still classifies (round-9 item P2)', () => {
+    // The reviewer's chain: code-only EPIPE ('broken transport', no
+    // literal EPIPE in the message) + a cleanup failure. Without code
+    // preservation the wrapped error would lose its setup-failure
+    // evidence and downgrade to ordinary.
+    const codeOnly = new Error('broken transport');
+    (codeOnly as { code?: string }).code = 'EPIPE';
+    const afterCleanup = withCleanupSuffix(codeOnly, 'cleanup failed: permission denied');
+    expect((afterCleanup as { code?: string }).code).toBe('EPIPE');
+    expect(afterCleanup.message).toContain('broken transport');
+    expect(afterCleanup.message).toContain('cleanup failed: permission denied');
+    expect(() => classifyRestrictedReadEnd(afterCleanup, false)).toThrow(RestrictedReadSetupError);
+  });
+
   it('a host timeout, a pause, or a security/setup failure keeps its class; the marker preserves any failure', () => {
     const timeout = new Error('restricted-read timed out after 1000ms');
     timeout.name = 'TimeoutError';

@@ -77,19 +77,27 @@ export const SETUP_OK_MARKER = '.setup-ok';
 /**
  * Whether a failure is a stdin EPIPE (round-8 items P2-1/P2-2). EPIPE
  * means the pipe's read end vanished. Pre-marker, the read end is held
- * by the setup script (which never closes stdin) and its short-lived
- * helpers, so EPIPE proves the child went away — i.e. setup never
- * completed — regardless of exit-event timing, grace expiry, or who
- * sent which signal. A non-EPIPE stdin error (EIO and friends) is the
- * host reporting a fault on its own write path while the child may
- * still be alive, and is therefore ordinary. The code is preserved
- * when stdin errors are wrapped (see runRestrictedRead); the
- * message-prefix fallback covers wrapped errors whose code was lost,
- * bounded to our own stdin wrapper prefixes so an unrelated error
- * merely mentioning EPIPE cannot match.
+ * by the setup script (which never closes stdin), the unshare parent
+ * (--kill-child forks one that waits on the child), and short-lived
+ * helpers, so EPIPE proves the whole child tree went away — i.e. setup
+ * never completed — regardless of exit-event timing, grace expiry, or
+ * who sent which signal. A non-EPIPE stdin error (EIO and friends)
+ * does not prove read-end loss, so it stays ordinary (retryable);
+ * this is not a claim that every non-EPIPE error is provably
+ * host-caused, only that it carries no setup-failure evidence. The code
+ * is preserved when stdin errors are wrapped (see runRestrictedRead);
+ * the message-prefix fallback covers wrapped errors whose code was
+ * lost, bounded to our own stdin wrapper prefixes so an unrelated error
+ * merely mentioning EPIPE cannot match — and it never overrides an
+ * explicit non-EPIPE code (round-9 item P3).
  */
 function isStdinEpipeFailure(failure: Error): boolean {
-  if ((failure as { code?: unknown }).code === 'EPIPE') return true;
+  // Round-9 item P3: an explicit code is authoritative. The message
+  // fallback runs ONLY when no code is present — otherwise a
+  // non-EPIPE error whose message happens to mention EPIPE (history
+  // text, a wrapped cause) would be mis-upgraded to a setup failure.
+  const code = (failure as { code?: unknown }).code;
+  if (typeof code === 'string') return code === 'EPIPE';
   return (failure.message.startsWith('restricted-read stdin error:')
     || failure.message.startsWith('restricted-read failed to write prompt:'))
     && failure.message.includes('EPIPE');
@@ -147,19 +155,24 @@ export function classifyRestrictedReadEnd(failure: Error | undefined, markerPres
  */
 export function withCleanupSuffix(prev: Error | undefined, suffix: string): Error {
   const message = `${prev?.message ?? 'restricted-read'}; ${suffix}`;
-  if (prev instanceof SecurityFailure) return new SecurityFailure(message);
-  if (prev instanceof RestrictedReadSetupError) return new RestrictedReadSetupError(message);
-  if (prev?.name === 'AbortError') {
-    const aborted = new Error(message);
-    aborted.name = 'AbortError';
-    return aborted;
-  }
-  if (prev?.name === 'TimeoutError') {
-    const timedOut = new Error(message);
-    timedOut.name = 'TimeoutError';
-    return timedOut;
-  }
-  return new Error(message);
+  let out: Error;
+  if (prev instanceof SecurityFailure) out = new SecurityFailure(message);
+  else if (prev instanceof RestrictedReadSetupError) out = new RestrictedReadSetupError(message);
+  else if (prev?.name === 'AbortError') {
+    out = new Error(message);
+    out.name = 'AbortError';
+  } else if (prev?.name === 'TimeoutError') {
+    out = new Error(message);
+    out.name = 'TimeoutError';
+  } else out = new Error(message);
+  // Round-9 item P2: the classification contract is code-based, so a
+  // cleanup reconstruction must not drop the errno code — otherwise a
+  // code-only EPIPE (message without the literal 'EPIPE') that also
+  // suffers a cleanup failure would lose its setup-failure evidence
+  // and downgrade to an ordinary error.
+  const code = (prev as { code?: unknown })?.code;
+  if (typeof code === 'string') (out as { code?: string }).code = code;
+  return out;
 }
 
 export interface WrapperLayout {
