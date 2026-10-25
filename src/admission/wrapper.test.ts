@@ -106,4 +106,22 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('passes the prompt via stdin to the sandboxed process', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(join(docsDir, 'brief.md'), 'ALLOWED-DOC');
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/usr/bin' };
+    mkdirSync(layout.homeDir, { recursive: true });
+    try {
+      const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'HELLO-PROMPT' });
+      expect(result.code).toBe(0);
+      expect(result.output).toContain('HELLO-PROMPT');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
 });

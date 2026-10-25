@@ -45,7 +45,15 @@ export interface AIProvider {
   dispose?(): void | Promise<void>;
 }
 
-export interface ProviderCallOptions { signal?: AbortSignal }
+export interface ProviderCallOptions {
+  signal?: AbortSignal;
+  /**
+   * Per-call restricted-read docs (spec §5). When present AND the provider
+   * is configured for restricted read, the call runs sandboxed with exactly
+   * these docs readable; otherwise ignored (direct mode).
+   */
+  restrictedRead?: { docs: { name: string; content: string }[] };
+}
 
 /** Quota hints for scheduling (free tiers are thin). */
 export interface QuotaHints {

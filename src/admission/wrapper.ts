@@ -27,7 +27,7 @@
  * read-only binds below use the two-step form.
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { abortError, currentSignal, delay, throwIfAborted } from '../utils/cancellation.js';
 
@@ -56,6 +56,8 @@ export interface RestrictedReadCallOptions {
   proxyUrl: string;
   /** Extra allowlisted env vars (no credentials). */
   extraEnv?: Record<string, string>;
+  /** Prompt text written to the CLI's stdin (claude-code --print reads stdin). Absent = close stdin immediately. */
+  prompt?: string;
   /** Defaults to 10 minutes; 0 disables the request deadline. */
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -79,6 +81,29 @@ export function shellQuote(word: string): string {
   return `'${word.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Resolve a binary to an absolute host path (PATH search for bare names); null when not found (fail-closed). */
+export function resolveBinaryPath(binary: string): string | null {
+  if (binary.includes('/')) {
+    try {
+      return realpathSync(binary);
+    } catch {
+      return null;
+    }
+  }
+  const path = process.env.PATH ?? '';
+  for (const dir of path.split(':')) {
+    if (!dir) continue;
+    const candidate = join(dir, binary);
+    if (existsSync(candidate)) {
+      try {
+        return realpathSync(candidate);
+      } catch {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
 /** Resolve `unshare` via PATH; null when the backend is absent (fail-closed). */
 export function findUnshare(): string | null {
   const path = process.env.PATH ?? '';
@@ -145,6 +170,11 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   throwIfAborted(signal);
   const unshareBin = findUnshare();
   if (!unshareBin) throw new Error('restricted-read wrapper requires `unshare` (util-linux), which is not available; refusing to run unsandboxed (failIfUnavailable)');
+  // The sandbox binds tempDir over /tmp: a binary stored under /tmp would be
+  // hidden from itself at exec time. Fail closed instead of running blind.
+  if (options.binary === '/tmp' || options.binary.startsWith('/tmp/')) {
+    throw new Error('restricted-read binary must not live under /tmp (hidden by the sandbox bind); install it elsewhere');
+  }
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
   const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
   const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args), {
@@ -196,8 +226,10 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   try {
     if (signal?.aborted) onAbort();
     else {
-      try { child.stdin.end(); } catch (err) {
-        void stop(new Error(`restricted-read failed to close stdin: ${(err as Error).message}`)).catch(() => {});
+      try {
+        child.stdin.end(options.prompt);
+      } catch (err) {
+        void stop(new Error(`restricted-read failed to write prompt: ${(err as Error).message}`)).catch(() => {});
       }
     }
     await Promise.race([closedPromise, interrupted]);
