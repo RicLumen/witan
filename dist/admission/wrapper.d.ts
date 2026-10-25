@@ -13,22 +13,35 @@ export declare class RestrictedReadSetupError extends Error {
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export declare const SETUP_OK_MARKER = ".setup-ok";
 /**
- * Pure end-of-run classification for runRestrictedRead (round-5 item P2),
- * unit-tested without a sandbox. `exitedAtFailure` records whether the
- * child had already exited when the failure was first recorded (see
- * stop() below): it is what distinguishes a setup failure's
- * consequence (stdin EPIPE after an early exit) from a host transport
- * error while setup was still running. The marker rule: with the marker
- * present the CLI ran, so any failure keeps its class; without it:
+ * Final exit state of the sandboxed child, observed at classification
+ * time (round-6 item P2): 'own' — the child ended by itself
+ * (exitCode set); 'killed' — it was ended by a signal, in practice
+ * our terminate() (signalCode set); 'unknown' — no exit delivered yet.
+ */
+export type RestrictedReadExitState = 'own' | 'killed' | 'unknown';
+/**
+ * Pure end-of-run classification for runRestrictedRead (round-6 item
+ * P2), unit-tested without a sandbox. The exit state MUST be the
+ * final one, observed after the child has exited — NOT a snapshot
+ * taken when the failure was recorded: Node delivers a stdin EPIPE
+ * before the exit event (verified: /bin/false + 1 MiB stdin reports
+ * EPIPE with exitCode and signalCode both null, three times in a
+ * row), so a stop-time snapshot misreads a self-failed child as
+ * "still alive" and demotes its setup failure to an ordinary error.
+ * With the marker present the CLI ran, so any failure keeps its class;
+ * without it:
  * - no failure → setup failure;
  * - AbortError, SecurityFailure, RestrictedReadSetupError → as-is;
  * - TimeoutError (the host timer's named error) → ordinary, retryable;
- * - any other failure recorded after the child exited → setup failure
- *   (fail closed: it is the setup failure itself or its consequence);
- * - any other failure recorded while the child was alive → ordinary
- *   (a host transport error, not an integrity failure).
+ * - any other failure with the child ended on its own → setup failure
+ *   (the setup failure itself or its consequence, e.g. the EPIPE from
+ *   its early exit);
+ * - any other failure with the child killed → ordinary (the child was
+ *   alive when stop ran, so the failure is a host transport issue);
+ * - any other failure with no exit delivered → setup failure
+ *   (fail closed: setup never completed and no host cause is proven).
  */
-export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitedAtFailure: boolean): void;
+export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitState: RestrictedReadExitState): void;
 /**
  * Pure failure-class preservation for stop()'s cleanup path (round-5
  * item P2): a cleanup failure must not demote the original failure's
