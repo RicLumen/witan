@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { AuditLedger } from './audit.js';
 import { CallBudget, TokenBudget, meteredCall, type CallClass, type MeteringCtx } from './metering.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderStatus } from '../providers/types.js';
+import { SecurityFailure } from '../admission/security.js';
+import { withAbortSignal } from '../utils/cancellation.js';
 
 class RecordingProvider implements AIProvider {
   readonly name = 'p1';
@@ -45,5 +47,27 @@ describe('meteredCall docs forwarding', () => {
     const provider = new RecordingProvider();
     await meteredCall(ctx(), 'phase1', 'p1', provider, 'hello', 'phase1:p1');
     expect(provider.chats[0].options?.restrictedRead).toBeUndefined();
+  });
+
+  it('a SecurityFailure already produced beats a concurrent abort (round-3 item 4)', async () => {
+    // The provider aborts the run signal and then rejects securely.
+    // Without the observer, abortable() settles with AbortError and
+    // meteredCall degrades the call to absent (null); with it, the
+    // already-produced SecurityFailure propagates as a rejection.
+    const controller = new AbortController();
+    const provider: AIProvider = {
+      name: 'p1',
+      transport: 'mock',
+      model: 'mock',
+      toolPolicy: 'disabled',
+      checkAvailability: async () => ({ available: true, detail: 'mock' }),
+      chat: async () => {
+        controller.abort();
+        throw new SecurityFailure('breach');
+      },
+    } as unknown as AIProvider;
+    await expect(withAbortSignal(controller.signal, () =>
+      meteredCall(ctx(), 'phase1', 'p1', provider, 'hello', 'phase1:p1'),
+    )).rejects.toThrow(SecurityFailure);
   });
 });

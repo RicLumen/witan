@@ -138,6 +138,60 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
     expect(ok.status).not.toBe('blocked');
   });
 
+  it('refuses resume (as a refusal, not a failed settlement) when a frozen credential no longer resolves (round-3 item 2)', async () => {
+    const config = testConfig();
+    const checkpoint = baseCheckpoint();
+    checkpoint.frozen_roster.participants[0] = {
+      ...checkpoint.frozen_roster.participants[0], had_credential: true,
+    };
+    // Current config has no api_key for 'a', so the credential gate
+    // fires. It must throw ResumeRefusedError (checkpoint kept for a
+    // retry after the credential is restored), not an ordinary Error
+    // (which JobManager would terminal-settle, deleting the checkpoint).
+    await expect(deliberate('q', config, {
+      createProvider: () => stubProvider(),
+      resumeFrom: checkpoint,
+      evidenceByParticipant: { a: boundEvidence(BINDING.implementation, BINDING.configHash) },
+    })).rejects.toThrow(/no longer resolves/);
+  });
+
+  it('refuses resume when the frozen base_url carried embedded auth (round-3 item 2)', async () => {
+    const config = testConfig();
+    const checkpoint = baseCheckpoint();
+    checkpoint.frozen_roster.participants[0] = {
+      ...checkpoint.frozen_roster.participants[0], base_url_auth_stripped: true,
+    };
+    await expect(deliberate('q', config, {
+      createProvider: () => stubProvider(),
+      resumeFrom: checkpoint,
+      evidenceByParticipant: { a: boundEvidence(BINDING.implementation, BINDING.configHash) },
+    })).rejects.toThrow(/embedded auth/);
+  });
+
+  it("'unknown' phase is a legacy wildcard only for empty manifests (round-3 item 5)", async () => {
+    const config = testConfig();
+    const evidence = { a: boundEvidence(BINDING.implementation, BINDING.configHash) };
+    // Non-empty manifest + phase rewritten to 'unknown' must refuse.
+    const manifest = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const unknownSnapshot = issueCallSnapshot(manifest, 'a', 'unknown', 1000, 0);
+    await expect(deliberate('q', config, {
+      createProvider: () => stubProvider(),
+      resumeFrom: pendingRound1Checkpoint({ phase: 'round:1', responses: {}, callDocs: { a: { manifest, snapshot: unknownSnapshot } } }),
+      evidenceByParticipant: evidence,
+      restrictedReadDocs: () => [{ name: 'a.md', content: 'hello' }],
+    })).rejects.toThrow(/does not match current phase/);
+    // Legacy positive control: empty manifest + 'unknown' proceeds.
+    const emptyManifest = createManifest([]);
+    const legacySnapshot = issueCallSnapshot(emptyManifest, 'a', 'unknown', 1000, 0);
+    const ok = await deliberate('q', config, {
+      createProvider: () => stubProvider(),
+      resumeFrom: pendingRound1Checkpoint({ phase: 'round:1', responses: {}, callDocs: { a: { manifest: emptyManifest, snapshot: legacySnapshot } } }),
+      evidenceByParticipant: evidence,
+      restrictedReadDocs: () => [],
+    });
+    expect(ok.status).not.toBe('blocked');
+  });
+
   it('treats a resumed call with no frozen entry as a fresh call (no gate)', async () => {
     const config = testConfig();
     const checkpoint = pendingRound1Checkpoint({ phase: 'round:1', responses: {} });

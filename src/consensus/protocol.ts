@@ -969,6 +969,16 @@ export async function deliberateV2(
    * would silently re-target them; suppressing re-issues fresh.
    */
   const suppressedRestores = new Set<string>();
+  // A frozen label map is usable only if it covers exactly the current
+  // proposal set, bijectively. Shared by the phase-2 suppression
+  // pre-computation (before the pre-gate) and the phase-2 loop below —
+  // the two MUST agree, or a ballot suppressed by one and restored by
+  // the other would desynchronize the pre-gate's re-issue set.
+  const isValidLabelMap = (reused: Record<string, string> | undefined, pids: Set<string>): boolean => {
+    if (reused === undefined) return false;
+    const vals = Object.values(reused);
+    return vals.length === pids.size && vals.every((v) => pids.has(v)) && new Set(vals).size === vals.length;
+  };
   let pendingPhase = '';
   // Provider lookup for the phase-start frozen-docs pre-gate, declared
   // ahead of setPhasePending (which closes over it) and assigned at
@@ -989,22 +999,52 @@ export async function deliberateV2(
     if (opts.pendingHolder) {
       opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
     }
+    // Round-3 item 1a: the pre-gate must check a frozen entry against
+    // the caller that WILL issue that what — checking it against the
+    // snapshot's own participantId is a self-comparison (a
+    // 'phase2:bob' entry carrying alice's snapshot would verify
+    // against alice and pass, and only bob's per-call gate would catch
+    // it, after alice's concurrent ballot already dispatched). The
+    // concurrent phases are exactly the participant-keyed ones, so
+    // their callers are derivable from the what key; role calls
+    // (tiebreak, gray, select, authorize, phase4 advocate/critic) are
+    // sequential, so their per-call gates — which know the real
+    // caller — run before dispatch and the pre-gate defers identity
+    // to them (docs are still verified here).
+    const expectedCallerForWhat = (what: string): string | undefined => {
+      const m1 = /^phase1:([^:]+)$/.exec(what);
+      if (m1) return m1[1];
+      const m2 = /^phase2:([^:]+)$/.exec(what);
+      if (m2 && m2[1] !== 'tiebreak') return m2[1];
+      const m6 = /^phase6:([^:]+):r\d+$/.exec(what);
+      if (m6) return m6[1];
+      return undefined;
+    };
     // Round-2 item 2 phase-start pre-gate + item 3 carry-over: verify
     // EVERY unsettled frozen entry of this phase BEFORE any of its calls
     // is scheduled (per-call gates alone let an earlier call dispatch
     // before a later entry's mismatch is found), and carry the unsettled
     // entries into the in-flight map so a second pause before re-issue
     // still flushes them. Settled entries are skipped: their outputs
-    // stand and their docs are never re-issued. Runs with or without a
-    // holder: the gate must refuse before scheduling either way.
+    // stand and their docs are never re-issued — EXCEPT phase-2
+    // entries the labelMaps check will suppress (round-3 item 1b):
+    // suppression is pre-computed before the phase-2 pre-gate, so
+    // suppressed entries are verified like any unsettled entry. Runs
+    // with or without a holder: the gate must refuse before scheduling
+    // either way.
     if (restored?.callDocs) {
       for (const [what, entry] of Object.entries(restored.callDocs)) {
-        if (restored.responses?.[what]) continue;
-        const provider = available.get(entry.snapshot.participantId);
-        if (!provider) {
-          throw new ResumeRefusedError(`checkpoint: frozen call docs for unknown participant "${entry.snapshot.participantId}"; refusing resume`);
+        if (restored.responses?.[what] !== undefined && !suppressedRestores.has(what)) continue;
+        const expected = expectedCallerForWhat(what);
+        const callerId = expected ?? entry.snapshot.participantId;
+        if (expected !== undefined && entry.snapshot.participantId !== expected) {
+          throw new ResumeRefusedError(`checkpoint: frozen call docs for "${what}" belong to "${entry.snapshot.participantId}" but the call is issued by "${expected}"; refusing resume`);
         }
-        verifyResumeCallDocs(entry.snapshot.participantId, provider, what, entry);
+        const provider = available.get(callerId);
+        if (!provider) {
+          throw new ResumeRefusedError(`checkpoint: frozen call docs for unknown participant "${callerId}"; refusing resume`);
+        }
+        verifyResumeCallDocs(callerId, provider, what, entry);
         inFlightCallDocs.set(what, entry);
       }
       syncCallDocs();
@@ -1041,7 +1081,10 @@ export async function deliberateV2(
     if (frozen.snapshot.participantId !== providerId) {
       throw new ResumeRefusedError(`checkpoint: frozen call docs for participant "${frozen.snapshot.participantId}" do not belong to "${providerId}"; refusing resume`);
     }
-    if (frozen.snapshot.phase !== 'unknown' && frozen.snapshot.phase !== pendingPhase) {
+    // Round-3 item 5: 'unknown' is a legacy wildcard ONLY for
+    // pre-fix empty-docs snapshots (empty manifest + unknown phase).
+    const isLegacyUnknown = frozen.snapshot.phase === 'unknown' && frozen.manifest.entries.length === 0;
+    if (!isLegacyUnknown && frozen.snapshot.phase !== pendingPhase) {
       throw new ResumeRefusedError(`checkpoint: frozen call docs phase "${frozen.snapshot.phase}" does not match current phase "${pendingPhase}"; refusing resume`);
     }
     const cached = resumeVerifiedDocs.get(what);
@@ -1396,7 +1439,7 @@ export async function deliberateV2(
     if (resume) {
       frozenRoster = resume.frozen_roster;
       if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
-        throw new Error('checkpoint: frozen base_url carried embedded auth; refusing resume');
+        throw new ResumeRefusedError('checkpoint: frozen base_url carried embedded auth; refusing resume');
       }
       // Pre-scheduling credential boundary (mirrors v1): a frozen
       // participant whose credential no longer resolves refuses the
@@ -1662,6 +1705,23 @@ export async function deliberateV2(
 
     // ---- Phase 2：摘要盲投 ----
     if (!completed('phase2')) {
+    // Round-3 item 1b: the pre-gate runs before the labelMaps loop,
+    // but suppression (a restored ballot re-issued fresh under a new
+    // shuffle) is decided by that loop. Pre-compute suppression with
+    // the SAME validity formula, so the pre-gate verifies suppressed
+    // entries like any unsettled entry; the loop later re-adds the
+    // same keys (Set.add is idempotent) and drops the seeded holder
+    // copies.
+    if (resumePending?.phase === 'phase2') {
+      const pids = new Set(proposals.map((x) => x.proposal_id));
+      for (const p of proposals) {
+        const key = `phase2:${p.author}`;
+        if (resumePending.responses?.[key] !== undefined
+          && !isValidLabelMap(resumePending.labelMaps?.[p.author], pids)) {
+          suppressedRestores.add(key);
+        }
+      }
+    }
     setPhasePending('phase2');
     emit('phase 2/6: blind ballot on summaries');
     // Item 4 slice 3: the anonymized label mapping is per-voter
@@ -1688,11 +1748,7 @@ export async function deliberateV2(
       // (Proposals are restored from the checkpoint, so the current
       // set IS the paused run's set; the check is exact, not fuzzy.)
       const pids = new Set(proposals.map((x) => x.proposal_id));
-      const vals = reused ? Object.values(reused) : [];
-      const validMap = reused !== undefined
-        && vals.length === pids.size
-        && vals.every((v) => pids.has(v))
-        && new Set(vals).size === vals.length;
+      const validMap = isValidLabelMap(reused, pids);
       if (validMap) {
         for (const [label, pid] of Object.entries(reused!)) mapping.set(label, pid);
       } else {

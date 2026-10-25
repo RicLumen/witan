@@ -194,7 +194,11 @@ export class ClaudeCodeProvider extends CliProviderBase {
     const homeDir = config.homeDir ?? process.env.HOME;
     if (!homeDir) throw new Error('restricted-read requires a home directory to cover (fail-closed)');
     const binaryPath = resolveBinaryPath(this.binary);
-    if (!binaryPath) throw new Error(`restricted-read: cannot resolve binary ${this.binary}`);
+    // Round-3 item 6a: an admitted binary that vanished before launch
+    // is a drift/unresolvable case, not an ordinary failure — the
+    // SecurityFailure branch below must not be bypassable by deleting
+    // the binary after admission.
+    if (!binaryPath) throw new SecurityFailure(`restricted-read: cannot resolve binary ${this.binary}; refusing launch`);
     // Launch drift check (round-2 item 1): the binary must still be the
     // one admitted. Admission memoized the binding (content hash + stat
     // tuple); a live path or stat difference refuses the launch rather
@@ -268,8 +272,13 @@ export class ClaudeCodeProvider extends CliProviderBase {
       if (result.code !== 0) throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
       return this.parseOutput(result.output);
     } finally {
-      rmSync(docsDir, { recursive: true, force: true });
-      rmSync(tempDir, { recursive: true, force: true });
+      // Round-3 item 6c: cleanup must never replace the call's error
+      // (a SecurityFailure masked by an rmSync permission error would
+      // lose the security terminal). Leaking a temp dir is strictly
+      // better than masking a security failure; /tmp is reaped by OS.
+      for (const dir of [docsDir, tempDir]) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+      }
     }
   }
 }

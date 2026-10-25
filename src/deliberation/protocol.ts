@@ -253,7 +253,13 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     if (frozen.snapshot.participantId !== participantId) {
       throw new ResumeRefusedError(`checkpoint: frozen call docs for participant "${frozen.snapshot.participantId}" do not belong to "${participantId}"; refusing resume`);
     }
-    if (frozen.snapshot.phase !== 'unknown' && frozen.snapshot.phase !== phase) {
+    // Round-3 item 5: 'unknown' is a legacy wildcard ONLY for
+    // pre-fix empty-docs snapshots (empty manifest + unknown phase).
+    // A non-empty snapshot with phase rewritten to 'unknown' must be
+    // refused — otherwise the stage binding is bypassable by editing
+    // one field.
+    const isLegacyUnknown = frozen.snapshot.phase === 'unknown' && frozen.manifest.entries.length === 0;
+    if (!isLegacyUnknown && frozen.snapshot.phase !== phase) {
       throw new ResumeRefusedError(`checkpoint: frozen call docs phase "${frozen.snapshot.phase}" does not match current phase "${phase}"; refusing resume`);
     }
     const fresh = opts.restrictedReadDocs?.(participantId, phase) ?? [];
@@ -308,7 +314,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       throw new Error('checkpoint: v1 frozen roster is missing the summarizer seat; refusing resume');
     }
     if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
-      throw new Error('checkpoint: frozen base_url carried embedded auth; refusing resume');
+      throw new ResumeRefusedError('checkpoint: frozen base_url carried embedded auth; refusing resume');
     }
     // Pre-scheduling credential boundary: a frozen participant whose
     // credential no longer resolves must refuse the whole resume
@@ -322,7 +328,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         throw new ResumeRefusedError(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
       }
       if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
-        throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
+        throw new ResumeRefusedError(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
       }
       if (p.restricted_read && !current.restricted_read) {
         throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);

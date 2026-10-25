@@ -7,12 +7,14 @@ import {
   buildSandboxEnv,
   buildSandboxScript,
   buildUnshareArgs,
+  classifyRestrictedReadEnd,
   findUnshare,
   RestrictedReadSetupError,
   runRestrictedRead,
   shellQuote,
   type WrapperLayout,
 } from './wrapper.js';
+import { SecurityFailure } from './security.js';
 
 function probeUnshare(): boolean {
   try {
@@ -23,6 +25,25 @@ function probeUnshare(): boolean {
   }
 }
 const hasBackend = probeUnshare();
+
+describe('classifyRestrictedReadEnd (round-3 item 6b)', () => {
+  it('a host-killed run keeps its own class even without the marker', () => {
+    const timeout = new Error('timed out');
+    expect(() => classifyRestrictedReadEnd(timeout, false)).toThrow(timeout);
+    const abort = new Error('aborted');
+    abort.name = 'AbortError';
+    expect(() => classifyRestrictedReadEnd(abort, false)).toThrow(abort);
+    const security = new SecurityFailure('breach');
+    expect(() => classifyRestrictedReadEnd(security, false)).toThrow(security);
+    const setup = new RestrictedReadSetupError('spawn failed');
+    expect(() => classifyRestrictedReadEnd(setup, false)).toThrow(setup);
+  });
+
+  it('a self-exited run without the marker is a setup failure; with the marker it passes', () => {
+    expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
+    expect(() => classifyRestrictedReadEnd(undefined, true)).not.toThrow();
+  });
+});
 
 describe('shellQuote', () => {
   it('single-quotes words and escapes embedded quotes', () => {

@@ -53,7 +53,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { abortError, currentSignal, delay, throwIfAborted } from '../utils/cancellation.js';
+import { abortError, currentSignal, throwIfAborted } from '../utils/cancellation.js';
 import { SecurityFailure } from './security.js';
 
 /**
@@ -73,6 +73,22 @@ export class RestrictedReadSetupError extends Error {
 
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export const SETUP_OK_MARKER = '.setup-ok';
+
+/**
+ * Pure end-of-run classification for runRestrictedRead (round-3 item 6b),
+ * unit-tested without a sandbox. The marker is the signal ONLY when the
+ * child exited on its own (no failure set). A host-killed run — timeout,
+ * stdin/write error, abort — never established isolation but also never
+ * breached it, so its failure keeps its own class instead of being
+ * upgraded to a setup/security failure merely because the marker is
+ * absent. Throws the failure (or a setup error) or returns void.
+ */
+export function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean): void {
+  if (failure) throw failure;
+  if (!markerPresent) {
+    throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
+  }
+}
 
 export interface WrapperLayout {
   /** Host path of the published docs dir (already populated by the publisher). */
@@ -393,11 +409,17 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     }
   };
   const terminate = async (): Promise<void> => {
+    // Round-3 item 3: the grace wait must NOT depend on the run
+    // signal — delay(20, undefined) reads currentSignal() from ALS,
+    // which is already aborted when a security failure cancels the
+    // run, so the wait threw AbortError immediately and SIGKILL never
+    // ran. A plain setTimeout sleep is signal-free by construction.
+    const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
     for (const [sig, grace] of [['SIGTERM', TERM_GRACE_MS], ['SIGKILL', KILL_GRACE_MS]] as const) {
       if (child.exitCode !== null) return;
       await killGroup(sig);
       const until = Date.now() + grace;
-      while (child.exitCode === null && Date.now() < until) await delay(20, undefined);
+      while (child.exitCode === null && Date.now() < until) await sleep(20);
       if (child.exitCode !== null) return;
     }
     throw new Error('restricted-read child could not be reaped after SIGKILL');
@@ -469,26 +491,18 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     if (termination) await termination.catch(() => {});
     if (!closed) {
       await new Promise<void>((resolve, reject) => {
-        const exitTimer = setTimeout(() => reject(new Error(`${failure?.message ?? 'restricted-read'}; process pipes did not close after termination`)), KILL_GRACE_MS);
+        // Round-3 item 6c: a pipes-close timeout must not replace the
+        // failure that caused termination (a SecurityFailure would
+        // otherwise be demoted to an ordinary error here).
+        const exitTimer = setTimeout(() => reject(failure ?? new Error('restricted-read; process pipes did not close after termination')), KILL_GRACE_MS);
         void closedPromise.then(() => { clearTimeout(exitTimer); resolve(); });
       });
     }
-    // Setup/verification classification (round-2 item 5): a run that never
-    // reached exec never established isolation, whatever its exit code
-    // was — the marker, not the code, is the signal. Abort wins over the
-    // marker (a pause during setup is a pause, not a security failure).
-    // A timeout or I/O failure AFTER exec (marker present) stays an
-    // ordinary failure via `failure` below.
-    if (failure) {
-      if ((failure as Error).name === 'AbortError') throw failure;
-      if (!existsSync(join(options.layout.tempDir, SETUP_OK_MARKER))) {
-        throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
-      }
-      throw failure;
-    }
-    if (!existsSync(join(options.layout.tempDir, SETUP_OK_MARKER))) {
-      throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
-    }
+    // Setup/verification classification (round-3 item 6b, pure helper
+    // classifyRestrictedReadEnd above): the marker is the signal ONLY
+    // when the child exited on its own (no failure set). A host-killed
+    // run keeps its own failure class.
+    classifyRestrictedReadEnd(failure, existsSync(join(options.layout.tempDir, SETUP_OK_MARKER)));
     return { code, output, error };
   } finally {
     if (timer) clearTimeout(timer);
