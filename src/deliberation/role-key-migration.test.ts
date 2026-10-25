@@ -33,6 +33,11 @@ describe('migrateRoleKey', () => {
     expect(migrateRoleKey('phase2:tiebreak', ['alice', 'bob', 'carol'])).toBe('role:phase2:tiebreak');
   });
 
+  it('migrates the round-5 intermediate tiebreak key, with the same ballot exception (round-6 item P1)', () => {
+    expect(migrateRoleKey('phase2:tiebreak:decider', ['alice', 'bob', 'carol'])).toBe('role:phase2:tiebreak');
+    expect(migrateRoleKey('phase2:tiebreak:decider', ['alice', 'tiebreak:decider', 'carol'])).toBe('phase2:tiebreak:decider');
+  });
+
   it('leaves participant keys and unknown keys untouched', () => {
     expect(migrateRoleKey('phase1:alice', ['alice'])).toBe('phase1:alice');
     expect(migrateRoleKey('phase2:org:bob', ['org:bob'])).toBe('phase2:org:bob');

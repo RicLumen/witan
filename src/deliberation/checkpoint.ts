@@ -1164,6 +1164,11 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
  */
 export function migrateRoleKey(key: string, deliberators: readonly string[]): string {
   if (key === 'phase2:tiebreak') return deliberators.includes('tiebreak') ? key : 'role:phase2:tiebreak';
+  // Round-6 item P1: the round-5 build used 'phase2:tiebreak:decider'
+  // as the role key — checkpoints written by that build carry it.
+  // Same ballot exception: a deliberator literally named
+  // 'tiebreak:decider' keeps its ballot key.
+  if (key === 'phase2:tiebreak:decider') return deliberators.includes('tiebreak:decider') ? key : 'role:phase2:tiebreak';
   if (key === 'phase3:gray' || key === 'phase5:decider' || key === 'phase5:riskDisposition'
     || key === 'phase6:revise' || key === 'phase6:review' || key === 'phase6:authorize') return `role:${key}`;
   if (key.startsWith('phase4:') && /:(advocate|critic|fix|fixReview|riskDisposition)$/.test(key)) return `role:${key}`;
@@ -1263,9 +1268,9 @@ export function validateCheckpoint(v: unknown): Checkpoint {
   // `phase<N>:...` keys to the disjoint `role:...` namespace, so no
   // participant id can ever collide with a role key. Checkpoints
   // written by older code carry the old keys; translate them here —
-  // this pending copy is what both engines consume, so the migration
-  // takes effect for every resume path. New-scheme keys win if both
-  // are present.
+  // this pending copy is what the v2 engine consumes (v1 returns
+  // before this point and uses participant-id keys, so it needs no
+  // migration). New-scheme keys win if both are present.
   if (pending !== undefined) migrateRoleKeys(pending, base.frozen_roster.deliberators);
   if (!isObj(v.audit_digest)) fail('v2 audit_digest is required');
   if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {

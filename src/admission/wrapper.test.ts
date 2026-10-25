@@ -16,6 +16,7 @@ import {
   type WrapperLayout,
 } from './wrapper.js';
 import { SecurityFailure } from './security.js';
+import { createManifest } from './manifest.js';
 
 function probeUnshare(): boolean {
   try {
@@ -27,35 +28,40 @@ function probeUnshare(): boolean {
 }
 const hasBackend = probeUnshare();
 
-describe('classifyRestrictedReadEnd (round-5 item P2)', () => {
-  it('without the marker, a failure recorded after the child exited is a setup failure; recorded while alive it stays ordinary', () => {
-    // Setup failure's consequence: the child exited early, breaking
-    // the stdin pipe — must NOT surface as an ordinary I/O error.
-    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, true))
+describe('classifyRestrictedReadEnd (round-6 item P2)', () => {
+  it('without the marker, a child that ended on its own is a setup failure; a killed child stays ordinary', () => {
+    // The reviewer's /bin/false repro: EPIPE arrives BEFORE Node
+    // delivers the exit event, so a stop-time snapshot misread it as
+    // "still alive". The final exit state (exitCode set) proves the
+    // child failed by itself → setup failure, never ordinary.
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'own'))
       .toThrow(RestrictedReadSetupError);
-    // Host transport error while setup was still running (child alive
-    // at failure time): ordinary, not an integrity failure.
+    // Host transport error with the child killed by stop: the child
+    // was alive when the failure was recorded → ordinary.
     const hostWrite = new Error('restricted-read failed to write prompt: host write EIO');
-    expect(() => classifyRestrictedReadEnd(hostWrite, false, false)).toThrow(hostWrite);
-    expect(() => classifyRestrictedReadEnd(undefined, false, false)).toThrow(RestrictedReadSetupError);
+    expect(() => classifyRestrictedReadEnd(hostWrite, false, 'killed')).toThrow(hostWrite);
+    // No exit delivered at all: fail closed.
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'unknown'))
+      .toThrow(RestrictedReadSetupError);
+    expect(() => classifyRestrictedReadEnd(undefined, false, 'own')).toThrow(RestrictedReadSetupError);
   });
 
-  it('a host timeout, a pause, or a security/setup failure keeps its class with or without the marker', () => {
+  it('a host timeout, a pause, or a security/setup failure keeps its class regardless of exit state', () => {
     const timeout = new Error('restricted-read timed out after 1000ms');
     timeout.name = 'TimeoutError';
-    expect(() => classifyRestrictedReadEnd(timeout, false, false)).toThrow(timeout);
-    expect(() => classifyRestrictedReadEnd(timeout, false, true)).toThrow(timeout);
+    expect(() => classifyRestrictedReadEnd(timeout, false, 'own')).toThrow(timeout);
+    expect(() => classifyRestrictedReadEnd(timeout, false, 'killed')).toThrow(timeout);
     const abort = new Error('aborted');
     abort.name = 'AbortError';
-    expect(() => classifyRestrictedReadEnd(abort, false, true)).toThrow(abort);
-    expect(() => classifyRestrictedReadEnd(abort, true, false)).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, false, 'own')).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, true, 'killed')).toThrow(abort);
     const security = new SecurityFailure('breach');
-    expect(() => classifyRestrictedReadEnd(security, false, true)).toThrow(security);
+    expect(() => classifyRestrictedReadEnd(security, false, 'own')).toThrow(security);
     const setup = new RestrictedReadSetupError('spawn failed');
-    expect(() => classifyRestrictedReadEnd(setup, false, false)).toThrow(setup);
+    expect(() => classifyRestrictedReadEnd(setup, false, 'killed')).toThrow(setup);
     const ordinary = new Error('plain failure');
-    expect(() => classifyRestrictedReadEnd(ordinary, true, false)).toThrow(ordinary);
-    expect(() => classifyRestrictedReadEnd(undefined, true, false)).not.toThrow();
+    expect(() => classifyRestrictedReadEnd(ordinary, true, 'own')).toThrow(ordinary);
+    expect(() => classifyRestrictedReadEnd(undefined, true, 'killed')).not.toThrow();
   });
 });
 
@@ -188,6 +194,30 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'HELLO-PROMPT' });
       expect(result.code).toBe(0);
       expect(result.output).toContain('HELLO-PROMPT');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('a setup failure (manifest mismatch, no marker) with a large prompt is a setup failure, not an ordinary EPIPE (round-6 item P2)', async () => {
+    // The reviewer's repro: EPIPE arrives BEFORE Node delivers the
+    // exit event, so a stop-time exit snapshot misread the self-failed
+    // child as "still alive" and demoted its setup failure. Judging by
+    // the final exit state (exitCode set, no marker) must yield a
+    // setup failure. Manifest verification runs before the marker
+    // touch, so a tampered manifest forces the no-marker exit-125
+    // path even in an environment where the sandbox starts fine.
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    const homeDir = join(root, 'home');
+    for (const d of [docsDir, tempDir, homeDir]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(docsDir, 'brief.md'), 'ALLOWED-DOC');
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: '/usr/bin' };
+    const tampered = createManifest([{ name: 'brief.md', content: 'TAMPERED' }]);
+    try {
+      await expect(runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'x'.repeat(1024 * 1024), manifest: tampered }))
+        .rejects.toThrow(RestrictedReadSetupError);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
