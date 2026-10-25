@@ -35,7 +35,9 @@ describe.skipIf(!probeUnshare())('ClaudeCodeProvider restricted-read mode', () =
     const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
     const homeDir = join(root, 'home');
     mkdirSync(homeDir, { recursive: true });
-    const script = join(root, 'fake-claude');
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const script = join(binDir, 'fake-claude');
     writeFileSync(script, fakeScript, 'utf8');
     chmodSync(script, 0o755);
     const provider = new ClaudeCodeProvider({
@@ -60,7 +62,9 @@ describe.skipIf(!probeUnshare())('ClaudeCodeProvider restricted-read mode', () =
     const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
     const homeDir = join(root, 'home');
     mkdirSync(homeDir, { recursive: true });
-    const script = join(root, 'fake-claude');
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const script = join(binDir, 'fake-claude');
     writeFileSync(script, fakeScript, 'utf8');
     chmodSync(script, 0o755);
     const provider = new ClaudeCodeProvider({
@@ -73,6 +77,50 @@ describe.skipIf(!probeUnshare())('ClaudeCodeProvider restricted-read mode', () =
       expect(result).toContain('HELLO');
       expect(result).toContain('SANDBOXED');
       expect(result).not.toContain('DOC-CONTENT');
+    } finally {
+      await provider.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('runs a shim chain whose real binary lives under a covered home (kept dir)', async () => {
+    // Production shape: ~/workspace/bin/claude (shim) execs into
+    // ~/.npm-global (covered home). The shim's target tree must be kept.
+    const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
+    const homeDir = join(root, 'home');
+    const binDir = join(homeDir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(homeDir, 'secret.txt'), 'HOME-SECRET');
+    const real = join(binDir, 'real-claude');
+    writeFileSync(real, `#!/bin/sh
+echo "PROMPT-START"
+cat
+echo "PROMPT-END"
+echo "DOCS-START"
+cat /tmp/docs/brief.md
+echo "DOCS-END"
+cat ${homeDir}/secret.txt 2>/dev/null || echo "SECRET-DENIED"
+exit 0
+`, 'utf8');
+    chmodSync(real, 0o755);
+    const shimDir = join(root, 'shim');
+    mkdirSync(shimDir, { recursive: true });
+    const shim = join(shimDir, 'shim-claude');
+    writeFileSync(shim, `#!/bin/sh\nexec ${real} "$@"\n`, 'utf8');
+    chmodSync(shim, 0o755);
+    const provider = new ClaudeCodeProvider({
+      name: 'a',
+      binary: shim,
+      restrictedRead: { proxyUrl: 'http://127.0.0.1:9', homeDir, coverDirs: [], keepDirs: [binDir] },
+    });
+    try {
+      const result = await provider.chat([{ role: 'user', content: 'HELLO' }], undefined, {
+        restrictedRead: { docs: [{ name: 'brief.md', content: 'DOC-CONTENT' }] },
+      });
+      expect(result).toContain('HELLO');
+      expect(result).toContain('DOC-CONTENT');
+      expect(result).toContain('SECRET-DENIED');
+      expect(result).not.toContain('HOME-SECRET');
     } finally {
       await provider.dispose();
       rmSync(root, { recursive: true, force: true });

@@ -33,6 +33,12 @@ export interface ClaudeCodeRestrictedReadConfig {
   homeDir?: string;
   /** Additional host trees to cover (repo, state dir). */
   coverDirs?: string[];
+  /**
+   * Host trees re-bound read-only after covering: CLI install subtrees
+   * that live under a covered tree (e.g. ~/.npm-global when the binary is
+   * a shim execing into it). Must not contain any covered tree.
+   */
+  keepDirs?: string[];
 }
 
 export class ClaudeCodeProvider extends CliProviderBase {
@@ -98,7 +104,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
       const result = await runRestrictedRead({
         binary: binaryPath,
         args: this.buildRestrictedArgs(),
-        layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath) },
+        layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
         proxyUrl: config.proxyUrl,
         proxyEnvVar: config.proxyEnvVar,
         prompt: this.buildPrompt(messages, systemPrompt),

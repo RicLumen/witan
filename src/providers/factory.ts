@@ -80,6 +80,7 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
           proxyEnvVar: cfg.restricted_read.proxy_env_var,
           homeDir: cfg.restricted_read.home_dir,
           coverDirs: cfg.restricted_read.cover_dirs,
+          keepDirs: cfg.restricted_read.keep_dirs,
         } : undefined,
       });
       break;

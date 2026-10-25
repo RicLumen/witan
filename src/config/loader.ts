@@ -165,6 +165,11 @@ export function validateConfig(config: WitanConfig): void {
           throw new Error(`Participant "${id}": restricted_read.cover_dirs must be an array of non-empty strings`);
         }
       }
+      if (r.keep_dirs !== undefined) {
+        if (!Array.isArray(r.keep_dirs) || r.keep_dirs.some((d) => typeof d !== 'string' || !d.trim())) {
+          throw new Error(`Participant "${id}": restricted_read.keep_dirs must be an array of non-empty strings`);
+        }
+      }
       // Only claude-code reads this field. Warn rather than silently ignoring:
       // a user who sets it on another transport must not believe they are sandboxed.
       if (p.transport !== 'claude-code') {

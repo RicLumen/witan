@@ -55,6 +55,18 @@ describe('buildSandboxScript', () => {
     expect(script).toContain(`'--tools' 'Read'`);
   });
 
+  it('keeps listed subtrees read-only after covering, in order', () => {
+    const script = buildSandboxScript({ ...layout, keepDirs: ['/home/user/.npm-global'] }, '/usr/bin/claude', ['--print']);
+    const order = ['--bind \'/home/user/.npm-global\' \'/tmp/call-tmp/.keep-0\'',
+      'tmpfs \'/home/user\'', '--bind \'/tmp/call-tmp/.keep-0\' \'/home/user/.npm-global\'',
+      'remount,ro,bind \'/home/user/.npm-global\'', '--bind \'/usr/bin\' \'/usr/bin\''];
+    let last = -1;
+    for (const fragment of order) {
+      const index = script.indexOf(fragment);
+      expect(index).toBeGreaterThan(last);
+      last = index;
+    }
+  });
   it('builds unshare argv with namespaces, fork, and kill-child', () => {
     const args = buildUnshareArgs('/usr/bin/unshare', layout, '/usr/bin/claude', ['--print']);
     expect(args.slice(0, 6)).toEqual(['--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child']);
@@ -120,6 +132,53 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'HELLO-PROMPT' });
       expect(result.code).toBe(0);
       expect(result.output).toContain('HELLO-PROMPT');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('re-binds kept subtrees of a covered home, but not the rest', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const fakeHome = join(root, 'home');
+    const kept = join(fakeHome, 'kept');
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(kept, { recursive: true });
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(join(kept, 'file.txt'), 'KEPT-CONTENT');
+    writeFileSync(join(fakeHome, 'secret.txt'), 'COVERED-SECRET');
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin', keepDirs: [kept] };
+    try {
+      const keptRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(kept, 'file.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(keptRun.code).toBe(0);
+      expect(keptRun.output).toContain('KEPT-CONTENT');
+      const secretRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(secretRun.code).not.toBe(0);
+      expect(secretRun.output).not.toContain('COVERED-SECRET');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('fails closed on keepDirs that re-expose covered trees or do not exist', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const fakeHome = join(root, 'home');
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    const base: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin' };
+    try {
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [fakeHome] }, proxyUrl: 'http://127.0.0.1:9' }))
+        .rejects.toThrow(/must not contain/);
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [join(root, 'missing')] }, proxyUrl: 'http://127.0.0.1:9' }))
+        .rejects.toThrow(/does not exist/);
+      // binaryDir containing a covered tree would shadow the cover (plain
+      // binds do not replicate submounts): fail closed, do not run blind.
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, binaryDir: root }, proxyUrl: 'http://127.0.0.1:9' }))
+        .rejects.toThrow(/must not contain covered/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

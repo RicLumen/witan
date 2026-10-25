@@ -56,6 +56,8 @@ export interface ParticipantConfig {
     home_dir?: string;
     /** Additional host trees to cover (repo, state dir). */
     cover_dirs?: string[];
+    /** Host trees re-bound read-only after covering (CLI install subtrees under a covered tree). */
+    keep_dirs?: string[];
   };
 }
 

@@ -58,6 +58,7 @@ participants:
       proxy_env_var: ANTHROPIC_BASE_URL  # 默认值，可省略
       home_dir: /home/user               # 默认 $HOME，可省略
       cover_dirs: [/home/user/repo]      # 需遮蔽的其他宿主目录，可省略
+      keep_dirs: [/home/user/.npm-global] # 遮蔽后仍需只读恢复的安装子树（如 shim 链的目标），可省略
 ```
 
 配置该字段后，该 participant 的每次调用都在 unshare 沙箱内运行，只读
