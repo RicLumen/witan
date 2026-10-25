@@ -24,6 +24,7 @@ import { CliProviderBase, type CliProviderOptions } from './base.js';
 import { publishCallDocs } from '../../admission/publisher.js';
 import { resolveBinaryPath, runRestrictedRead } from '../../admission/wrapper.js';
 import { hashCanonicalConfig } from '../../admission/evidence.js';
+import { issueCallSnapshot, type CallSnapshot, type DocumentManifest } from '../../admission/manifest.js';
 import type { ChatMessage, ProviderCallOptions } from '../types.js';
 import { currentSignal } from '../../utils/cancellation.js';
 
@@ -46,6 +47,14 @@ export interface ClaudeCodeRestrictedReadConfig {
 export class ClaudeCodeProvider extends CliProviderBase {
   readonly transport = 'claude-code';
   private readonly restrictedReadConfig?: ClaudeCodeRestrictedReadConfig;
+  private callCounter = 0;
+  /**
+   * Last issued call snapshot (set at publish time, BEFORE spawn, so the
+   * engine can capture it for in-flight calls too). The engine attaches
+   * it to the call's pending record; on resume, the supplier's docs must
+   * verify against this frozen manifest (spec §6), else resume refuses.
+   */
+  lastCallSnapshot?: { snapshot: CallSnapshot; manifest: DocumentManifest };
 
   constructor(opts: CliProviderOptions & { restrictedRead?: ClaudeCodeRestrictedReadConfig }) {
     super(opts);
@@ -127,7 +136,11 @@ export class ClaudeCodeProvider extends CliProviderBase {
     const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
     const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
     try {
-      publishCallDocs(docsDir, docs);
+      const { manifest } = publishCallDocs(docsDir, docs);
+      // Bind the call to participant × phase × manifest BEFORE spawn, so
+      // the snapshot exists for the whole call (including in-flight).
+      const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
+      this.lastCallSnapshot = { snapshot, manifest };
       const result = await runRestrictedRead({
         binary: binaryPath,
         args: this.buildRestrictedArgs(),
@@ -136,6 +149,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
         proxyEnvVar: config.proxyEnvVar,
         prompt: this.buildPrompt(messages, systemPrompt),
         signal: currentSignal(options?.signal),
+        manifest,
       });
       if (result.code !== 0) throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
       return this.parseOutput(result.output);

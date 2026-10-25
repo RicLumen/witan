@@ -986,6 +986,7 @@ export async function deliberateV2(
       // every fresh call carries its own phase key. Restored calls return
       // above and never reach the supplier.
       docs: opts.restrictedReadDocs?.(providerId, pendingPhase),
+      phase: pendingPhase,
     });
     // Caller abort stops the run (v1 rule): meteredCall absorbs an
     // abort as a per-call null, but a cancelled run must NOT degrade

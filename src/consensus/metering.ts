@@ -259,7 +259,7 @@ export async function meteredCall(
   provider: AIProvider,
   prompt: string,
   what: string,
-  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[] } = {}
+  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[]; phase?: string } = {}
 ): Promise<string | null> {
   mctx.calls.consume(cls);
   const inputTokens = estimateTokens(prompt);
@@ -283,7 +283,7 @@ export async function meteredCall(
       const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
       const text = await abortable(provider.chat(messages, undefined, {
       signal,
-      ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs } } : {}),
+      ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs, ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
     }), signal);
       usage.outputTokens = estimateTokens(text);
       if (usage.outputTokens > OUTPUT_CAPS[cls]) {

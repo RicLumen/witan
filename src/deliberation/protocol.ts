@@ -376,10 +376,10 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   const quotaOf = (id: string) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
   const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> =>
     scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
-  /** Restricted-read docs for one call: supplier result, or undefined (prompts unchanged). */
+  /** Restricted-read docs for one call: supplier result, or undefined (prompts unchanged). The phase travels with non-empty docs so the provider can bind the call snapshot to participant × phase; empty-docs calls publish an empty manifest with phase 'unknown'. */
   const chatOptions = (id: string, phase: string): ProviderCallOptions | undefined => {
     const docs = opts.restrictedReadDocs?.(id, phase);
-    return docs && docs.length > 0 ? { restrictedRead: { docs } } : undefined;
+    return docs && docs.length > 0 ? { restrictedRead: { docs, phase } } : undefined;
   };
 
   function emitCheckpointFor(phase: string): void {

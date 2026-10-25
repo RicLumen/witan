@@ -63,11 +63,11 @@ export function createManifest(files: { name: string; content: string }[], now =
   return { id, entries, createdAt: now };
 }
 
-/** Issue one call's snapshot, bound to manifest + participant + phase. */
-export function issueCallSnapshot(manifest: DocumentManifest, participantId: string, phase: string, now = Date.now()): CallSnapshot {
+/** Issue one call's snapshot, bound to manifest + participant + phase. The optional nonce disambiguates same-millisecond calls with identical inputs (the provider's per-call counter). */
+export function issueCallSnapshot(manifest: DocumentManifest, participantId: string, phase: string, now = Date.now(), nonce?: string | number): CallSnapshot {
   if (!participantId || !phase) throw new Error('call snapshot requires participantId and phase');
   return {
-    snapshotId: sha256Hex(`${manifest.id}\n${participantId}\n${phase}\n${now}`),
+    snapshotId: sha256Hex(`${manifest.id}\n${participantId}\n${phase}\n${now}\n${nonce ?? ''}`),
     manifestId: manifest.id,
     participantId,
     phase,

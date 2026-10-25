@@ -99,6 +99,13 @@ export interface RestrictedReadCallOptions {
   /** Defaults to 10 minutes; 0 disables the request deadline. */
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Manifest the published docs must still match at spawn time. The setup
+   * script re-hashes the staged docs against it before exec and aborts
+   * with exit 125 on any mismatch (same-call tamper, spec §3) — so the
+   * snapshot is verified on the production path, not only in unit tests.
+   */
+  manifest?: import('./manifest.js').DocumentManifest;
 }
 
 export interface RestrictedReadResult {
@@ -164,7 +171,7 @@ export function findUnshare(): string | null {
  * before the docs bind. Paths come from the layout, never from $HOME
  * inside (spawn env sets HOME to the private temp dir).
  */
-export function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[]): string {
+export function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string {
   const staging = join(layout.tempDir, DOCS_STAGING_NAME);
   const fakeProc = '/tmp/fakeproc';
   const keeps = layout.keepDirs ?? [];
@@ -194,6 +201,18 @@ export function buildSandboxScript(layout: WrapperLayout, binary: string, args: 
   lines.push(`mkdir -p ${shellQuote(staging)}`);
   lines.push(`mount --bind ${shellQuote(layout.docsDir)} ${shellQuote(staging)}`);
   lines.push(`mount -o remount,ro,bind ${shellQuote(staging)}`);
+  // Spawn-time snapshot verification (spec §3): re-hash the staged docs
+  // against the publish manifest BEFORE the /tmp rbind and exec. A
+  // mismatch aborts with 125 before the CLI ever runs, so a same-call
+  // mutation of the staged docs cannot reach the model. New calls carry
+  // their own manifest and never hit this path with a stale one.
+  if (manifest) {
+    for (const entry of manifest.entries) {
+      const target = join(staging, entry.name);
+      lines.push(`test -f ${shellQuote(target)} && test ! -L ${shellQuote(target)} || exit 125`);
+      lines.push(`test "$(sha256sum ${shellQuote(target)} | cut -d' ' -f1)" = ${shellQuote(entry.sha256)} || exit 125`);
+    }
+  }
   lines.push(`mount --rbind ${shellQuote(layout.tempDir)} /tmp`);
   // Fake /proc, staged at /tmp/fakeproc (the rebound tempDir, writable)
   // AFTER the /tmp rbind, for the ordering reason above. Sources must
@@ -236,10 +255,10 @@ export function buildSandboxScript(layout: WrapperLayout, binary: string, args: 
 }
 
 /** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[]): string[] {
+export function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[] {
   return [
     '--user', '--map-root-user', '--mount', '--kill-child',
-    '/bin/sh', '-c', buildSandboxScript(layout, binary, args),
+    '/bin/sh', '-c', buildSandboxScript(layout, binary, args, manifest),
   ];
 }
 
@@ -313,7 +332,7 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   }
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
   const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
-  const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args), {
+  const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args, options.manifest), {
     cwd: options.layout.tempDir,
     detached: process.platform !== 'win32',
     windowsHide: true,

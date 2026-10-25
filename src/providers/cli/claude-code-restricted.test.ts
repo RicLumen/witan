@@ -142,4 +142,44 @@ exit 0
       rmSync(root, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('binds each call to a participant × phase snapshot (P1-3)', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
+    const homeDir = join(root, 'home');
+    mkdirSync(homeDir, { recursive: true });
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const script = join(binDir, 'fake-claude');
+    writeFileSync(script, fakeScript, 'utf8');
+    chmodSync(script, 0o755);
+    const provider = new ClaudeCodeProvider({
+      name: 'a',
+      binary: script,
+      restrictedRead: { proxyUrl: 'http://127.0.0.1:9', homeDir, coverDirs: [] },
+    });
+    try {
+      await provider.chat([{ role: 'user', content: 'ONE' }], undefined, {
+        restrictedRead: { docs: [{ name: 'brief.md', content: 'DOC-ONE' }], phase: 'deliberate' },
+      });
+      const first = provider.lastCallSnapshot;
+      expect(first).toBeDefined();
+      expect(first!.snapshot.participantId).toBe('a');
+      expect(first!.snapshot.phase).toBe('deliberate');
+      expect(first!.snapshot.manifestId).toBe(first!.manifest.id);
+      expect(first!.manifest.entries).toEqual([{ name: 'brief.md', bytes: 7, sha256: expect.any(String) }]);
+      // A new call with different docs is a legitimate new publication:
+      // new manifest, new snapshot id, same participant × phase binding.
+      await provider.chat([{ role: 'user', content: 'TWO' }], undefined, {
+        restrictedRead: { docs: [{ name: 'brief.md', content: 'DOC-TWO' }], phase: 'deliberate' },
+      });
+      const second = provider.lastCallSnapshot;
+      expect(second!.snapshot.snapshotId).not.toBe(first!.snapshot.snapshotId);
+      expect(second!.manifest.id).not.toBe(first!.manifest.id);
+      expect(second!.snapshot.participantId).toBe('a');
+      expect(second!.snapshot.phase).toBe('deliberate');
+    } finally {
+      await provider.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
 });

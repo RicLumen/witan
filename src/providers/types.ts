@@ -62,7 +62,7 @@ export interface ProviderCallOptions {
    * is configured for restricted read, the call runs sandboxed with exactly
    * these docs readable; otherwise ignored (direct mode).
    */
-  restrictedRead?: { docs: { name: string; content: string }[] };
+  restrictedRead?: { docs: { name: string; content: string }[]; phase?: string };
 }
 
 /** Quota hints for scheduling (free tiers are thin). */

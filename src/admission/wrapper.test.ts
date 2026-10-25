@@ -212,3 +212,37 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     }
   }, 30000);
 });
+
+describe.skipIf(!hasBackend)('runRestrictedRead spawn-time manifest verification (P1-3)', () => {
+  it('runs when staged docs match the manifest, aborts before exec on mismatch', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(join(docsDir, 'brief.md'), 'DOC-CONTENT', 'utf8');
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/bin' };
+    mkdirSync(layout.homeDir, { recursive: true });
+    const { createManifest } = await import('./manifest.js');
+    const good = createManifest([{ name: 'brief.md', content: 'DOC-CONTENT' }]);
+    const tampered: typeof good = { ...good, entries: [{ name: 'brief.md', bytes: 11, sha256: 'deadbeef' }] };
+    try {
+      const ok = await runRestrictedRead({
+        binary: '/bin/sh', args: ['-c', 'echo MARKER-RAN'],
+        layout, proxyUrl: 'http://127.0.0.1:9', manifest: good,
+      });
+      expect(ok.code).toBe(0);
+      expect(ok.output).toContain('MARKER-RAN');
+      // Same staged docs, tampered manifest: the setup script must abort
+      // (exit 125) BEFORE exec, so the marker never appears.
+      const bad = await runRestrictedRead({
+        binary: '/bin/sh', args: ['-c', 'echo MARKER-RAN'],
+        layout, proxyUrl: 'http://127.0.0.1:9', manifest: tampered,
+      });
+      expect(bad.code).toBe(125);
+      expect(bad.output).not.toContain('MARKER-RAN');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+});
