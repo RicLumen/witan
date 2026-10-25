@@ -284,7 +284,11 @@ export async function meteredCall(
       const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
       const text = await abortable(provider.chat(messages, undefined, {
       signal,
-      ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs, ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
+      // The phase ALWAYS travels with the docs (possibly empty), so a
+      // restricted provider binds every call's snapshot to participant ×
+      // phase — empty-docs calls no longer fall back to phase 'unknown'.
+      // Direct providers ignore these options.
+      ...(opts.docs !== undefined || opts.phase !== undefined ? { restrictedRead: { docs: opts.docs ?? [], ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
       ...(opts.onCallSnapshot ? { onCallSnapshot: opts.onCallSnapshot } : {}),
     }), signal);
       usage.outputTokens = estimateTokens(text);

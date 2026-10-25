@@ -59,8 +59,19 @@ export function createManifest(files: { name: string; content: string }[], now =
       return { name, bytes: Buffer.byteLength(content, 'utf8'), sha256: sha256Hex(content) };
     })
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  const id = sha256Hex(entries.map((e) => `${e.name}\n${e.bytes}\n${e.sha256}`).join('\n'));
+  const id = manifestIdForEntries(entries);
   return { id, entries, createdAt: now };
+}
+
+/**
+ * The manifest id formula, factored out so checkpoint validation and
+ * rebuild checks can verify a persisted manifest's self-consistency
+ * (entries ⟹ id) without re-hashing file contents. Entries are sorted
+ * before hashing, exactly as createManifest does.
+ */
+export function manifestIdForEntries(entries: { name: string; bytes: number; sha256: string }[]): string {
+  const sorted = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return sha256Hex(sorted.map((e) => `${e.name}\n${e.bytes}\n${e.sha256}`).join('\n'));
 }
 
 /** Issue one call's snapshot, bound to manifest + participant + phase. The optional nonce disambiguates same-millisecond calls with identical inputs (the provider's per-call counter). */
@@ -90,6 +101,12 @@ export function verifyCallDocs(snapshot: CallSnapshot, manifest: DocumentManifes
 
 /** Resume rebuild (spec §6): persisted manifest + contents must re-hash identically, else refuse. */
 export function rebuildCallInputs(persisted: DocumentManifest, files: { name: string; content: string }[]): { ok: boolean; reason?: string } {
+  // Self-consistency first: a persisted entry tampered in place (id
+  // unchanged) must be rejected even though the rebuilt-from-files
+  // manifest would still match — the persisted list itself is corrupt.
+  if (manifestIdForEntries(persisted.entries) !== persisted.id) {
+    return { ok: false, reason: 'persisted manifest entries inconsistent with manifest id' };
+  }
   let rebuilt: DocumentManifest;
   try {
     rebuilt = createManifest(files);

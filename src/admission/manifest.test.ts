@@ -60,4 +60,19 @@ describe('call snapshot lifecycle', () => {
     expect(rebuildCallInputs(persisted, [{ name: 'brief.md', content: 'other' }, files[1]]).ok).toBe(false);
     expect(rebuildCallInputs(persisted, [files[0]]).ok).toBe(false);
   });
+
+  it('rejects a persisted manifest whose entries are inconsistent with its id (round-2 item 7)', () => {
+    const persisted = createManifest(files);
+    // The reviewer's round-2 repro, verbatim in effect: only the
+    // persisted entry's sha256 is tampered, id and files unchanged.
+    // Previously this returned ok:true (the tampered entry was never
+    // used, but the corruption itself was not rejected).
+    const tampered = {
+      ...persisted,
+      entries: [{ ...persisted.entries[0], sha256: 'deadbeef' }, persisted.entries[1]],
+    };
+    const result = rebuildCallInputs(tampered, files);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/inconsistent with manifest id/);
+  });
 });

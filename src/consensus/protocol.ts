@@ -18,7 +18,7 @@ import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import type { PendingCallDocs, PendingStage } from '../deliberation/checkpoint.js';
 import { verifyCallDocs } from '../admission/manifest.js';
-import { abortError, currentSignal } from '../utils/cancellation.js';
+import { abortError, currentSignal, withAbortSignal } from '../utils/cancellation.js';
 import {
   type AuthorizeVerdict,
   type BallotV1,
@@ -101,6 +101,7 @@ import {
   type V2CheckpointState,
   type V2DirectionSnapshot,
   projectFrozenParticipant,
+  ResumeRefusedError,
   validateCheckpoint,
   validateV2CheckpointState,
   V2_PHASE_ORDER,
@@ -837,7 +838,17 @@ export async function deliberateV2(
   config: WitanConfig,
   opts: ConsensusOptions = {}
 ): Promise<ConsensusResultV2> {
-  return withConsensusProviders(async () => {
+  // Run-level cancel scope (round-2 item 4): same contract as v1 — a
+  // security failure aborts the whole run (see the top-level catch),
+  // cancelling in-flight sibling calls instead of letting them complete
+  // after the run died. The outer signal (the job's, via ALS) is
+  // forwarded into the controller so shutdown pauses still propagate.
+  // NOTE: the body below keeps its original indentation (one level less
+  // than the new nesting) to keep this diff minimal.
+  const outer = currentSignal();
+  const runController = new AbortController();
+  if (outer) outer.addEventListener('abort', () => runController.abort(outer.reason), { once: true });
+  return withAbortSignal(runController.signal, () => withConsensusProviders(async () => {
   const emit = opts.onEvent ?? (() => {});
   // ---- 0. Resume validation (item 4 slice 2) ----
   // The checkpoint is the run's identity on resume: topic, frozen
@@ -959,18 +970,45 @@ export async function deliberateV2(
    */
   const suppressedRestores = new Set<string>();
   let pendingPhase = '';
+  // Provider lookup for the phase-start frozen-docs pre-gate, declared
+  // ahead of setPhasePending (which closes over it) and assigned at
+  // provider resolution below (fresh) or roster rebuild (resume).
+  let available: Map<string, AIProvider>;
   const setPhasePending = (phase: string): void => {
     // Tracked unconditionally: restore gating is engine state (which
     // phase is executing), not holder state — a holder-less caller
     // (direct deliberateV2) must still restore, it just cannot pause.
     pendingPhase = phase;
     // A phase boundary settles every in-flight call of the previous
-    // phase: clear the map so a stale entry can never pollute the
-    // next phase's pending record.
+    // phase: clear the maps so a stale entry can never pollute the
+    // next phase's pending record or let a later phase reuse an earlier
+    // phase's gate-verified docs (round-2 item 6).
     inFlightCallDocs.clear();
-    if (!opts.pendingHolder) return;
+    resumeVerifiedDocs.clear();
     const restored = resumePending?.phase === phase ? resumePending : undefined;
-    opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+    if (opts.pendingHolder) {
+      opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+    }
+    // Round-2 item 2 phase-start pre-gate + item 3 carry-over: verify
+    // EVERY unsettled frozen entry of this phase BEFORE any of its calls
+    // is scheduled (per-call gates alone let an earlier call dispatch
+    // before a later entry's mismatch is found), and carry the unsettled
+    // entries into the in-flight map so a second pause before re-issue
+    // still flushes them. Settled entries are skipped: their outputs
+    // stand and their docs are never re-issued. Runs with or without a
+    // holder: the gate must refuse before scheduling either way.
+    if (restored?.callDocs) {
+      for (const [what, entry] of Object.entries(restored.callDocs)) {
+        if (restored.responses?.[what]) continue;
+        const provider = available.get(entry.snapshot.participantId);
+        if (!provider) {
+          throw new ResumeRefusedError(`checkpoint: frozen call docs for unknown participant "${entry.snapshot.participantId}"; refusing resume`);
+        }
+        verifyResumeCallDocs(entry.snapshot.participantId, provider, what, entry);
+        inFlightCallDocs.set(what, entry);
+      }
+      syncCallDocs();
+    }
   };
   // In-flight restricted-read call docs (spec §6), keyed by the call
   // key (`what`): captured at publish time via onCallSnapshot, frozen
@@ -988,16 +1026,36 @@ export async function deliberateV2(
   };
   // Spec §6 resume gate, run before the call is scheduled: a re-issued
   // call with frozen docs verifies the supplier's docs against them.
-  // Throws refusing resume; the checkpoint is untouched. No frozen
-  // entry means the call was never issued (fresh call) — no gate.
+  // Throws ResumeRefusedError refusing resume; the checkpoint is
+  // untouched. No frozen entry means the call was never issued (fresh
+  // call) — no gate. The snapshot's participant × phase must match this
+  // call ('unknown' is the pre-fix legacy value and skips the phase
+  // check, but the docs check still applies). Cache-aware: a phase-start
+  // pre-gate that already verified this call's docs populates the cache,
+  // and the per-call gate re-verifies against the cached docs instead of
+  // calling the supplier a second time.
   const verifyResumeCallDocs = (providerId: string, provider: AIProvider, what: string, frozen: PendingCallDocs | undefined): void => {
     if (!frozen) return;
     const binding = provider.restrictedReadBinding?.();
     if (!binding) return;
+    if (frozen.snapshot.participantId !== providerId) {
+      throw new ResumeRefusedError(`checkpoint: frozen call docs for participant "${frozen.snapshot.participantId}" do not belong to "${providerId}"; refusing resume`);
+    }
+    if (frozen.snapshot.phase !== 'unknown' && frozen.snapshot.phase !== pendingPhase) {
+      throw new ResumeRefusedError(`checkpoint: frozen call docs phase "${frozen.snapshot.phase}" does not match current phase "${pendingPhase}"; refusing resume`);
+    }
+    const cached = resumeVerifiedDocs.get(what);
+    if (cached) {
+      const cachedCheck = verifyCallDocs(frozen.snapshot, frozen.manifest, cached);
+      if (!cachedCheck.ok) {
+        throw new ResumeRefusedError(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${cachedCheck.reason}); refusing resume`);
+      }
+      return;
+    }
     const fresh = opts.restrictedReadDocs?.(providerId, pendingPhase) ?? [];
     const check = verifyCallDocs(frozen.snapshot, frozen.manifest, fresh);
     if (!check.ok) {
-      throw new Error(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${check.reason}); refusing resume`);
+      throw new ResumeRefusedError(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${check.reason}); refusing resume`);
     }
     resumeVerifiedDocs.set(what, fresh);
   };
@@ -1331,7 +1389,6 @@ export async function deliberateV2(
 
   try {
     // ---- 1. Admission (fresh) or frozen-roster rebuild (resume) ----
-    let available: Map<string, AIProvider>;
     let deliberators: { id: string; provider: AIProvider }[];
     // Narrowed to AIProvider by the unavailable-decider guard below (fresh) / getP (resume).
     let deciderProvider: AIProvider | undefined;
@@ -1353,13 +1410,13 @@ export async function deliberateV2(
       for (const p of frozenRoster.participants) {
         const current = config.participants[p.id];
         if (!current) {
-          throw new Error(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
+          throw new ResumeRefusedError(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
         }
         if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
           throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
         }
         if (p.restricted_read && !current.restricted_read) {
-          throw new Error(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
+          throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
         }
         const cfg: ParticipantConfig = {
           transport: p.transport,
@@ -1386,7 +1443,7 @@ export async function deliberateV2(
         const provider = providers.get(p.id)!;
         const verdict = isAdmissibleProvider(provider, opts.evidenceByParticipant?.[p.id]);
         if (!verdict.verified) {
-          throw new Error(`checkpoint: restricted-read evidence re-verification failed for participant "${p.id}" on resume; refusing resume (${verdict.detail ?? verdict.reason ?? 'evidence'})`);
+          throw new ResumeRefusedError(`checkpoint: restricted-read evidence re-verification failed for participant "${p.id}" on resume; refusing resume (${verdict.detail ?? verdict.reason ?? 'evidence'})`);
         }
       }
       const getP = (id: string): AIProvider => {
@@ -2962,7 +3019,14 @@ export async function deliberateV2(
     // the run is paused, not terminal. Security failures likewise
     // rethrow: they are run-fatal, never a blocked result.
     if (currentSignal()?.aborted) throw err;
-    if (err instanceof SecurityFailure) throw err;
+    if (err instanceof SecurityFailure) {
+      // Run-level cancel (round-2 item 4): abort the run controller so
+      // in-flight sibling calls are cancelled before this rethrow
+      // settles the run's promise.
+      runController.abort();
+      throw err;
+    }
+    if (err instanceof ResumeRefusedError) throw err;
     if (err instanceof BudgetExceeded) {
       audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
       // 注意：此时可能零调用（准入失败）—— frozenE 可能为空，属正常
@@ -2977,7 +3041,7 @@ export async function deliberateV2(
       block_reason: 'provider_failure',
     });
   }
-  });
+  }));
 }
 
 // Re-export ChatMessage type for tests that import from protocol (kept for compat).

@@ -14,6 +14,7 @@ import type { WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
 import { EVIDENCE_KINDS, type EvidenceCapability, type EvidenceRecord } from '../admission/evidence.js';
 import { createManifest, issueCallSnapshot } from '../admission/manifest.js';
+import { abortError, currentSignal } from '../utils/cancellation.js';
 
 const BINDING = { implementation: 'claude-code:/bin/sh', configHash: 'stub-hash' };
 
@@ -147,5 +148,74 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
       restrictedReadDocs: () => [{ name: 'a.md', content: 'anything' }],
     });
     expect(ok.status).not.toBe('blocked');
+  });
+
+  it('carries unsettled frozen docs across a second pause (round-2 item 3)', async () => {
+    const config: WitanConfig = {
+      version: 1,
+      participants: {
+        a: { transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+        b: { transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+      },
+      roles: { deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      deliberation: { max_rounds: 1 },
+    };
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const manifestB = createManifest([{ name: 'b.md', content: 'world' }]);
+    const frozenA = { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'a', 'deliberate', 1000, 0) };
+    const frozenB = { manifest: manifestB, snapshot: issueCallSnapshot(manifestB, 'b', 'deliberate', 1000, 0) };
+    const checkpoint = {
+      ...baseCheckpoint({
+        frozen_roster: {
+          deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', summarizerFallback: false,
+          verifier: 'a', degraded: [],
+          participants: [
+            { id: 'a', transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+            { id: 'b', transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+          ],
+        },
+        roles: { deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      }),
+      pending: {
+        phase: 'round:1',
+        responses: { b: { ok: true, text: 'b-done' } },
+        callDocs: { a: frozenA, b: frozenB },
+      },
+    } as Checkpoint;
+    // A's call hangs until abort; B is restored and never re-issued.
+    const hanging = (id: string): AIProvider => ({
+      name: id,
+      transport: 'mock',
+      checkAvailability: async () => ({ available: true, detail: 'stub' }),
+      chat: async (messages: Parameters<AIProvider['chat']>[0]) => {
+        const content = messages[0]?.content ?? '';
+        if (content.includes('核验状态')) return decideJson();
+        if (content.includes('以下是完整的辩论记录')) return summaryJson();
+        const sig = currentSignal();
+        return new Promise<string>((_resolve, reject) => {
+          sig?.addEventListener('abort', () => reject(abortError(sig)), { once: true });
+        });
+      },
+      restrictedReadBinding: () => ({ ...BINDING }),
+    }) as unknown as AIProvider;
+    const controller = new AbortController();
+    const holder: { current: Checkpoint['pending'] } = { current: undefined };
+    const run = deliberate('q', config, {
+      createProvider: (id: string) => hanging(id),
+      resumeFrom: checkpoint,
+      evidenceByParticipant: {
+        a: boundEvidence(BINDING.implementation, BINDING.configHash),
+        b: boundEvidence(BINDING.implementation, BINDING.configHash),
+      },
+      restrictedReadDocs: (id: string) => (id === 'a' ? [{ name: 'a.md', content: 'hello' }] : [{ name: 'b.md', content: 'world' }]),
+      signal: controller.signal,
+      pendingHolder: holder,
+    });
+    setTimeout(() => controller.abort(), 100);
+    await expect(run).rejects.toThrow();
+    // The second pause must still flush A's frozen docs (carried), while
+    // B's settled entry is excluded (restored, never re-issued).
+    expect(holder.current?.callDocs?.a?.manifest.id).toBe(manifestA.id);
+    expect(holder.current?.callDocs?.b).toBeUndefined();
   });
 });

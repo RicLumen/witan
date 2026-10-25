@@ -40,9 +40,9 @@ describe('v1 restrictedReadDocs supplier', () => {
     expect(stub.chats).toHaveLength(4);
     // No supplier → no docs passed (the capture callback alone does not
     // change prompts; direct providers ignore options entirely).
-    expect(stub.chats[0].options?.restrictedRead).toBeUndefined();
+    expect(stub.chats[0].options?.restrictedRead?.docs).toEqual([]);
     expect(stub.chats[1].options?.restrictedRead?.docs).toEqual([{ name: 'brief.md', content: 'DOC' }]);
-    expect(stub.chats[2].options?.restrictedRead).toBeUndefined();
+    expect(stub.chats[2].options?.restrictedRead?.docs).toEqual([]);
     expect(stub.chats[3].options?.restrictedRead?.docs).toEqual([{ name: 'brief.md', content: 'DOC' }]);
   });
 
@@ -52,6 +52,6 @@ describe('v1 restrictedReadDocs supplier', () => {
     expect(stub.chats).toHaveLength(4);
     // No supplier → no docs passed (the capture callback alone does not
     // change prompts; direct providers ignore options entirely).
-    expect(stub.chats.every((c) => c.options?.restrictedRead === undefined)).toBe(true);
+    expect(stub.chats.every((c) => (c.options?.restrictedRead?.docs ?? []).length === 0)).toBe(true);
   });
 });

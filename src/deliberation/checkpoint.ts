@@ -16,6 +16,7 @@
 import type { ParticipantConfig } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
+import { manifestIdForEntries } from '../admission/manifest.js';
 import type {
   ConsensusActionItem,
   ConsensusDissent,
@@ -38,6 +39,20 @@ import {
 } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+
+/**
+ * Resume refusal: the checkpoint is valid but the resume attempt must not
+ * proceed (evidence re-verification failed, frozen call docs mismatched,
+ * sandbox config dropped). Unlike an ordinary failure, a refusal must
+ * NOT consume the checkpoint: JobManager deletes the job record and keeps
+ * the checkpoint so the operator can retry after fixing the cause.
+ */
+export class ResumeRefusedError extends Error {
+  override name = 'ResumeRefusedError' as const;
+  constructor(message: string) {
+    super(message);
+  }
+}
 
 // ---------------------------------------------------------------- types
 
@@ -441,6 +456,7 @@ function validatePending(v: unknown): PendingStage {
         fail(`pending.callDocs[${k}].snapshot must be { snapshotId, manifestId, participantId, phase, issuedAt }`);
       }
       if (s.manifestId !== m.id) fail(`pending.callDocs[${k}].snapshot.manifestId must equal manifest.id`);
+      if (manifestIdForEntries(m.entries) !== m.id) fail(`pending.callDocs[${k}].manifest entries inconsistent with manifest.id`);
       callDocs[k] = entry as unknown as PendingCallDocs;
     }
     pending.callDocs = callDocs;

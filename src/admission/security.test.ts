@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SecurityFailure } from './security.js';
 import { isTransientError } from '../utils/retry.js';
+import { abortError, currentSignal } from '../utils/cancellation.js';
 import { validateCheckpoint, type Checkpoint } from '../deliberation/checkpoint.js';
 import { deliberate } from '../deliberation/protocol.js';
 import { AuditLedger } from '../consensus/audit.js';
@@ -77,6 +78,45 @@ describe('SecurityFailure (P1-4)', () => {
   it('v1 aborts the run on SecurityFailure instead of degrading the participant', async () => {
     await expect(deliberate('q', config(), { createProvider: () => new FailingProvider() }))
       .rejects.toBeInstanceOf(SecurityFailure);
+  });
+
+  it('v1 cancels in-flight sibling calls when one participant fails securely (round-2 item 4)', async () => {
+    let abortedB = false;
+    let completedB = false;
+    class HangingProvider implements AIProvider {
+      readonly name = 'b';
+      readonly transport = 'mock';
+      readonly model = 'mock';
+      readonly toolPolicy = 'disabled' as const;
+      async chat(): Promise<string> {
+        const sig = currentSignal();
+        return new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => { completedB = true; resolve('b-text'); }, 500);
+          sig?.addEventListener('abort', () => {
+            abortedB = true;
+            clearTimeout(timer);
+            reject(abortError(sig));
+          }, { once: true });
+        });
+      }
+      async checkAvailability(): Promise<ProviderStatus> {
+        return { available: true, detail: 'mock' };
+      }
+    }
+    const twoConfig: WitanConfig = {
+      version: 1,
+      participants: { a: { transport: 'mock' }, b: { transport: 'mock' } },
+      roles: { deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      deliberation: { max_rounds: 1 },
+    };
+    await expect(deliberate('q', twoConfig, {
+      createProvider: (id: string) => (id === 'a' ? new FailingProvider() : new HangingProvider()),
+    })).rejects.toBeInstanceOf(SecurityFailure);
+    // Without run-level cancel, B would still complete at 500 ms after
+    // the run already died; with it, B observes the abort promptly.
+    await new Promise((r) => setTimeout(r, 700));
+    expect(abortedB).toBe(true);
+    expect(completedB).toBe(false);
   });
 
   it('v2 meteredCall rethrows SecurityFailure instead of absorbing it as absent', async () => {

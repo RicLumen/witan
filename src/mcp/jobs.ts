@@ -25,7 +25,7 @@ import { withProviderScope } from '../providers/factory.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
-import { validateCheckpoint, type Checkpoint, type PendingStage } from '../deliberation/checkpoint.js';
+import { ResumeRefusedError, validateCheckpoint, type Checkpoint, type PendingStage } from '../deliberation/checkpoint.js';
 import { SecurityFailure } from '../admission/security.js';
 
 /** Durable job backing (spec: docs/architecture/persistence.md). */
@@ -588,20 +588,25 @@ export class JobManager {
       push(`finished: ${job.status}`);
     } catch (err) {
       clearTimeout(budgetTimer);
-      // Pause path: shutdown() already flushed this job's checkpoint.
-      // Never mark it failed, never settle it as terminal — the finally
-      // below sees a non-terminal status and skips terminal settlement
-      // (eviction of other jobs still runs).
-      if (this.pausing && signal.aborted) {
+      // Security priority (round-2 item 4): a security failure racing a
+      // shutdown must NOT be pause-marked — it is terminal and voids
+      // the checkpoint. Pause path: shutdown() already flushed this
+      // job's checkpoint. Never mark it failed, never settle it as
+      // terminal — the finally below sees a non-terminal status and
+      // skips terminal settlement (eviction of other jobs still runs).
+      if (err instanceof SecurityFailure) {
+        job.status = 'failed';
+        job.finishedAt = new Date().toISOString();
+        job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        job.securityFailed = true;
+        push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+        push(`failed: ${job.error}`);
+      } else if (this.pausing && signal.aborted) {
         push('paused for resume');
       } else {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
         job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
-        if (err instanceof SecurityFailure) {
-          job.securityFailed = true;
-          push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
-        }
         push(`failed: ${job.error}`);
       }
     } finally {
@@ -811,18 +816,34 @@ export class JobManager {
         console.error(`resume_deliberation: preparation failed for job ${job.id}, checkpoint kept: ${(err as Error).message}`);
         return;
       }
-      // Pause path (same contract as run()'s catch): shutdown() already
-      // flushed this job's checkpoint; never mark it failed.
-      if (this.pausing && signal.aborted) {
+      // Resume refusal (round-2 item 2): same contract as a preparation
+      // failure — the checkpoint is NOT consumed. The job record is
+      // deleted so the host sees checkpointed again and can retry after
+      // fixing the cause (restoring docs, re-attesting evidence). This
+      // branch must precede the pause branch: a refusal is not a pause.
+      if (err instanceof ResumeRefusedError) {
+        this.jobs.delete(job.id);
+        console.error(`resume_deliberation: resume refused for job ${job.id}, checkpoint kept: ${(err as Error).message}`);
+        return;
+      }
+      // Security priority (round-2 item 4): a security failure racing a
+      // shutdown must NOT be pause-marked — it is terminal and voids
+      // the checkpoint. Pause path (same contract as run()'s catch):
+      // shutdown() already flushed this job's checkpoint; never mark
+      // it failed.
+      if (err instanceof SecurityFailure) {
+        job.status = 'failed';
+        job.finishedAt = new Date().toISOString();
+        job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        job.securityFailed = true;
+        push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+        push(`failed: ${job.error}`);
+      } else if (this.pausing && signal.aborted) {
         push('paused for resume');
       } else {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
         job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
-        if (err instanceof SecurityFailure) {
-          job.securityFailed = true;
-          push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
-        }
         push(`failed: ${job.error}`);
       }
     } finally {
