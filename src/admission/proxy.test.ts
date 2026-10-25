@@ -1,14 +1,17 @@
 import { createServer } from 'node:http';
 import { describe, expect, it } from 'vitest';
-import { isPathAllowed, startAuthProxy } from './proxy.js';
+import { isEndpointAllowed, startAuthProxy } from './proxy.js';
 
-describe('isPathAllowed', () => {
-  it('matches exact segments, not string prefixes', () => {
-    expect(isPathAllowed('/v1/messages', ['/v1/'])).toBe(true);
-    expect(isPathAllowed('/v1/messages?x=1', ['/v1/'])).toBe(true);
-    expect(isPathAllowed('/v1evil', ['/v1'])).toBe(false);
-    expect(isPathAllowed('/v1/messages', ['/v1'])).toBe(true);
-    expect(isPathAllowed('/v2/messages', ['/v1/'])).toBe(false);
+describe('isEndpointAllowed', () => {
+  const DEFAULT = [{ method: 'POST', path: '/v1/messages' }];
+  it('authorizes method + exact path, not prefixes or other methods', () => {
+    expect(isEndpointAllowed('POST', '/v1/messages', DEFAULT)).toBe(true);
+    expect(isEndpointAllowed('POST', '/v1/messages?x=1', DEFAULT)).toBe(true);
+    expect(isEndpointAllowed('GET', '/v1/messages', DEFAULT)).toBe(false);
+    expect(isEndpointAllowed('POST', '/v1/other', DEFAULT)).toBe(false);
+    expect(isEndpointAllowed('POST', '/v1/messages/extra', DEFAULT)).toBe(false);
+    expect(isEndpointAllowed('POST', '/v1evil', DEFAULT)).toBe(false);
+    expect(isEndpointAllowed(undefined, '/v1/messages', DEFAULT)).toBe(false);
   });
 });
 
@@ -40,6 +43,13 @@ describe('startAuthProxy', () => {
       expect(seenPath).toBe('/v1/messages');
       const denied = await fetch(`${proxy.url}/admin/reset`, { method: 'POST' });
       expect(denied.status).toBe(404);
+      expect(hits).toBe(1);
+      // P1-6: same path with the wrong method, and a sibling endpoint
+      // with the right method, are both rejected without reaching the target.
+      const wrongMethod = await fetch(`${proxy.url}/v1/messages`, { method: 'GET' });
+      expect(wrongMethod.status).toBe(404);
+      const sibling = await fetch(`${proxy.url}/v1/other`, { method: 'POST' });
+      expect(sibling.status).toBe(404);
       expect(hits).toBe(1);
     } finally {
       await proxy.close();
