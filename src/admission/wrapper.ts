@@ -185,6 +185,14 @@ export function buildSandboxScript(layout: WrapperLayout, binary: string, args: 
     const stage = join(layout.tempDir, `.keep-${i}`);
     lines.push(`mkdir -p ${shellQuote(stage)}`);
     lines.push(`mount --bind ${shellQuote(dir)} ${shellQuote(stage)}`);
+    // P1-5: the stage itself must be read-only too. The final /tmp rbind
+    // below is NOT remounted RO, so a writable stage would stay a
+    // writable alias for the host kept tree inside the namespace
+    // (/tmp/.keep-i) — the target-side remount alone does not close it.
+    // A recursive bind replicates submount RO flags (verified in a user
+    // namespace: a write through the replicated path fails), so this
+    // stage remount is sufficient; no post-rbind remount is needed.
+    lines.push(`mount -o remount,ro,bind ${shellQuote(stage)}`);
   });
   for (const dir of [layout.homeDir, ...layout.coverDirs]) {
     lines.push(`mount -t tmpfs tmpfs ${shellQuote(dir)}`);

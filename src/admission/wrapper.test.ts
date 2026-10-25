@@ -59,6 +59,8 @@ describe('buildSandboxScript', () => {
   it('keeps listed subtrees read-only after covering, in order', () => {
     const script = buildSandboxScript({ ...layout, keepDirs: ['/home/user/.npm-global'] }, '/usr/bin/claude', ['--print']);
     const order = ['--bind \'/home/user/.npm-global\' \'/tmp/call-tmp/.keep-0\'',
+      // P1-5: the staging path itself is remounted RO, not just the target.
+      'remount,ro,bind \'/tmp/call-tmp/.keep-0\'',
       'tmpfs \'/home/user\'', '--bind \'/tmp/call-tmp/.keep-0\' \'/home/user/.npm-global\'',
       'remount,ro,bind \'/home/user/.npm-global\'', '--bind \'/usr/bin\' \'/usr/bin\'',
       '--rbind \'/tmp/call-tmp\' /tmp', '--bind /proc/$$/statm', 'tmpfs /proc', `--rbind '/tmp/fakeproc' /proc`];

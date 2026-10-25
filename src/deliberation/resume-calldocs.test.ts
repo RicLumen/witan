@@ -36,7 +36,7 @@ function stubProvider(): AIProvider {
     name: 'a',
     transport: 'mock',
     checkAvailability: async () => ({ available: true, detail: 'stub' }),
-    chat: async (messages) => {
+    chat: async (messages: Parameters<AIProvider['chat']>[0]) => {
       const content = messages[0]?.content ?? '';
       if (content.includes('核验状态')) return decideJson();
       if (content.includes('以下是完整的辩论记录')) return summaryJson();
