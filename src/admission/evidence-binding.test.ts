@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   EVIDENCE_KINDS,
   isAdmissibleProvider,
@@ -50,5 +52,30 @@ describe('restricted-read binding admission (P1-1)', () => {
     });
     expect(missing.restrictedReadBinding()).toBeUndefined();
     expect(isAdmissibleProvider(missing, boundEvidence('x', 'y')).verified).toBe(false);
+  });
+
+  it('binds binary content: same path, changed content yields a different configHash', () => {
+    const dir = mkdtempSync(join('/var/tmp', 'witan-binding-test-'));
+    try {
+      const script = join(dir, 'bin');
+      writeFileSync(script, '#!/bin/sh\necho v1\n', 'utf8');
+      chmodSync(script, 0o755);
+      const p1 = new ClaudeCodeProvider({
+        name: 'x', binary: script,
+        restrictedRead: { proxyUrl: 'http://127.0.0.1:9', homeDir: '/tmp' },
+      });
+      const b1 = p1.restrictedReadBinding()!;
+      expect(b1).toBeDefined();
+      writeFileSync(script, '#!/bin/sh\necho v2-longer-content\n', 'utf8');
+      const p2 = new ClaudeCodeProvider({
+        name: 'x', binary: script,
+        restrictedRead: { proxyUrl: 'http://127.0.0.1:9', homeDir: '/tmp' },
+      });
+      const b2 = p2.restrictedReadBinding()!;
+      expect(b2.implementation).toBe(b1.implementation);
+      expect(b2.configHash).not.toBe(b1.configHash);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

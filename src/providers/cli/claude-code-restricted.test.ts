@@ -59,6 +59,32 @@ describe.skipIf(!probeUnshare())('ClaudeCodeProvider restricted-read mode', () =
     }
   }, 30000);
 
+  it('refuses launch when the binary drifts after admission', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
+    const homeDir = join(root, 'home');
+    mkdirSync(homeDir, { recursive: true });
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const script = join(binDir, 'fake-claude');
+    writeFileSync(script, fakeScript, 'utf8');
+    chmodSync(script, 0o755);
+    const provider = new ClaudeCodeProvider({
+      name: 'a',
+      binary: script,
+      restrictedRead: { proxyUrl: 'http://127.0.0.1:9', homeDir, coverDirs: [] },
+    });
+    try {
+      expect(provider.restrictedReadBinding()).toBeDefined();
+      writeFileSync(script, '#!/bin/sh\nexit 0\n', 'utf8');
+      await expect(provider.chat([{ role: 'user', content: 'HELLO' }], undefined, {
+        restrictedRead: { docs: [{ name: 'brief.md', content: 'DOC-CONTENT' }] },
+      })).rejects.toThrow(/drifted since admission/);
+    } finally {
+      await provider.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
   it('treats a non-zero CLI exit as an ordinary failure, not a security failure', async () => {
     const root = mkdtempSync(join('/var/tmp', 'witan-claude-restricted-test-'));
     const homeDir = join(root, 'home');

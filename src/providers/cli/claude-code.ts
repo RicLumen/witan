@@ -17,7 +17,8 @@
  *   also pass it programmatically.
  * https://code.claude.com/docs/en/cli-reference
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CliProviderBase, type CliProviderOptions } from './base.js';
@@ -28,6 +29,32 @@ import { issueCallSnapshot, type CallSnapshot, type DocumentManifest } from '../
 import { SecurityFailure } from '../../admission/security.js';
 import type { ChatMessage, ProviderCallOptions } from '../types.js';
 import { currentSignal } from '../../utils/cancellation.js';
+
+/** Content hash of a file, read in 1 MiB chunks (no whole-file buffer). Null on any read error. */
+function hashBinaryFile(path: string): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const hash = createHash('sha256');
+    const buf = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+    return hash.digest('hex');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors; the hash result already stands.
+      }
+    }
+  }
+}
 
 export interface ClaudeCodeRestrictedReadConfig {
   /** Host-side proxy URL (no credentials in the sandbox). */
@@ -71,14 +98,44 @@ export class ClaudeCodeProvider extends CliProviderBase {
    * Evidence binding for admission: the exact implementation + config this
    * instance will launch with. Undefined when not restricted-read
    * configured (direct mode can never be admitted), or when the binary
-   * cannot be resolved (fail-closed: no binding, no admission).
+   * cannot be resolved or read (fail-closed: no binding, no admission).
+   *
+   * The binding is memoized at first call (admission time): configHash
+   * covers the config AND the binary's content hash plus its stat tuple
+   * (dev/ino/size/mtime/mode). A pause-period binary replacement therefore
+   * invalidates old evidence (a fresh instance computes a different
+   * binding), and the per-call drift check in chatRestrictedRead compares
+   * the live stat tuple against the memoized admission tuple. The content
+   * hash is read in 1 MiB chunks (the real claude binary is ~300 MB; a
+   * single read would spike memory) and only once per instance; the
+   * per-call check is a stat call, not a re-hash. Residual: an in-run,
+   * in-place overwrite that also forges the stat tuple is not detected
+   * by the per-call check (the next admission's content hash would still
+   * catch old-evidence replay).
    */
+  private boundBinary: { binding: { implementation: string; configHash: string }; stat: { dev: number; ino: number; size: number; mtimeMs: number; mode: number } } | null | undefined = undefined;
   restrictedReadBinding(): { implementation: string; configHash: string } | undefined {
+    if (this.boundBinary !== undefined) return this.boundBinary?.binding;
     const config = this.restrictedReadConfig;
     if (!config) return undefined;
     const binary = resolveBinaryPath(this.binary);
-    if (!binary) return undefined;
-    return {
+    if (!binary) {
+      this.boundBinary = null;
+      return undefined;
+    }
+    let stat;
+    try {
+      stat = statSync(binary);
+    } catch {
+      this.boundBinary = null;
+      return undefined;
+    }
+    const binaryHash = hashBinaryFile(binary);
+    if (!binaryHash) {
+      this.boundBinary = null;
+      return undefined;
+    }
+    const binding = {
       implementation: `claude-code:${binary}`,
       configHash: hashCanonicalConfig({
         binary,
@@ -88,8 +145,12 @@ export class ClaudeCodeProvider extends CliProviderBase {
         homeDir: config.homeDir ?? process.env.HOME ?? null,
         coverDirs: config.coverDirs ?? [],
         keepDirs: config.keepDirs ?? [],
+        binaryHash,
+        binaryStat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode },
       }),
     };
+    this.boundBinary = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
+    return binding;
   }
 
   protected buildArgs(): string[] {
@@ -134,6 +195,28 @@ export class ClaudeCodeProvider extends CliProviderBase {
     if (!homeDir) throw new Error('restricted-read requires a home directory to cover (fail-closed)');
     const binaryPath = resolveBinaryPath(this.binary);
     if (!binaryPath) throw new Error(`restricted-read: cannot resolve binary ${this.binary}`);
+    // Launch drift check (round-2 item 1): the binary must still be the
+    // one admitted. Admission memoized the binding (content hash + stat
+    // tuple); a live path or stat difference refuses the launch rather
+    // than running a replaced binary under old evidence. A first-use
+    // provider (no prior admission) memoizes here and trivially passes.
+    const bound = this.restrictedReadBinding();
+    const admitted = this.boundBinary;
+    if (!bound || !admitted) throw new SecurityFailure(`restricted-read: cannot establish binary binding for ${this.binary}`);
+    if (`claude-code:${binaryPath}` !== bound.implementation) {
+      throw new SecurityFailure('restricted-read binary drifted since admission (resolved path changed); refusing launch');
+    }
+    let liveStat;
+    try {
+      liveStat = statSync(binaryPath);
+    } catch {
+      throw new SecurityFailure('restricted-read binary drifted since admission (binary no longer statable); refusing launch');
+    }
+    const admittedStat = admitted.stat;
+    if (liveStat.dev !== admittedStat.dev || liveStat.ino !== admittedStat.ino || liveStat.size !== admittedStat.size ||
+        liveStat.mtimeMs !== admittedStat.mtimeMs || liveStat.mode !== admittedStat.mode) {
+      throw new SecurityFailure('restricted-read binary drifted since admission (stat tuple changed); refusing launch');
+    }
     const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
     const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
     try {
