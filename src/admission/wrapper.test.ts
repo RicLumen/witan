@@ -28,16 +28,19 @@ function probeUnshare(): boolean {
 }
 const hasBackend = probeUnshare();
 
-describe('classifyRestrictedReadEnd (round-6 item P2)', () => {
-  it('without the marker, a child that ended on its own is a setup failure; a killed child stays ordinary', () => {
-    // The reviewer's /bin/false repro: EPIPE arrives BEFORE Node
-    // delivers the exit event, so a stop-time snapshot misread it as
-    // "still alive". The final exit state (exitCode set) proves the
-    // child failed by itself → setup failure, never ordinary.
+describe('classifyRestrictedReadEnd (round-7 item P2)', () => {
+  it('without the marker, only a child our terminate() killed stays ordinary', () => {
+    // The child ended on its own (exitCode set) → setup failure, even
+    // when the failure surfaced as EPIPE before the exit event.
     expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'own'))
       .toThrow(RestrictedReadSetupError);
-    // Host transport error with the child killed by stop: the child
-    // was alive when the failure was recorded → ordinary.
+    // A signal nobody in this run sent (self-kill, OOM killer) is a
+    // setup-side event, not proof of a host transport fault → setup
+    // failure, fail closed.
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'external-signal'))
+      .toThrow(RestrictedReadSetupError);
+    // Our terminate() killed a live child → the failure is a host
+    // transport issue → ordinary.
     const hostWrite = new Error('restricted-read failed to write prompt: host write EIO');
     expect(() => classifyRestrictedReadEnd(hostWrite, false, 'killed')).toThrow(hostWrite);
     // No exit delivered at all: fail closed.
@@ -58,7 +61,7 @@ describe('classifyRestrictedReadEnd (round-6 item P2)', () => {
     const security = new SecurityFailure('breach');
     expect(() => classifyRestrictedReadEnd(security, false, 'own')).toThrow(security);
     const setup = new RestrictedReadSetupError('spawn failed');
-    expect(() => classifyRestrictedReadEnd(setup, false, 'killed')).toThrow(setup);
+    expect(() => classifyRestrictedReadEnd(setup, false, 'external-signal')).toThrow(setup);
     const ordinary = new Error('plain failure');
     expect(() => classifyRestrictedReadEnd(ordinary, true, 'own')).toThrow(ordinary);
     expect(() => classifyRestrictedReadEnd(undefined, true, 'killed')).not.toThrow();
