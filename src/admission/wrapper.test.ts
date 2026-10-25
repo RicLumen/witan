@@ -8,6 +8,7 @@ import {
   buildSandboxScript,
   buildUnshareArgs,
   findUnshare,
+  RestrictedReadSetupError,
   runRestrictedRead,
   shellQuote,
   type WrapperLayout,
@@ -235,14 +236,20 @@ describe.skipIf(!hasBackend)('runRestrictedRead spawn-time manifest verification
       });
       expect(ok.code).toBe(0);
       expect(ok.output).toContain('MARKER-RAN');
-      // Same staged docs, tampered manifest: the setup script must abort
-      // (exit 125) BEFORE exec, so the marker never appears.
-      const bad = await runRestrictedRead({
+      // Same staged docs, tampered manifest: the setup script aborts BEFORE
+      // exec (no setup-ok marker), so runRestrictedRead rejects with a
+      // setup error — the marker, not the exit code, is the signal.
+      await expect(runRestrictedRead({
         binary: '/bin/sh', args: ['-c', 'echo MARKER-RAN'],
         layout, proxyUrl: 'http://127.0.0.1:9', manifest: tampered,
+      })).rejects.toThrow(RestrictedReadSetupError);
+      // A CLI that itself exits 125 after a successful setup is an
+      // ordinary result, not a setup failure: the marker is present.
+      const own125 = await runRestrictedRead({
+        binary: '/bin/sh', args: ['-c', 'exit 125'],
+        layout, proxyUrl: 'http://127.0.0.1:9', manifest: good,
       });
-      expect(bad.code).toBe(125);
-      expect(bad.output).not.toContain('MARKER-RAN');
+      expect(own125.code).toBe(125);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

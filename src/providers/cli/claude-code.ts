@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CliProviderBase, type CliProviderOptions } from './base.js';
 import { publishCallDocs } from '../../admission/publisher.js';
-import { resolveBinaryPath, runRestrictedRead } from '../../admission/wrapper.js';
+import { resolveBinaryPath, RestrictedReadSetupError, runRestrictedRead } from '../../admission/wrapper.js';
 import { hashCanonicalConfig } from '../../admission/evidence.js';
 import { issueCallSnapshot, type CallSnapshot, type DocumentManifest } from '../../admission/manifest.js';
 import { SecurityFailure } from '../../admission/security.js';
@@ -137,14 +137,26 @@ export class ClaudeCodeProvider extends CliProviderBase {
     const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
     const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
     try {
-      let result;
+      let manifest;
+      let snapshot;
       try {
-        const { manifest } = publishCallDocs(docsDir, docs);
+        ({ manifest } = publishCallDocs(docsDir, docs));
         // Bind the call to participant × phase × manifest BEFORE spawn, so
         // the snapshot exists for the whole call (including in-flight).
-        const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
+        snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
         this.lastCallSnapshot = { snapshot, manifest };
         options?.onCallSnapshot?.({ snapshot, manifest });
+      } catch (err) {
+        // Publish/snapshot failures mean the call's inputs could not be
+        // bound: isolation of the call's readable surface was never
+        // established — security failure, never an ordinary call failure.
+        // Abort is not a security failure.
+        if (err instanceof SecurityFailure) throw err;
+        if ((err as Error).name === 'AbortError' || currentSignal(options?.signal)?.aborted) throw err;
+        throw new SecurityFailure(`restricted-read call setup failed: ${(err as Error).message}`);
+      }
+      let result;
+      try {
         result = await runRestrictedRead({
           binary: binaryPath,
           args: this.buildRestrictedArgs(),
@@ -156,14 +168,20 @@ export class ClaudeCodeProvider extends CliProviderBase {
           manifest,
         });
       } catch (err) {
-        // Publish/verification/sandbox-setup failures mean isolation could
-        // not be established: security failure, never an ordinary call
-        // failure. Abort is not a security failure.
+        // Three-way classification (round-2 item 5): setup/verification
+        // failures (RestrictedReadSetupError, incl. a missing setup-ok
+        // marker) are security failures; timeouts, I/O errors and other
+        // ordinary run failures degrade instead of killing the run.
+        // The old exit-125 mapping is gone: the marker protocol, not the
+        // CLI's exit code, distinguishes setup failure from a CLI that
+        // itself exits 125.
         if (err instanceof SecurityFailure) throw err;
         if ((err as Error).name === 'AbortError' || currentSignal(options?.signal)?.aborted) throw err;
-        throw new SecurityFailure(`restricted-read call setup failed: ${(err as Error).message}`);
+        if (err instanceof RestrictedReadSetupError) throw new SecurityFailure(`restricted-read setup failed: ${(err as Error).message}`);
+        throw err;
       }
-      if (result.code === 125) throw new SecurityFailure('spawn-time snapshot verification failed: staged docs differ from the call manifest');
+      // Any non-zero exit — including a CLI that itself exits 125 — is an
+      // ordinary provider failure now that setup is signaled by marker.
       if (result.code !== 0) throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
       return this.parseOutput(result.output);
     } finally {
