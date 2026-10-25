@@ -12,8 +12,9 @@
  *   and removed after. With no caller-supplied docs the docs dir is empty
  *   (the stdin prompt alone is host-provided, so the readable surface
  *   stays within host-provided content).
- *   Config-file wiring of `restrictedRead` is follow-up; probes and
- *   tests pass it programmatically.
+ *   Config-file wiring: `restricted_read` on ParticipantConfig
+ *   (see config/types.ts, loader.ts, providers/factory.ts); tests may
+ *   also pass it programmatically.
  * https://code.claude.com/docs/en/cli-reference
  */
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -22,6 +23,7 @@ import { dirname, join } from 'node:path';
 import { CliProviderBase, type CliProviderOptions } from './base.js';
 import { publishCallDocs } from '../../admission/publisher.js';
 import { resolveBinaryPath, runRestrictedRead } from '../../admission/wrapper.js';
+import { hashCanonicalConfig } from '../../admission/evidence.js';
 import type { ChatMessage, ProviderCallOptions } from '../types.js';
 import { currentSignal } from '../../utils/cancellation.js';
 
@@ -53,6 +55,31 @@ export class ClaudeCodeProvider extends CliProviderBase {
   /** Whether this provider runs every call sandboxed (restricted-read configured). */
   get restrictedRead(): boolean {
     return this.restrictedReadConfig !== undefined;
+  }
+
+  /**
+   * Evidence binding for admission: the exact implementation + config this
+   * instance will launch with. Undefined when not restricted-read
+   * configured (direct mode can never be admitted), or when the binary
+   * cannot be resolved (fail-closed: no binding, no admission).
+   */
+  restrictedReadBinding(): { implementation: string; configHash: string } | undefined {
+    const config = this.restrictedReadConfig;
+    if (!config) return undefined;
+    const binary = resolveBinaryPath(this.binary);
+    if (!binary) return undefined;
+    return {
+      implementation: `claude-code:${binary}`,
+      configHash: hashCanonicalConfig({
+        binary,
+        args: this.buildRestrictedArgs(),
+        proxyUrl: config.proxyUrl,
+        proxyEnvVar: config.proxyEnvVar ?? 'ANTHROPIC_BASE_URL',
+        homeDir: config.homeDir ?? process.env.HOME ?? null,
+        coverDirs: config.coverDirs ?? [],
+        keepDirs: config.keepDirs ?? [],
+      }),
+    };
   }
 
   protected buildArgs(): string[] {

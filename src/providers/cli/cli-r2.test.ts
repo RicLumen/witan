@@ -76,7 +76,7 @@ describe('R01 restricted-read evidence admission', () => {
       },
     });
     expect(result.status).toBe('blocked'); expect(result.callsMade).toBe(0);
-    expect(result.degraded[0]).toMatchObject({ reason: 'evidence', detail: expect.stringContaining('session isolation') });
+    expect(result.degraded[0]).toMatchObject({ reason: 'evidence', detail: expect.stringContaining('restricted-read binding') });
     expect(entries()).toEqual([]); expect(existsSync(writeTarget)).toBe(false);
     expect(readFileSync(secret, 'utf8')).toBe('CROSS-SESSION-SECRET');
     expect(readdirSync(directory).filter((name) => name.startsWith('witan-delib-'))).toEqual([]);

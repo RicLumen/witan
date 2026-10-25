@@ -68,11 +68,15 @@ describe('isAdmissibleProvider', () => {
     expect(isAdmissibleProvider({ transport: 'gemini-api', toolPolicy: 'disabled' } as never).verified).toBe(true);
   });
 
-  it('admits CLI transports only with verified evidence, never by declaration', () => {
+  it('rejects CLI transports without a restricted-read binding, even with evidence', () => {
+    // A bare provider object carries no binding: no evidence triple can
+    // admit it. This is the P1-1 fix — previously any self-consistent
+    // triple admitted any CLI transport, including codex-cli carrying
+    // claude-code evidence.
     expect(isAdmissibleProvider(cli as never).verified).toBe(false);
-    expect(isAdmissibleProvider(cli as never, full()).verified).toBe(true);
+    expect(isAdmissibleProvider(cli as never, full()).verified).toBe(false);
     const sandboxed = { transport: 'codex-cli', toolPolicy: 'sandboxed' } as never;
-    expect(isAdmissibleProvider(sandboxed, full()).verified).toBe(true);
+    expect(isAdmissibleProvider(sandboxed, full()).verified).toBe(false);
     expect(isAdmissibleProvider(sandboxed).verified).toBe(false);
     const verdict = isAdmissibleProvider(cli as never);
     expect(verdict.reason).toBe('evidence');
