@@ -1,7 +1,7 @@
 # 实测调优指南（ROADMAP 第 8 项）
 
-> 状态：切片 1（harness 核心）已落地；`witan tune` CLI 与真实模型
-> 试点在切片 2。本指南随切片推进补齐。
+> 状态：切片 1（harness 核心）与切片 2（`witan tune` CLI）已落地；
+> 真实模型试点待定（见“试点”一节）。本指南随切片推进补齐。
 
 ## 这是什么
 
@@ -10,7 +10,34 @@
 改默认值需另行走兼容性决策。完整设计见
 [实测调优 spec](../protocols/empirical-tuning.md)。
 
-## 怎么跑（切片 1：库级）
+## 怎么跑（CLI）
+
+```sh
+# 默认：内置 12 题任务集 + 网格（轮数 1/2/3 × 默认档位），写 ./tuning-report/
+witan tune --mock --out ./tuning-report
+
+# 指定任务集与网格：
+witan tune --tasks ./tasks.json --grid ./grid.json --out ./tuning-report
+
+# 真实模型：先打印分发次数上界并要求确认（--yes 跳过确认）
+witan tune --tasks ./tasks.json --grid ./grid.json --out ./tuning-report
+```
+
+- `--tasks`：任务集 JSON（数组），省略则用内置任务集。
+- `--grid`：网格 JSON `{maxRounds: [...], efforts: [...]}`，其中
+  `efforts` 用 `null` 表示“不填档位”；省略则用轮数 1/2/3 × 默认档位。
+- `--mock`：全部参与者走 mock transport，不耗额度（冒烟用）。
+- `-c/--config`：witan 配置文件路径（默认 `~/.witan/config.yaml`）。
+- 输出：`report.md`（人类可读表格 + 观测与建议）与 `report.json`
+  （同一数据的机器可读版 + 配置快照 + 每任务原始判定）。
+
+## 试点
+
+真实模型试点（小规模网格 + 内置任务集）用于验证真实路径与报告
+口径；完整扫荡的规模（任务数 × 格点数）需负责人按额度定，不由
+本指南擅自决定。
+
+## 怎么跑（库级，高级）
 
 ```ts
 import { runTuningGrid } from './src/tuning/runner.js';

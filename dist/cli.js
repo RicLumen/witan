@@ -201,6 +201,30 @@ stateCommand
     }
 });
 program
+    .command('tune')
+    .description('Run empirical tuning grid (ROADMAP item 8): v1 rounds x reasoning_effort')
+    .option('--tasks <path>', 'task corpus JSON (default: bundled corpus)')
+    .option('--grid <path>', 'grid JSON {maxRounds, efforts} (default: maxRounds [1,2,3], efforts [default])')
+    .option('--out <dir>', 'output directory', './tuning-report')
+    .option('-c, --config <path>', 'config file path')
+    .option('--mock', 'use mock providers (no quota, smoke runs)')
+    .option('--yes', 'skip cost confirmation')
+    .action(async (opts) => {
+    const { runTuneCommand } = await import('./tuning/cli.js');
+    const config = loadConfig(opts.config);
+    validateConfig(config);
+    const { reportPath, jsonPath } = await runTuneCommand({
+        tasksPath: opts.tasks,
+        gridPath: opts.grid,
+        outDir: opts.out,
+        baseConfig: config,
+        mock: opts.mock,
+        yes: opts.yes,
+    });
+    console.log(`Tuning report saved to ${reportPath}`);
+    console.log(`Tuning JSON saved to ${jsonPath}`);
+});
+program
     .command('mcp')
     .description('Start the MCP server over stdio (deliberate / deliberation_status / resume_deliberation / handoff tools)')
     .option('-c, --config <path>', 'config file path')
