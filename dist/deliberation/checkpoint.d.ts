@@ -20,6 +20,17 @@ import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPac
 import type { RankedCandidate } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+/**
+ * Resume refusal: the checkpoint is valid but the resume attempt must not
+ * proceed (evidence re-verification failed, frozen call docs mismatched,
+ * sandbox config dropped). Unlike an ordinary failure, a refusal must
+ * NOT consume the checkpoint: JobManager deletes the job record and keeps
+ * the checkpoint so the operator can retry after fixing the cause.
+ */
+export declare class ResumeRefusedError extends Error {
+    name: "ResumeRefusedError";
+    constructor(message: string);
+}
 export interface FrozenParticipant {
     id: string;
     transport: string;

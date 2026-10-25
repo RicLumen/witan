@@ -1,7 +1,21 @@
+import { manifestIdForEntries } from '../admission/manifest.js';
 // Runtime imports from host.js are cycle-free (host imports only
 // node:crypto and type-only modules); the validator recomputes the
 // material hash and the consensus level instead of trusting them.
 import { canonicalize, computeConsensusLevel, materialHash, requiredDissentIds, sha256Hex, } from '../consensus/host.js';
+/**
+ * Resume refusal: the checkpoint is valid but the resume attempt must not
+ * proceed (evidence re-verification failed, frozen call docs mismatched,
+ * sandbox config dropped). Unlike an ordinary failure, a refusal must
+ * NOT consume the checkpoint: JobManager deletes the job record and keeps
+ * the checkpoint so the operator can retry after fixing the cause.
+ */
+export class ResumeRefusedError extends Error {
+    name = 'ResumeRefusedError';
+    constructor(message) {
+        super(message);
+    }
+}
 // ------------------------------------------------------- frozen projection
 const USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/;
 /**
@@ -170,6 +184,8 @@ function validatePending(v) {
             }
             if (s.manifestId !== m.id)
                 fail(`pending.callDocs[${k}].snapshot.manifestId must equal manifest.id`);
+            if (manifestIdForEntries(m.entries) !== m.id)
+                fail(`pending.callDocs[${k}].manifest entries inconsistent with manifest.id`);
             callDocs[k] = entry;
         }
         pending.callDocs = callDocs;

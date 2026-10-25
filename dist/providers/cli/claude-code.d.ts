@@ -39,8 +39,22 @@ export declare class ClaudeCodeProvider extends CliProviderBase {
      * Evidence binding for admission: the exact implementation + config this
      * instance will launch with. Undefined when not restricted-read
      * configured (direct mode can never be admitted), or when the binary
-     * cannot be resolved (fail-closed: no binding, no admission).
+     * cannot be resolved or read (fail-closed: no binding, no admission).
+     *
+     * The binding is memoized at first call (admission time): configHash
+     * covers the config AND the binary's content hash plus its stat tuple
+     * (dev/ino/size/mtime/mode). A pause-period binary replacement therefore
+     * invalidates old evidence (a fresh instance computes a different
+     * binding), and the per-call drift check in chatRestrictedRead compares
+     * the live stat tuple against the memoized admission tuple. The content
+     * hash is read in 1 MiB chunks (the real claude binary is ~300 MB; a
+     * single read would spike memory) and only once per instance; the
+     * per-call check is a stat call, not a re-hash. Residual: an in-run,
+     * in-place overwrite that also forges the stat tuple is not detected
+     * by the per-call check (the next admission's content hash would still
+     * catch old-evidence replay).
      */
+    private boundBinary;
     restrictedReadBinding(): {
         implementation: string;
         configHash: string;

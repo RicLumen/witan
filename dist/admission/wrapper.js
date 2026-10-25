@@ -51,9 +51,26 @@
  * read-only binds below use the two-step form.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { abortError, currentSignal, delay, throwIfAborted } from '../utils/cancellation.js';
+import { SecurityFailure } from './security.js';
+/**
+ * Isolation-establishment failure: the sandbox could not be set up, or
+ * the spawn-time snapshot verification failed, so the CLI never ran
+ * under the intended restrictions. The provider converts this to a
+ * SecurityFailure (run-fatal). Distinct from ordinary run failures
+ * (timeouts, I/O errors, the CLI's own non-zero exit), which degrade
+ * instead of killing the run.
+ */
+export class RestrictedReadSetupError extends Error {
+    name = 'RestrictedReadSetupError';
+    constructor(message) {
+        super(message);
+    }
+}
+/** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
+export const SETUP_OK_MARKER = '.setup-ok';
 /**
  * In-sandbox path of the published docs (always <tempDir>/docs staged,
  * then visible as /tmp/docs after the rbind). Prompts and Read paths
@@ -201,6 +218,13 @@ export function buildSandboxScript(layout, binary, args, manifest) {
     lines.push(`mount --rbind ${shellQuote(fakeProc)} /proc`);
     lines.push('mount -t tmpfs tmpfs /dev/shm');
     lines.push(`cd ${shellQuote(SANDBOX_DOCS_PATH)}`);
+    // Setup-complete marker, touched LAST before exec: the host treats a
+    // missing marker as a setup/verification failure (RestrictedReadSetupError),
+    // never as the CLI's exit code. This kills the exit-125 collision: a
+    // CLI that itself exits 125 after a successful setup is an ordinary
+    // failure, because the marker is present. A CLI that deletes the marker
+    // only fails itself closed (safe direction).
+    lines.push(`touch ${shellQuote(`/tmp/${SETUP_OK_MARKER}`)}`);
     lines.push(`exec ${shellQuote(binary)} ${args.map(shellQuote).join(' ')}`.trimEnd());
     return lines.join('\n');
 }
@@ -238,25 +262,29 @@ function isStrictAncestor(a, b) {
 export async function runRestrictedRead(options) {
     const signal = currentSignal(options.signal);
     throwIfAborted(signal);
+    // The tempDir may be reused across calls sharing a layout: a stale
+    // setup-ok marker from an earlier call must not mask this call's
+    // setup failure. Each call starts marker-free and touches its own.
+    rmSync(join(options.layout.tempDir, SETUP_OK_MARKER), { force: true });
     const unshareBin = findUnshare();
     if (!unshareBin)
-        throw new Error('restricted-read wrapper requires `unshare` (util-linux), which is not available; refusing to run unsandboxed (failIfUnavailable)');
+        throw new RestrictedReadSetupError('restricted-read wrapper requires `unshare` (util-linux), which is not available; refusing to run unsandboxed (failIfUnavailable)');
     // The sandbox binds tempDir over /tmp: a binary stored under /tmp would be
     // hidden from itself at exec time. Fail closed instead of running blind.
     if (options.binary === '/tmp' || options.binary.startsWith('/tmp/')) {
-        throw new Error('restricted-read binary must not live under /tmp (hidden by the sandbox bind); install it elsewhere');
+        throw new RestrictedReadSetupError('restricted-read binary must not live under /tmp (hidden by the sandbox bind); install it elsewhere');
     }
     // keepDirs guards (fail-closed): a kept tree that re-exposes a covered
     // tree, or that /tmp would hide, silently defeats the sandbox.
     for (const dir of options.layout.keepDirs ?? []) {
         if (!existsSync(dir))
-            throw new Error(`restricted-read keepDir does not exist: ${dir}`);
+            throw new RestrictedReadSetupError(`restricted-read keepDir does not exist: ${dir}`);
         if (dir === '/tmp' || dir.startsWith('/tmp/')) {
-            throw new Error(`restricted-read keepDir must not live under /tmp (hidden by the sandbox bind): ${dir}`);
+            throw new RestrictedReadSetupError(`restricted-read keepDir must not live under /tmp (hidden by the sandbox bind): ${dir}`);
         }
         for (const covered of [options.layout.homeDir, ...options.layout.coverDirs]) {
             if (isAncestorOrEqual(dir, covered)) {
-                throw new Error(`restricted-read keepDir ${dir} must not contain covered tree ${covered}`);
+                throw new RestrictedReadSetupError(`restricted-read keepDir ${dir} must not contain covered tree ${covered}`);
             }
         }
     }
@@ -267,16 +295,16 @@ export async function runRestrictedRead(options) {
     // covering); the reverse nesting is a configuration error.
     for (const covered of [options.layout.homeDir, ...options.layout.coverDirs]) {
         if (isAncestorOrEqual(options.layout.binaryDir, covered)) {
-            throw new Error(`restricted-read binaryDir ${options.layout.binaryDir} must not contain covered tree ${covered} (a plain bind would shadow the cover)`);
+            throw new RestrictedReadSetupError(`restricted-read binaryDir ${options.layout.binaryDir} must not contain covered tree ${covered} (a plain bind would shadow the cover)`);
         }
     }
     for (const kept of options.layout.keepDirs ?? []) {
         if (isStrictAncestor(options.layout.binaryDir, kept)) {
-            throw new Error(`restricted-read binaryDir ${options.layout.binaryDir} must not contain kept tree ${kept} (a plain bind would shadow the keep)`);
+            throw new RestrictedReadSetupError(`restricted-read binaryDir ${options.layout.binaryDir} must not contain kept tree ${kept} (a plain bind would shadow the keep)`);
         }
     }
     if (isAncestorOrEqual(options.layout.binaryDir, options.layout.tempDir)) {
-        throw new Error(`restricted-read binaryDir ${options.layout.binaryDir} must not contain the temp dir ${options.layout.tempDir}`);
+        throw new RestrictedReadSetupError(`restricted-read binaryDir ${options.layout.binaryDir} must not contain the temp dir ${options.layout.tempDir}`);
     }
     const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
     const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
@@ -323,7 +351,16 @@ export async function runRestrictedRead(options) {
     let termination;
     const stop = (reason) => {
         failure ??= reason;
-        termination ??= terminate().then(interrupt, (err) => { failure = new Error(`${failure?.message ?? 'restricted-read'}; cleanup failed: ${err.message}`); interrupt(); });
+        // Preserve the failure class through cleanup: a cleanup failure must
+        // not demote a security/setup failure to an ordinary error.
+        termination ??= terminate().then(interrupt, (err) => {
+            const prev = failure;
+            const suffix = `cleanup failed: ${err.message}`;
+            failure = prev instanceof SecurityFailure ? new SecurityFailure(`${prev.message}; ${suffix}`)
+                : prev instanceof RestrictedReadSetupError ? new RestrictedReadSetupError(`${prev.message}; ${suffix}`)
+                    : new Error(`${prev?.message ?? 'restricted-read'}; ${suffix}`);
+            interrupt();
+        });
         return termination;
     };
     const onAbort = () => { void stop(abortError(signal)).catch(() => { }); };
@@ -346,7 +383,7 @@ export async function runRestrictedRead(options) {
             outputBytes += buf.length;
             if (outputBytes > MAX_OUTPUT_BYTES) {
                 outputCapped = true;
-                void stop(new Error(`restricted-read stdout exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
+                void stop(new SecurityFailure(`restricted-read stdout exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
                 return null;
             }
         }
@@ -354,7 +391,7 @@ export async function runRestrictedRead(options) {
             errorBytes += buf.length;
             if (errorBytes > MAX_OUTPUT_BYTES) {
                 outputCapped = true;
-                void stop(new Error(`restricted-read stderr exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
+                void stop(new SecurityFailure(`restricted-read stderr exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
                 return null;
             }
         }
@@ -364,7 +401,7 @@ export async function runRestrictedRead(options) {
         output += text; });
     child.stderr.on('data', (chunk) => { const text = capCheck(chunk, 'stderr'); if (text !== null)
         error += text; });
-    child.on('error', (err) => { failure ??= new Error(`unshare not available: ${err.message}`); });
+    child.on('error', (err) => { failure ??= new RestrictedReadSetupError(`unshare not available: ${err.message}`); });
     child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
     child.stdin.on('error', (err) => { void stop(new Error(`restricted-read stdin error: ${err.message}`)).catch(() => { }); });
     const timer = timeoutMs > 0 ? setTimeout(() => { void stop(new Error(`restricted-read timed out after ${timeoutMs}ms`)).catch(() => { }); }, timeoutMs) : undefined;
@@ -389,8 +426,23 @@ export async function runRestrictedRead(options) {
                 void closedPromise.then(() => { clearTimeout(exitTimer); resolve(); });
             });
         }
-        if (failure)
+        // Setup/verification classification (round-2 item 5): a run that never
+        // reached exec never established isolation, whatever its exit code
+        // was — the marker, not the code, is the signal. Abort wins over the
+        // marker (a pause during setup is a pause, not a security failure).
+        // A timeout or I/O failure AFTER exec (marker present) stays an
+        // ordinary failure via `failure` below.
+        if (failure) {
+            if (failure.name === 'AbortError')
+                throw failure;
+            if (!existsSync(join(options.layout.tempDir, SETUP_OK_MARKER))) {
+                throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
+            }
             throw failure;
+        }
+        if (!existsSync(join(options.layout.tempDir, SETUP_OK_MARKER))) {
+            throw new RestrictedReadSetupError('restricted-read setup did not complete: sandbox setup or snapshot verification failed before exec');
+        }
         return { code, output, error };
     }
     finally {

@@ -1,3 +1,17 @@
+/**
+ * Isolation-establishment failure: the sandbox could not be set up, or
+ * the spawn-time snapshot verification failed, so the CLI never ran
+ * under the intended restrictions. The provider converts this to a
+ * SecurityFailure (run-fatal). Distinct from ordinary run failures
+ * (timeouts, I/O errors, the CLI's own non-zero exit), which degrade
+ * instead of killing the run.
+ */
+export declare class RestrictedReadSetupError extends Error {
+    name: "RestrictedReadSetupError";
+    constructor(message: string);
+}
+/** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
+export declare const SETUP_OK_MARKER = ".setup-ok";
 export interface WrapperLayout {
     /** Host path of the published docs dir (already populated by the publisher). */
     docsDir: string;

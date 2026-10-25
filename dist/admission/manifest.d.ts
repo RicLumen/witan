@@ -21,6 +21,17 @@ export declare function createManifest(files: {
     name: string;
     content: string;
 }[], now?: number): DocumentManifest;
+/**
+ * The manifest id formula, factored out so checkpoint validation and
+ * rebuild checks can verify a persisted manifest's self-consistency
+ * (entries ⟹ id) without re-hashing file contents. Entries are sorted
+ * before hashing, exactly as createManifest does.
+ */
+export declare function manifestIdForEntries(entries: {
+    name: string;
+    bytes: number;
+    sha256: string;
+}[]): string;
 /** Issue one call's snapshot, bound to manifest + participant + phase. The optional nonce disambiguates same-millisecond calls with identical inputs (the provider's per-call counter). */
 export declare function issueCallSnapshot(manifest: DocumentManifest, participantId: string, phase: string, now?: number, nonce?: string | number): CallSnapshot;
 /** Same-call tamper check: the call's actual docs must re-hash to its snapshot manifest. */
