@@ -14,6 +14,10 @@
  *   under the allowlist (default /v1/);
  * - overwrites any incoming Authorization with the configured credential
  *   (the CLI is configured without credentials, so none should arrive);
+ * - overwrites any incoming x-api-key with the same credential (Anthropic
+ *   authenticates on x-api-key, not Authorization: overwriting only
+ *   Authorization would let a CLI-supplied x-api-key reach the backend
+ *   unpinned, defeating the proxy as the single credential holder);
  * - strips set-cookie / authorization from responses (defense in depth);
  * - streams bodies (no buffering, no size cap beyond what the endpoints
  *   themselves enforce); any transport error fails the request, never
@@ -67,6 +71,7 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
       headers[key] = value;
     }
     headers.authorization = `Bearer ${options.apiKey}`;
+    headers['x-api-key'] = options.apiKey;
     const upstream = requestFn(
       {
         protocol: target.protocol,
