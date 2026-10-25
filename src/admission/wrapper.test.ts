@@ -28,43 +28,51 @@ function probeUnshare(): boolean {
 }
 const hasBackend = probeUnshare();
 
-describe('classifyRestrictedReadEnd (round-7 item P2)', () => {
-  it('without the marker, only a child our terminate() killed stays ordinary', () => {
-    // The child ended on its own (exitCode set) → setup failure, even
-    // when the failure surfaced as EPIPE before the exit event.
-    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'own'))
+describe('classifyRestrictedReadEnd (round-8 items P2-1/P2-2)', () => {
+  const epipe = (message = 'restricted-read stdin error: write EPIPE'): Error => {
+    const e = new Error(message);
+    (e as { code?: string }).code = 'EPIPE';
+    return e;
+  };
+  const eio = (): Error => {
+    const e = new Error('restricted-read failed to write prompt: host write EIO');
+    (e as { code?: string }).code = 'EIO';
+    return e;
+  };
+
+  it('without the marker, stdin EPIPE is a setup failure and other transport errors stay ordinary', () => {
+    // EPIPE means the read end vanished: pre-marker, the setup script
+    // never closes stdin, so the child went away before setup
+    // completed — regardless of exit timing, grace, or signals.
+    expect(() => classifyRestrictedReadEnd(epipe(), false)).toThrow(RestrictedReadSetupError);
+    // A wrapped EPIPE whose code was lost still matches via the
+    // stdin-prefix-bounded message fallback.
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false))
       .toThrow(RestrictedReadSetupError);
-    // A signal nobody in this run sent (self-kill, OOM killer) is a
-    // setup-side event, not proof of a host transport fault → setup
-    // failure, fail closed.
-    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'external-signal'))
-      .toThrow(RestrictedReadSetupError);
-    // Our terminate() killed a live child → the failure is a host
-    // transport issue → ordinary.
-    const hostWrite = new Error('restricted-read failed to write prompt: host write EIO');
-    expect(() => classifyRestrictedReadEnd(hostWrite, false, 'killed')).toThrow(hostWrite);
-    // No exit delivered at all: fail closed.
-    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, 'unknown'))
-      .toThrow(RestrictedReadSetupError);
-    expect(() => classifyRestrictedReadEnd(undefined, false, 'own')).toThrow(RestrictedReadSetupError);
+    // A host write fault (EIO) while the child may still be alive is
+    // ordinary, not an integrity failure.
+    expect(() => classifyRestrictedReadEnd(eio(), false)).toThrow(eio());
+    // An unrelated error merely mentioning EPIPE does not match.
+    expect(() => classifyRestrictedReadEnd(new Error('previous EPIPE ignored, now failing'), false))
+      .toThrow('previous EPIPE ignored, now failing');
+    expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
   });
 
-  it('a host timeout, a pause, or a security/setup failure keeps its class regardless of exit state', () => {
+  it('a host timeout, a pause, or a security/setup failure keeps its class; the marker preserves any failure', () => {
     const timeout = new Error('restricted-read timed out after 1000ms');
     timeout.name = 'TimeoutError';
-    expect(() => classifyRestrictedReadEnd(timeout, false, 'own')).toThrow(timeout);
-    expect(() => classifyRestrictedReadEnd(timeout, false, 'killed')).toThrow(timeout);
+    expect(() => classifyRestrictedReadEnd(timeout, false)).toThrow(timeout);
     const abort = new Error('aborted');
     abort.name = 'AbortError';
-    expect(() => classifyRestrictedReadEnd(abort, false, 'own')).toThrow(abort);
-    expect(() => classifyRestrictedReadEnd(abort, true, 'killed')).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, false)).toThrow(abort);
     const security = new SecurityFailure('breach');
-    expect(() => classifyRestrictedReadEnd(security, false, 'own')).toThrow(security);
+    expect(() => classifyRestrictedReadEnd(security, false)).toThrow(security);
     const setup = new RestrictedReadSetupError('spawn failed');
-    expect(() => classifyRestrictedReadEnd(setup, false, 'external-signal')).toThrow(setup);
+    expect(() => classifyRestrictedReadEnd(setup, false)).toThrow(setup);
     const ordinary = new Error('plain failure');
-    expect(() => classifyRestrictedReadEnd(ordinary, true, 'own')).toThrow(ordinary);
-    expect(() => classifyRestrictedReadEnd(undefined, true, 'killed')).not.toThrow();
+    expect(() => classifyRestrictedReadEnd(ordinary, true)).toThrow(ordinary);
+    expect(() => classifyRestrictedReadEnd(epipe(), true)).toThrow(epipe());
+    expect(() => classifyRestrictedReadEnd(undefined, true)).not.toThrow();
   });
 });
 
