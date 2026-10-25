@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import { deliberate, type DeliberationOptions } from './protocol.js';
 import type { Checkpoint } from './checkpoint.js';
+import { ResumeRefusedError } from './checkpoint.js';
 import type { WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
 import { EVIDENCE_KINDS, type EvidenceCapability, type EvidenceRecord } from '../admission/evidence.js';
@@ -152,7 +153,7 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
       createProvider: () => stubProvider(),
       resumeFrom: checkpoint,
       evidenceByParticipant: { a: boundEvidence(BINDING.implementation, BINDING.configHash) },
-    })).rejects.toThrow(/no longer resolves/);
+    })).rejects.toThrow(ResumeRefusedError);
   });
 
   it('refuses resume when the frozen base_url carried embedded auth (round-3 item 2)', async () => {
@@ -165,7 +166,7 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
       createProvider: () => stubProvider(),
       resumeFrom: checkpoint,
       evidenceByParticipant: { a: boundEvidence(BINDING.implementation, BINDING.configHash) },
-    })).rejects.toThrow(/embedded auth/);
+    })).rejects.toThrow(ResumeRefusedError);
   });
 
   it("'unknown' phase is a legacy wildcard only for empty manifests (round-3 item 5)", async () => {

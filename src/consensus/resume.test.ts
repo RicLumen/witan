@@ -501,6 +501,93 @@ describe('v2 阶段边界续跑', () => {
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   }, 60000);
 
+  it('refuses resume when the frozen base_url carried embedded auth (round-3 item 2)', async () => {
+    const mutated = roundTrip(goldenCps.get('phase3')!);
+    mutated.frozen_roster.participants[0] = {
+      ...mutated.frozen_roster.participants[0], base_url_auth_stripped: true,
+    };
+    const mocks = makeMocks();
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('pre-gate derives callers for ids containing colons (round-4 item 1)', async () => {
+    // The old regex [^:]+ could not parse 'phase2:org:bob' and fell
+    // back to snapshot self-comparison; roster matching must refuse
+    // the alice snapshot under org:bob's key before any ballot.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    base.frozen_roster.participants[1] = { ...base.frozen_roster.participants[1], id: 'org:bob' };
+    base.frozen_roster.deliberators[1] = 'org:bob';
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:org:bob': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+      },
+    };
+    const config = e2eConfig();
+    config.participants['org:bob'] = config.participants.bob;
+    delete config.participants.bob;
+    config.roles.deliberators[1] = 'org:bob';
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, config, {
+      createProvider: (id) => (id === 'org:bob' ? mocks.bob : mocks[id]),
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('pre-gate handles a deliberator literally named tiebreak (round-4 item 1)', async () => {
+    // 'phase2:tiebreak' used to be excluded as the role call's key,
+    // so a tiebreak-named deliberator's ballot bypassed identity
+    // pre-verification. The role call is renamed to
+    // 'phase2:tiebreak:decider', so the ballot key is unambiguous.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    base.frozen_roster.participants[1] = { ...base.frozen_roster.participants[1], id: 'tiebreak' };
+    base.frozen_roster.deliberators[1] = 'tiebreak';
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:tiebreak': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+      },
+    };
+    const config = e2eConfig();
+    config.participants.tiebreak = config.participants.bob;
+    delete config.participants.bob;
+    config.roles.deliberators[1] = 'tiebreak';
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, config, {
+      createProvider: (id) => (id === 'tiebreak' ? mocks.bob : mocks[id]),
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
   it('pre-gate checks a frozen entry against the what-key caller, not the snapshot itself (round-3 item 1a)', async () => {
     // 'phase2:bob' carrying alice's VALID snapshot: the old pre-gate
     // verified against alice (self-comparison) and passed, letting

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -26,21 +26,32 @@ function probeUnshare(): boolean {
 }
 const hasBackend = probeUnshare();
 
-describe('classifyRestrictedReadEnd (round-3 item 6b)', () => {
-  it('a host-killed run keeps its own class even without the marker', () => {
-    const timeout = new Error('timed out');
+describe('classifyRestrictedReadEnd (round-4 item 2)', () => {
+  it('without the marker, only a host timeout stays ordinary; setup failures and their consequent I/O errors fail closed', () => {
+    // Host timeout: the host killed a slow-but-healthy setup.
+    const timeout = new Error('restricted-read timed out after 1000ms');
+    timeout.name = 'TimeoutError';
     expect(() => classifyRestrictedReadEnd(timeout, false)).toThrow(timeout);
+    // Setup failure's consequence: the child exited early, breaking
+    // the stdin pipe — must NOT surface as an ordinary I/O error.
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false))
+      .toThrow(RestrictedReadSetupError);
+    expect(() => classifyRestrictedReadEnd(new Error('some transport error'), false))
+      .toThrow(RestrictedReadSetupError);
+    expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
+  });
+
+  it('a pause or a security/setup failure keeps its class with or without the marker', () => {
     const abort = new Error('aborted');
     abort.name = 'AbortError';
     expect(() => classifyRestrictedReadEnd(abort, false)).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, true)).toThrow(abort);
     const security = new SecurityFailure('breach');
     expect(() => classifyRestrictedReadEnd(security, false)).toThrow(security);
     const setup = new RestrictedReadSetupError('spawn failed');
     expect(() => classifyRestrictedReadEnd(setup, false)).toThrow(setup);
-  });
-
-  it('a self-exited run without the marker is a setup failure; with the marker it passes', () => {
-    expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
+    const ordinary = new Error('plain failure');
+    expect(() => classifyRestrictedReadEnd(ordinary, true)).toThrow(ordinary);
     expect(() => classifyRestrictedReadEnd(undefined, true)).not.toThrow();
   });
 });
@@ -158,6 +169,36 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'HELLO-PROMPT' });
       expect(result.code).toBe(0);
       expect(result.output).toContain('HELLO-PROMPT');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('a SIGTERM-ignoring child is SIGKILLed and the pause stays an AbortError (round-4 item P2)', async () => {
+    // Without the signalCode check, terminate() misjudges the
+    // SIGKILLed child (exitCode null) as unreaped and throws; stop()
+    // then wrapped the AbortError in a plain Error, turning a pause
+    // into an ordinary failure.
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    const binDir = join(root, 'bin');
+    const homeDir = join(root, 'home');
+    for (const d of [docsDir, tempDir, binDir, homeDir]) mkdirSync(d, { recursive: true });
+    const script = join(binDir, 'stubborn');
+    writeFileSync(script, '#!/bin/sh\ntrap \'\' TERM\ncat\nsleep 30\n', 'utf8');
+    chmodSync(script, 0o755);
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: binDir };
+    const controller = new AbortController();
+    try {
+      setTimeout(() => controller.abort(), 500);
+      const err = await runRestrictedRead({ binary: script, args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'PROMPT', signal: controller.signal }).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err).not.toBeNull();
+      expect(err!.name).toBe('AbortError');
+      expect(err!.message).not.toContain('could not be reaped');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
