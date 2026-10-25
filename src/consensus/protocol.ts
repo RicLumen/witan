@@ -1413,7 +1413,7 @@ export async function deliberateV2(
           throw new ResumeRefusedError(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
         }
         if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
-          throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
+          throw new ResumeRefusedError(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
         }
         if (p.restricted_read && !current.restricted_read) {
           throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);

@@ -19,6 +19,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { deliberateV2, type ConsensusOptions } from './protocol.js';
 import { MockProvider } from '../providers/mock.js';
+import { ResumeRefusedError, type Checkpoint } from '../deliberation/checkpoint.js';
+import { createManifest, issueCallSnapshot } from '../admission/manifest.js';
 import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 import type { ParticipantConfig } from '../config/types.js';
@@ -422,15 +424,16 @@ describe('v2 阶段边界续跑', () => {
     const mocks = makeMocks();
     const config = e2eConfig();
     delete (config.participants as Record<string, unknown>).bob;
-    // v2 外层 catch 把续跑拒绝转成 blocked 结果（v1 是 throw）；
-    // 拒绝本身仍发生在任何调用之前，结论里带原文。
-    const result = await deliberateV2(TOPIC, config, {
+    // Round-2 item 2: resume refusals now throw ResumeRefusedError
+    // through deliberateV2 (previously the outer catch converted them
+    // to a blocked result, which terminal-settled and DELETED the
+    // checkpoint — the very consumption the spec forbids). JobManager's
+    // resume catch turns the refusal into a kept checkpoint + retry.
+    await expect(deliberateV2(TOPIC, config, {
       createProvider: (id) => mocks[id],
       resumeFrom: goldenCps.get('phase3')!,
       checkpointJobId: 'golden',
-    });
-    expect(result.status).toBe('blocked');
-    expect(result.conclusion).toMatch(/no longer configured/);
+    })).rejects.toThrow(ResumeRefusedError);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   }, 60000);
 
@@ -449,15 +452,54 @@ describe('v2 阶段边界续跑', () => {
     const mocks = makeMocks();
     const resumedConfig = e2eConfig();
     resumedConfig.participants.alice = { transport: 'mock', api_key: '' };
-    const result = await deliberateV2(TOPIC, resumedConfig, {
+    // Round-2 item 2: same refusal-throws contract as the
+    // participant-deleted case above (previously blocked + consumed).
+    await expect(deliberateV2(TOPIC, resumedConfig, {
       createProvider: (id) => mocks[id],
       resumeFrom: keyCp!,
       checkpointJobId: 'key-golden',
-    });
-    expect(result.status).toBe('blocked');
-    expect(result.conclusion).toMatch(/no longer resolves/);
+    })).rejects.toThrow(ResumeRefusedError);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   }, 120000);
+
+  it('phase-start pre-gate refuses before ANY call of the phase is scheduled (round-2 item 2)', async () => {
+    // Resume from the phase1 boundary with a phase2 pending carrying
+    // frozen docs for two ballot calls: alice's supplier docs mismatch,
+    // bob's match. Ballots run concurrently, so per-call gates alone
+    // could dispatch bob's ballot before alice's mismatch is found;
+    // the phase-start pre-gate must refuse before either dispatches.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const manifestB = createManifest([{ name: 'b.md', content: 'world' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:alice': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+          'phase2:bob': { manifest: manifestB, snapshot: issueCallSnapshot(manifestB, 'bob', 'phase2', 1000, 1) },
+        },
+      },
+    };
+    const mocks = makeMocks();
+    // Give the mocks restricted-read bindings so the docs gate runs
+    // (plain mocks have toolPolicy 'disabled' and skip admission, but
+    // the gate keys on the binding, not on admission).
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice'
+        ? [{ name: 'a.md', content: 'DIFFERENT' }]
+        : id === 'bob' ? [{ name: 'b.md', content: 'world' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
 
   it('冻结配置胜过改后配置（model / quota_group / system_prompt）', async () => {
     const frozenConfig = e2eConfig();
