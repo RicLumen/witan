@@ -19,7 +19,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { deliberateV2, type ConsensusOptions } from './protocol.js';
 import { MockProvider } from '../providers/mock.js';
-import { ResumeRefusedError, type Checkpoint } from '../deliberation/checkpoint.js';
+import { ResumeRefusedError } from '../deliberation/checkpoint.js';
 import { createManifest, issueCallSnapshot } from '../admission/manifest.js';
 import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
