@@ -6,7 +6,7 @@ import { ClaudeCodeProvider } from './claude-code.js';
 
 function probeUnshare(): boolean {
   try {
-    execFileSync('unshare', ['--user', '--map-root-user', '--mount', '--pid', '--fork', 'true'], { stdio: 'ignore', timeout: 10000 });
+    execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
   } catch {
     return false;

@@ -1,7 +1,16 @@
 /**
  * Restricted-read wrapper (spec §5): runs a CLI inside an unprivileged
- * Linux sandbox built on `unshare` (user + mount + pid namespaces; bwrap
+ * Linux sandbox built on `unshare` (user + mount namespaces; bwrap
  * is not installed on the host VM and is not required).
+ *
+ * Deliberately NO pid namespace: inside a pid ns, binds of a task's own
+ * /proc/<pid>/maps read back EACCES (verified empirically, with and
+ * without exec — the bind itself is what breaks, not credentials), and
+ * Bun-class runtimes abort without readable maps. Without a pid ns the
+ * same binds read live. The fake /proc below already hides host pids
+ * from /proc readers; the residual of sharing the host pid ns is
+ * kill-probing (own-uid pids only, 1 bit per pid, no enumeration via
+ * /proc) — documented, not hidden.
  *
  * Filesystem view inside the sandbox, in setup order:
  *  1. sensitive host trees (real $HOME, repo, state dir) are covered with
@@ -14,10 +23,23 @@
  *  4. the temp dir is recursively bound over /tmp (rbind, so the docs
  *     submount travels with it) — host /tmp is fully hidden and each call
  *     sees only its own temp dir, with docs at /tmp/docs;
- *  5. /proc is covered with empty tmpfs (a fresh proc mount is EPERM in
- *     this environment; covering is fail-closed — if a CLI proves to need
- *     /proc, that is a follow-up, not a silent fallback) and /dev/shm is
- *     covered.
+ *  5. /proc is replaced by a minimal fake tree (a fresh proc mount is
+ *     EPERM in this environment, and binding host /proc would leak host
+ *     processes): the tree carries only what Bun-class runtimes read at
+ *     startup (verified by strace on claude --version): /proc/self/{statm,
+ *     maps, cgroup} plus /proc/sys/vm/{overcommit_memory, mmap_min_addr}.
+ *     The self-binds use the explicit pid (/proc/$$/...): a bind of the
+ *     /proc/self symlink itself reads back ESRCH, while the explicit-pid
+ *     bind reads live — and $$ is the setup shell's pid, which the final
+ *     exec preserves, so the CLI reads its own data. Plus static
+ *     self/cwd (→ /tmp/docs; without it claude reports its working
+ *     directory as nonexistent) and self/exe (→ the CLI binary) symlinks,
+ *     and a bind of the CLI's own fd directory (Bun canonicalizes paths
+ *     by readlinking /proc/self/fd/N; without it claude reports every
+ *     directory as nonexistent).
+ *     The tree is staged at /tmp/fakeproc after the /tmp rbind (see
+ *     buildSandboxScript for why proc-file binds must not live under
+ *     tempDir before the docs bind). /dev/shm is covered with empty tmpfs.
  * The CLI's cwd is /tmp/docs. Env is scrubbed to an allowlist: the
  * proxy URL travels in env, credentials never do (the host-side proxy
  * holds them, spec §5 auth zone). Backend missing -> failIfUnavailable:
@@ -135,11 +157,16 @@ export function findUnshare(): string | null {
  * Inner setup script, run as root inside the user namespace. Order matters:
  * cover first, then re-bind exactly the subtrees the CLI needs (install
  * tree, docs staging), then recursively bind the temp dir over /tmp so the
- * docs submount travels with it. Paths come from the layout, never from
- * $HOME inside (spawn env sets HOME to the private temp dir).
+ * docs submount travels with it. The fake /proc comes LAST (after the /tmp
+ * rbind, staged at /tmp/fakeproc): empirically, proc-file binds staged
+ * under tempDir break later binds onto tempDir/* (docs bind fails EPERM),
+ * while dir binds do not — so no proc-file bind may exist under tempDir
+ * before the docs bind. Paths come from the layout, never from $HOME
+ * inside (spawn env sets HOME to the private temp dir).
  */
 export function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[]): string {
   const staging = join(layout.tempDir, DOCS_STAGING_NAME);
+  const fakeProc = '/tmp/fakeproc';
   const keeps = layout.keepDirs ?? [];
   const lines = ['set -eu'];
   // Keep sources must be staged BEFORE covering: once a covered tree is a
@@ -168,17 +195,50 @@ export function buildSandboxScript(layout: WrapperLayout, binary: string, args: 
   lines.push(`mount --bind ${shellQuote(layout.docsDir)} ${shellQuote(staging)}`);
   lines.push(`mount -o remount,ro,bind ${shellQuote(staging)}`);
   lines.push(`mount --rbind ${shellQuote(layout.tempDir)} /tmp`);
+  // Fake /proc, staged at /tmp/fakeproc (the rebound tempDir, writable)
+  // AFTER the /tmp rbind, for the ordering reason above. Sources must
+  // still resolve: /proc is untouched until the tmpfs cover below.
+  // NOTE: bind /proc/$$/<file>, never /proc/self/<file>: a bind of the
+  // self symlink resolves stale and reads back ESRCH ("No such process"),
+  // while the explicit-pid bind reads live — and $$ is this shell's pid,
+  // which the final exec preserves, so the CLI reads its own data.
+  lines.push(`mkdir -p ${shellQuote(join(fakeProc, 'self'))} ${shellQuote(join(fakeProc, 'sys', 'vm'))}`);
+  for (const name of ['statm', 'maps', 'cgroup', 'stat']) {
+    lines.push(`touch ${shellQuote(join(fakeProc, 'self', name))}`);
+    lines.push(`mount --bind /proc/$$/${name} ${shellQuote(join(fakeProc, 'self', name))}`);
+  }
+  for (const name of ['overcommit_memory', 'mmap_min_addr']) {
+    lines.push(`touch ${shellQuote(join(fakeProc, 'sys', 'vm', name))}`);
+    lines.push(`mount --bind /proc/sys/vm/${name} ${shellQuote(join(fakeProc, 'sys', 'vm', name))}`);
+  }
+  // Magic symlinks Bun/claude resolve at runtime: cwd (the CLI's working
+  // directory check fails without it: "Can't access working directory")
+  // and exe (its own binary path). Both are static here because the CLI
+  // never chdirs away from /tmp/docs and its binary path is fixed.
+  // -fn: the tempDir (and thus /tmp/fakeproc) persists across calls that
+  // share a layout, so re-linking must replace an existing symlink (which
+  // may point at a directory) rather than follow it into that directory.
+  lines.push(`ln -sfn ${shellQuote(SANDBOX_DOCS_PATH)} ${shellQuote(join(fakeProc, 'self', 'cwd'))}`);
+  lines.push(`ln -sfn ${shellQuote(binary)} ${shellQuote(join(fakeProc, 'self', 'exe'))}`);
+  // The fd directory: Bun canonicalizes paths (including the working
+  // directory) by opening them and readlinking /proc/self/fd/N — without
+  // it every such lookup fails ENOENT and claude reports the directory
+  // as nonexistent. A directory bind shows the CLI's own live fd table
+  // (same pid after exec); it reveals nothing about host processes.
+  lines.push(`mkdir -p ${shellQuote(join(fakeProc, 'self', 'fd'))}`);
+  lines.push(`mount --bind /proc/$$/fd ${shellQuote(join(fakeProc, 'self', 'fd'))}`);
   lines.push('mount -t tmpfs tmpfs /proc');
+  lines.push(`mount --rbind ${shellQuote(fakeProc)} /proc`);
   lines.push('mount -t tmpfs tmpfs /dev/shm');
   lines.push(`cd ${shellQuote(SANDBOX_DOCS_PATH)}`);
   lines.push(`exec ${shellQuote(binary)} ${args.map(shellQuote).join(' ')}`.trimEnd());
   return lines.join('\n');
 }
 
-/** Full unshare argv: namespaces + fork + kill-child + inner shell script. */
+/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
 export function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[]): string[] {
   return [
-    '--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child',
+    '--user', '--map-root-user', '--mount', '--kill-child',
     '/bin/sh', '-c', buildSandboxScript(layout, binary, args),
   ];
 }

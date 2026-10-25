@@ -15,7 +15,7 @@ import {
 
 function probeUnshare(): boolean {
   try {
-    execFileSync('unshare', ['--user', '--map-root-user', '--mount', '--pid', '--fork', 'true'], { stdio: 'ignore', timeout: 10000 });
+    execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
   } catch {
     return false;
@@ -44,7 +44,8 @@ describe('buildSandboxScript', () => {
     const order = ['tmpfs \'/home/user\'', 'tmpfs \'/home/user/repo\'', 'tmpfs \'/home/user/.witan\'',
       '--bind \'/usr/bin\' \'/usr/bin\'', 'remount,ro,bind \'/usr/bin\'',
       '--bind \'/tmp/call-docs\' \'/tmp/call-tmp/docs\'', 'remount,ro,bind \'/tmp/call-tmp/docs\'',
-      '--rbind \'/tmp/call-tmp\' /tmp', 'tmpfs /proc', 'tmpfs /dev/shm',
+      '--rbind \'/tmp/call-tmp\' /tmp', '--bind /proc/$$/statm', 'tmpfs /proc', `--rbind '/tmp/fakeproc' /proc`,
+      'tmpfs /dev/shm',
       `cd '/tmp/docs'`, `exec '/usr/bin/claude'`];
     let last = -1;
     for (const fragment of order) {
@@ -59,7 +60,8 @@ describe('buildSandboxScript', () => {
     const script = buildSandboxScript({ ...layout, keepDirs: ['/home/user/.npm-global'] }, '/usr/bin/claude', ['--print']);
     const order = ['--bind \'/home/user/.npm-global\' \'/tmp/call-tmp/.keep-0\'',
       'tmpfs \'/home/user\'', '--bind \'/tmp/call-tmp/.keep-0\' \'/home/user/.npm-global\'',
-      'remount,ro,bind \'/home/user/.npm-global\'', '--bind \'/usr/bin\' \'/usr/bin\''];
+      'remount,ro,bind \'/home/user/.npm-global\'', '--bind \'/usr/bin\' \'/usr/bin\'',
+      '--rbind \'/tmp/call-tmp\' /tmp', '--bind /proc/$$/statm', 'tmpfs /proc', `--rbind '/tmp/fakeproc' /proc`];
     let last = -1;
     for (const fragment of order) {
       const index = script.indexOf(fragment);
@@ -67,11 +69,11 @@ describe('buildSandboxScript', () => {
       last = index;
     }
   });
-  it('builds unshare argv with namespaces, fork, and kill-child', () => {
+  it('builds unshare argv with namespaces and kill-child (no pid ns: maps binds need it)', () => {
     const args = buildUnshareArgs('/usr/bin/unshare', layout, '/usr/bin/claude', ['--print']);
-    expect(args.slice(0, 6)).toEqual(['--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child']);
-    expect(args[6]).toBe('/bin/sh');
-    expect(args[8]).toContain(`exec '/usr/bin/claude'`);
+    expect(args.slice(0, 4)).toEqual(['--user', '--map-root-user', '--mount', '--kill-child']);
+    expect(args[4]).toBe('/bin/sh');
+    expect(args[6]).toContain(`exec '/usr/bin/claude'`);
   });
 
   it('scrubs env to an allowlist with no credentials', () => {
@@ -156,6 +158,32 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       const secretRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
       expect(secretRun.code).not.toBe(0);
       expect(secretRun.output).not.toContain('COVERED-SECRET');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('exposes a minimal fake /proc (own statm/maps/cgroup + sys vm), not host processes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/bin' };
+    mkdirSync(layout.homeDir, { recursive: true });
+    try {
+      const result = await runRestrictedRead({
+        binary: '/bin/sh', args: ['-c', 'ls /proc; echo ---; head -c 20 /proc/self/statm; echo; echo ---; cat /proc/sys/vm/overcommit_memory; echo ---; readlink /proc/self/cwd; readlink /proc/self/exe; echo ---; ls /proc/self'],
+        layout, proxyUrl: 'http://127.0.0.1:9',
+      });
+      expect(result.code).toBe(0);
+      const parts = result.output.split('---');
+      expect(parts[0].trim().split(/\s+/).sort()).toEqual(['self', 'sys']);
+      expect(parts[1].trim()).toMatch(/^\d+ \d+/);
+      expect(parts[2].trim()).toMatch(/^[01]$/);
+      expect(parts[3]).toContain('/tmp/docs');
+      expect(parts[3]).toContain('/bin/sh');
+      expect(parts[4].trim().split(/\s+/)).toContain('fd');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
