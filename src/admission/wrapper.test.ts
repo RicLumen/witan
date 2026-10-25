@@ -12,6 +12,7 @@ import {
   RestrictedReadSetupError,
   runRestrictedRead,
   shellQuote,
+  withCleanupSuffix,
   type WrapperLayout,
 } from './wrapper.js';
 import { SecurityFailure } from './security.js';
@@ -26,33 +27,51 @@ function probeUnshare(): boolean {
 }
 const hasBackend = probeUnshare();
 
-describe('classifyRestrictedReadEnd (round-4 item 2)', () => {
-  it('without the marker, only a host timeout stays ordinary; setup failures and their consequent I/O errors fail closed', () => {
-    // Host timeout: the host killed a slow-but-healthy setup.
-    const timeout = new Error('restricted-read timed out after 1000ms');
-    timeout.name = 'TimeoutError';
-    expect(() => classifyRestrictedReadEnd(timeout, false)).toThrow(timeout);
+describe('classifyRestrictedReadEnd (round-5 item P2)', () => {
+  it('without the marker, a failure recorded after the child exited is a setup failure; recorded while alive it stays ordinary', () => {
     // Setup failure's consequence: the child exited early, breaking
     // the stdin pipe — must NOT surface as an ordinary I/O error.
-    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false))
+    expect(() => classifyRestrictedReadEnd(new Error('restricted-read stdin error: write EPIPE'), false, true))
       .toThrow(RestrictedReadSetupError);
-    expect(() => classifyRestrictedReadEnd(new Error('some transport error'), false))
-      .toThrow(RestrictedReadSetupError);
-    expect(() => classifyRestrictedReadEnd(undefined, false)).toThrow(RestrictedReadSetupError);
+    // Host transport error while setup was still running (child alive
+    // at failure time): ordinary, not an integrity failure.
+    const hostWrite = new Error('restricted-read failed to write prompt: host write EIO');
+    expect(() => classifyRestrictedReadEnd(hostWrite, false, false)).toThrow(hostWrite);
+    expect(() => classifyRestrictedReadEnd(undefined, false, false)).toThrow(RestrictedReadSetupError);
   });
 
-  it('a pause or a security/setup failure keeps its class with or without the marker', () => {
+  it('a host timeout, a pause, or a security/setup failure keeps its class with or without the marker', () => {
+    const timeout = new Error('restricted-read timed out after 1000ms');
+    timeout.name = 'TimeoutError';
+    expect(() => classifyRestrictedReadEnd(timeout, false, false)).toThrow(timeout);
+    expect(() => classifyRestrictedReadEnd(timeout, false, true)).toThrow(timeout);
     const abort = new Error('aborted');
     abort.name = 'AbortError';
-    expect(() => classifyRestrictedReadEnd(abort, false)).toThrow(abort);
-    expect(() => classifyRestrictedReadEnd(abort, true)).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, false, true)).toThrow(abort);
+    expect(() => classifyRestrictedReadEnd(abort, true, false)).toThrow(abort);
     const security = new SecurityFailure('breach');
-    expect(() => classifyRestrictedReadEnd(security, false)).toThrow(security);
+    expect(() => classifyRestrictedReadEnd(security, false, true)).toThrow(security);
     const setup = new RestrictedReadSetupError('spawn failed');
-    expect(() => classifyRestrictedReadEnd(setup, false)).toThrow(setup);
+    expect(() => classifyRestrictedReadEnd(setup, false, false)).toThrow(setup);
     const ordinary = new Error('plain failure');
-    expect(() => classifyRestrictedReadEnd(ordinary, true)).toThrow(ordinary);
-    expect(() => classifyRestrictedReadEnd(undefined, true)).not.toThrow();
+    expect(() => classifyRestrictedReadEnd(ordinary, true, false)).toThrow(ordinary);
+    expect(() => classifyRestrictedReadEnd(undefined, true, false)).not.toThrow();
+  });
+});
+
+describe('withCleanupSuffix (round-5 item P2)', () => {
+  it('preserves SecurityFailure, SetupError, AbortError and TimeoutError classes', () => {
+    expect(withCleanupSuffix(new SecurityFailure('breach'), 'cleanup failed: x')).toBeInstanceOf(SecurityFailure);
+    expect(withCleanupSuffix(new RestrictedReadSetupError('spawn'), 'cleanup failed: x')).toBeInstanceOf(RestrictedReadSetupError);
+    const aborted = withCleanupSuffix(Object.assign(new Error('paused'), { name: 'AbortError' }), 'cleanup failed: x');
+    expect(aborted.name).toBe('AbortError');
+    const timedOut = withCleanupSuffix(Object.assign(new Error('timed out'), { name: 'TimeoutError' }), 'cleanup failed: x');
+    expect(timedOut.name).toBe('TimeoutError');
+    expect(timedOut).not.toBeInstanceOf(SecurityFailure);
+    const plain = withCleanupSuffix(new Error('boom'), 'cleanup failed: x');
+    expect(plain.name).toBe('Error');
+    expect(plain.message).toContain('boom');
+    expect(plain.message).toContain('cleanup failed: x');
   });
 });
 

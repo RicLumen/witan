@@ -75,23 +75,22 @@ export class RestrictedReadSetupError extends Error {
 export const SETUP_OK_MARKER = '.setup-ok';
 
 /**
- * Pure end-of-run classification for runRestrictedRead (round-4 item 2),
- * unit-tested without a sandbox. The marker is the signal ONLY when the
- * child exited on its own (no failure set). With no marker, setup never
- * completed, and the failure's class must reflect WHO ended the run:
- * - AbortError: a pause during setup is a pause, not a failure.
- * - SecurityFailure / RestrictedReadSetupError: pass through.
- * - TimeoutError (the host timer's named error): the host killed a
- *   slow-but-healthy setup — ordinary and retryable.
- * - Anything else (stdin EPIPE, spawn/transport errors): the setup
- *   failure itself or its consequence (a child that exits early breaks
- *   the stdin pipe) — fail closed as a setup failure, never an
- *   ordinary error. Reporting it as ordinary would lose the security
- *   terminal semantics for a real integrity failure.
- * With the marker present, the CLI ran, so any failure keeps its own
- * class (a timeout or I/O failure after exec is ordinary).
+ * Pure end-of-run classification for runRestrictedRead (round-5 item P2),
+ * unit-tested without a sandbox. `exitedAtFailure` records whether the
+ * child had already exited when the failure was first recorded (see
+ * stop() below): it is what distinguishes a setup failure's
+ * consequence (stdin EPIPE after an early exit) from a host transport
+ * error while setup was still running. The marker rule: with the marker
+ * present the CLI ran, so any failure keeps its class; without it:
+ * - no failure → setup failure;
+ * - AbortError, SecurityFailure, RestrictedReadSetupError → as-is;
+ * - TimeoutError (the host timer's named error) → ordinary, retryable;
+ * - any other failure recorded after the child exited → setup failure
+ *   (fail closed: it is the setup failure itself or its consequence);
+ * - any other failure recorded while the child was alive → ordinary
+ *   (a host transport error, not an integrity failure).
  */
-export function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean): void {
+export function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitedAtFailure: boolean): void {
   if (markerPresent) {
     if (failure) throw failure;
     return;
@@ -102,7 +101,33 @@ export function classifyRestrictedReadEnd(failure: Error | undefined, markerPres
   if (failure.name === 'AbortError') throw failure;
   if (failure instanceof SecurityFailure || failure instanceof RestrictedReadSetupError) throw failure;
   if (failure.name === 'TimeoutError') throw failure;
-  throw new RestrictedReadSetupError(`restricted-read setup did not complete: ${failure.message}`);
+  if (exitedAtFailure) {
+    throw new RestrictedReadSetupError(`restricted-read setup did not complete: ${failure.message}`);
+  }
+  throw failure;
+}
+
+/**
+ * Pure failure-class preservation for stop()'s cleanup path (round-5
+ * item P2): a cleanup failure must not demote the original failure's
+ * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
+ * and TimeoutError; anything else becomes an ordinary Error.
+ */
+export function withCleanupSuffix(prev: Error | undefined, suffix: string): Error {
+  const message = `${prev?.message ?? 'restricted-read'}; ${suffix}`;
+  if (prev instanceof SecurityFailure) return new SecurityFailure(message);
+  if (prev instanceof RestrictedReadSetupError) return new RestrictedReadSetupError(message);
+  if (prev?.name === 'AbortError') {
+    const aborted = new Error(message);
+    aborted.name = 'AbortError';
+    return aborted;
+  }
+  if (prev?.name === 'TimeoutError') {
+    const timedOut = new Error(message);
+    timedOut.name = 'TimeoutError';
+    return timedOut;
+  }
+  return new Error(message);
 }
 
 export interface WrapperLayout {
@@ -411,6 +436,12 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   let output = '';
   let error = '';
   let failure: Error | undefined;
+  // Round-5 item P2: whether the child had already exited when the
+  // first failure was recorded. Set alongside `failure` (first failure
+  // wins for both) — the end-of-run classification reads it to tell a
+  // setup failure's consequence (EPIPE after an early exit) from a
+  // host transport error while setup was still running.
+  let exitedAtFailure: boolean | undefined;
   let code: number | null = null;
   let closed = false;
   let close!: () => void;
@@ -445,26 +476,19 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   };
   let termination: Promise<void> | undefined;
   const stop = (reason: Error): Promise<void> => {
-    failure ??= reason;
+    if (failure === undefined) {
+      failure = reason;
+      exitedAtFailure = child.exitCode !== null || child.signalCode !== null;
+    }
     // Preserve the failure class through cleanup: a cleanup failure must
-    // not demote a security/setup failure — or a pause (AbortError) —
-    // to an ordinary error. (Round-4 item P2: the old fallthrough
-    // wrapped AbortError in a plain Error, turning a pause into an
-    // ordinary failure.)
+    // not demote a security/setup failure, a pause (AbortError), or a
+    // host timeout (TimeoutError) to an ordinary error. (Round-5 item
+    // P2: the old fallthrough lost TimeoutError, upgrading an ordinary
+    // timeout to a setup/security failure when the marker was absent.)
     termination ??= terminate().then(interrupt, (err) => {
       const prev = failure;
       const suffix = `cleanup failed: ${(err as Error).message}`;
-      if (prev instanceof SecurityFailure) {
-        failure = new SecurityFailure(`${prev.message}; ${suffix}`);
-      } else if (prev instanceof RestrictedReadSetupError) {
-        failure = new RestrictedReadSetupError(`${prev.message}; ${suffix}`);
-      } else if (prev?.name === 'AbortError') {
-        const aborted = new Error(`${prev.message}; ${suffix}`);
-        aborted.name = 'AbortError';
-        failure = aborted;
-      } else {
-        failure = new Error(`${prev?.message ?? 'restricted-read'}; ${suffix}`);
-      }
+      failure = withCleanupSuffix(prev, suffix);
       interrupt();
     });
     return termination;
@@ -536,12 +560,12 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
         void closedPromise.then(() => { clearTimeout(exitTimer); resolve(); });
       });
     }
-    // End-of-run classification (round-4 item 2, pure helper
+    // End-of-run classification (round-5 item P2, pure helper
     // classifyRestrictedReadEnd above): with the marker present the
-    // CLI ran and any failure keeps its class; without it, only a
-    // host timeout stays ordinary — every other failure is the setup
-    // failure itself or its consequence.
-    classifyRestrictedReadEnd(failure, existsSync(join(options.layout.tempDir, SETUP_OK_MARKER)));
+    // CLI ran and any failure keeps its class; without it, the
+    // failure's class plus the child's exit state at failure time
+    // decide between setup failure and ordinary transport error.
+    classifyRestrictedReadEnd(failure, existsSync(join(options.layout.tempDir, SETUP_OK_MARKER)), exitedAtFailure ?? false);
     return { code, output, error };
   } finally {
     if (timer) clearTimeout(timer);

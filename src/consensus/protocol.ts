@@ -1003,8 +1003,8 @@ export async function deliberateV2(
     // Config ids may contain ':' (e.g. 'org:bob'), which [^:]+
     // cannot parse, and a deliberator literally named 'tiebreak'
     // collided with the role call's key. The role call is renamed
-    // below to 'phase2:tiebreak:decider', so 'phase2:tiebreak' now
-    // means the ballot unambiguously. Callers are the frozen
+    // below to 'role:phase2:tiebreak' (a disjoint role namespace,
+    // so no participant id can collide with it). Callers are the frozen
     // deliberators (ballots, phase-1 statements, phase-6 confirms
     // are all issued by deliberators); a what matching no
     // deliberator is a role call — those are sequential, so their
@@ -1855,7 +1855,7 @@ export async function deliberateV2(
           (c) => c.top1 === lastIn.top1 && c.score === lastIn.score
         ).map((c) => c.proposalId);
         emit(`tie at selection boundary (${tied.join(',')}), decider tie-break`);
-        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak:decider');
+        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'role:phase2:tiebreak');
         const raw = parseJsonBlock(text, ctx, 'phase2:tiebreak') as { ordered_ids?: string[] } | null;
         const ordered = raw?.ordered_ids;
         const isPermutation =
@@ -2026,7 +2026,7 @@ export async function deliberateV2(
           return { pairId: `pair-${i + 1}`, a: side(envA), b: side(envB) };
         });
         const sentIds = new Set(mats.map((m) => m.pairId));
-        const text = await call('gray', deciderId, deciderProvider, GRAY_ZONE_PROMPT(mats), 'phase3:gray');
+        const text = await call('gray', deciderId, deciderProvider, GRAY_ZONE_PROMPT(mats), 'role:phase3:gray');
         const raw = parseJsonBlock(text, ctx, 'phase3:gray') as {
           verdicts?: Record<string, string>; diff_fields?: Record<string, string[]>;
         } | null;
@@ -2218,7 +2218,7 @@ export async function deliberateV2(
         const draftText = await call(
           'advocate', advocateId, advocateProvider,
           ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal + (previousActions ? `\n当前行动草案：\n${JSON.stringify(previousActions)}` : ''), riskText(dirRisks(d))),
-          `phase4:${d.direction_id}:advocate`
+          `role:phase4:${d.direction_id}:advocate`
         );
         const draftRaw = parseJsonBlock(draftText, ctx, `phase4:${d.direction_id}:advocate`) as RefinedDirectionV1 | null;
         const draftActions = draftRaw ? validateActionItems(draftRaw.action_items, riskIds(), `phase4:${d.direction_id}:advocate`, ctx) : null;
@@ -2258,7 +2258,7 @@ export async function deliberateV2(
                 riskTextFull(reviewScope, draftActions, draftHash),
                 cid !== criticId || independent
               ),
-              `phase4:${d.direction_id}:critic`
+              `role:phase4:${d.direction_id}:critic`
             );
             const parsed = parseJsonBlock(reviewText, ctx, `phase4:${d.direction_id}:critic`) as CriticOutput | null;
             // R-10：严格校验（verdict 必填；{"new_risks":[]} 这类不完整 JSON 不算完成审查）
@@ -2318,7 +2318,7 @@ export async function deliberateV2(
             'fix4', advocateId, advocateProvider,
             FIX_PROMPT(topic, repEnv.data.direction, riskText(dirRisks(d).filter((r) => blocking.has(r.source_risk_id))),
               `${repEnv.data.proposal}\n${JSON.stringify(draftActions)}`),
-            `phase4:${d.direction_id}:fix`
+            `role:phase4:${d.direction_id}:fix`
           );
           const fixRaw = parseJsonBlock(fixText, ctx, `phase4:${d.direction_id}:fix`) as RefinedDirectionV1 | null;
           const fixActions = fixRaw ? validateActionItems(fixRaw.action_items, riskIds(), `phase4:${d.direction_id}:fix`, ctx) : null;
@@ -2353,7 +2353,7 @@ export async function deliberateV2(
               CRITIC_PROMPT(topic, repEnv.data.direction,
                 draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
                 riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent),
-              `phase4:${d.direction_id}:fixReview`
+              `role:phase4:${d.direction_id}:fixReview`
             );
             const parsed = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`) as CriticOutput | null;
             // R-10：复核同样严格校验，不完整 JSON 不算完成
@@ -2392,7 +2392,7 @@ export async function deliberateV2(
           }
           for (const id of reNewBlockers) still.add(id);
           if (still.size > 0) {
-            await disposeOpenBlockers(d, draftActions, dirRisks(d), new Set(), `phase4:${d.direction_id}:riskDisposition`);
+            await disposeOpenBlockers(d, draftActions, dirRisks(d), new Set(), `role:phase4:${d.direction_id}:riskDisposition`);
             for (const id of still) {
               if (risks.find((r) => r.source_risk_id === id)?.status !== 'open') still.delete(id);
             }
@@ -2512,7 +2512,7 @@ export async function deliberateV2(
           dissentEvidence,
           filteredSuperset
         ),
-        'phase5:decider'
+        'role:phase5:decider'
       );
       const raw = parseJsonBlock(text, ctx, 'phase5:decider') as DeciderSelectOutput | null;
       if (!raw) {
@@ -2669,7 +2669,7 @@ export async function deliberateV2(
     }
     applyRiskDecisions(selectedRiskDecisions, risks.filter((r) => selectionRiskScope.has(r.source_risk_id)), finalPkg.actions, deciderId,
       c2.risk_accept_authority === 'decider', mayReject, 'phase5:decider', ctx);
-    await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'phase5:riskDisposition');
+    await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'role:phase5:riskDisposition');
 
     // ---- 最终包快照（R-14）：不可变、规范化；哈希对快照计算 ----
     // repProposal / buildSnapshot are hoisted (Phase 6 revisions rebuild
@@ -2841,7 +2841,7 @@ export async function deliberateV2(
         FIX_PROMPT(topic, selectedDirectionId,
           `确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`,
           `${repProposal().data.proposal}\n${draftText}`),
-        'phase6:revise');
+        'role:phase6:revise');
       const revRaw = parseJsonBlock(revText, ctx, 'phase6:revise') as {
         action_items?: { id?: string; text?: string; owner?: string; risk_refs?: string[] }[];
         risk_handling?: RiskHandlingInput[];
@@ -2863,7 +2863,7 @@ export async function deliberateV2(
         CRITIC_PROMPT(topic, selectedDirectionId,
           revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
           riskTextFull(revisionScope, revisedActions, revDraftHash), true),
-        'phase6:review');
+        'role:phase6:review');
       const critRaw = parseJsonBlock(critText, ctx, 'phase6:review') as CriticOutput | null;
       // R-10：修订复核同样严格校验
       const critValid = validateCriticOutput(critRaw, revisionScope, 'phase6:review', ctx);
@@ -2963,7 +2963,7 @@ export async function deliberateV2(
           renderPackageText(),
           snapshot.risks.filter((r) => r.status === 'open').map((r) => `- ${r.source_risk_id} [${r.severity}]: ${r.text}`).join('\n') || '(无)'
         ),
-        'phase6:authorize');
+        'role:phase6:authorize');
       const raw = parseJsonBlock(text, ctx, 'phase6:authorize') as { verdict?: string; reason?: string } | null;
       const v = raw?.verdict;
       authorized = v === 'authorize' || v === 'refuse' || v === 'undecidable' ? v : null;

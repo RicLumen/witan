@@ -19,7 +19,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { deliberateV2, type ConsensusOptions } from './protocol.js';
 import { MockProvider } from '../providers/mock.js';
-import { ResumeRefusedError } from '../deliberation/checkpoint.js';
+import { ResumeRefusedError, validateCheckpoint } from '../deliberation/checkpoint.js';
 import { createManifest, issueCallSnapshot } from '../admission/manifest.js';
 import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
@@ -587,6 +587,79 @@ describe('v2 阶段边界续跑', () => {
     })).rejects.toThrow(ResumeRefusedError);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   }, 60000);
+
+  it('validates that old-scheme role keys migrate in the consumed pending copy (round-5 item P1)', async () => {
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifest = createManifest([{ name: 'a.md', content: 'hello' }]);
+    base.pending = {
+      phase: 'phase2',
+      responses: {
+        'phase2:tiebreak': { ok: true, text: '{"ordered_ids":[]}' },
+        'phase3:gray': { ok: true, text: '{}' },
+      },
+      callDocs: {
+        'phase2:tiebreak': { manifest, snapshot: issueCallSnapshot(manifest, 'carol', 'phase2', 1000, 0) },
+        'phase4:d-01:advocate': { manifest, snapshot: issueCallSnapshot(manifest, 'alice', 'phase4', 1000, 1) },
+      },
+    };
+    const validated = validateCheckpoint(base);
+    expect(Object.keys(validated.pending!.responses!).sort()).toEqual(['role:phase2:tiebreak', 'role:phase3:gray']);
+    expect(Object.keys(validated.pending!.callDocs!).sort()).toEqual(['role:phase2:tiebreak', 'role:phase4:d-01:advocate']);
+    // New-scheme keys win over old ones when both are present.
+    const both = roundTrip(goldenCps.get('phase1')!);
+    both.pending = {
+      phase: 'phase2',
+      responses: {
+        'phase2:tiebreak': { ok: true, text: 'OLD' },
+        'role:phase2:tiebreak': { ok: true, text: 'NEW' },
+      },
+    };
+    expect(validateCheckpoint(both).pending!.responses!['role:phase2:tiebreak'].text).toBe('NEW');
+    expect(validateCheckpoint(both).pending!.responses!['phase2:tiebreak']).toBeUndefined();
+  });
+
+  it('a migrated old select callDocs entry constrains the re-issued select (round-5 item P1)', async () => {
+    // Phase-4 golden checkpoint, phase-5 pending with an OLD-scheme
+    // select entry. Mismatched supplier docs must refuse at the
+    // pre-gate (proving the migrated entry, not a fresh call, binds
+    // the re-issue); matching docs let the run complete.
+    const manifest = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const makeMutated = (): Checkpoint => {
+      const base = roundTrip(goldenCps.get('phase4')!);
+      base.pending = {
+        phase: 'phase5',
+        responses: {},
+        callDocs: {
+          'phase5:decider': { manifest, snapshot: issueCallSnapshot(manifest, 'carol', 'phase5', 1000, 0) },
+        },
+      };
+      return base;
+    };
+    const bind = (mocks: Record<string, MockProvider>): void => {
+      for (const m of Object.values(mocks)) {
+        (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+          () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+      }
+    };
+    const mismatched = makeMocks();
+    bind(mismatched);
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mismatched[id],
+      resumeFrom: makeMutated(),
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'carol' ? [{ name: 'b.md', content: 'different' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mismatched)) expect(m.calls.length).toBe(0);
+    const matched = makeMocks();
+    bind(matched);
+    const result = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => matched[id],
+      resumeFrom: makeMutated(),
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'carol' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    });
+    expect(result.status).toBe('completed');
+  }, 120000);
 
   it('pre-gate checks a frozen entry against the what-key caller, not the snapshot itself (round-3 item 1a)', async () => {
     // 'phase2:bob' carrying alice's VALID snapshot: the old pre-gate
