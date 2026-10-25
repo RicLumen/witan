@@ -1,4 +1,5 @@
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
+import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 /** token 估算：启发式，非账单口径（见文件头说明）。 */
 export const CHARS_PER_TOKEN = 4;
@@ -191,7 +192,8 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
             const messages = [{ role: 'user', content: prompt }];
             const text = await abortable(provider.chat(messages, undefined, {
                 signal,
-                ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs } } : {}),
+                ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs, ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
+                ...(opts.onCallSnapshot ? { onCallSnapshot: opts.onCallSnapshot } : {}),
             }), signal);
             usage.outputTokens = estimateTokens(text);
             if (usage.outputTokens > OUTPUT_CAPS[cls]) {
@@ -224,6 +226,9 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
     }
     catch (err) {
         if (err instanceof BudgetExceeded)
+            throw err;
+        // Security failures are run-fatal: never absorbed as an absent vote.
+        if (err instanceof SecurityFailure)
             throw err;
         if (deadline.signal.aborted) {
             mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);

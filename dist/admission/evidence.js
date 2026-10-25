@@ -60,18 +60,40 @@ export function verifyEvidenceCapability(capability, now = Date.now()) {
 /**
  * Admission criterion (spec §8). Tool-free transports (toolPolicy 'disabled',
  * e.g. pure chat APIs and mock) pass by construction. CLI transports pass
- * only with verified restricted-read evidence for this implementation +
- * config. The verdict binds to the evidence, never to the adapter.
+ * only with verified restricted-read evidence that matches EXACTLY the
+ * implementation + config the provider instance will actually launch with
+ * (its restrictedReadBinding). A provider without a binding — direct mode,
+ * unresolvable binary, or a transport with no restricted-read mode such as
+ * codex-cli — can never be admitted, no matter what evidence is presented:
+ * presenting another implementation's evidence (e.g. codex-cli carrying
+ * claude-code evidence) fails on the binding mismatch. The verdict binds
+ * to the evidence + the actual launch configuration, never to the adapter.
  */
 export function isAdmissibleProvider(provider, capability, now) {
     if (provider.toolPolicy === 'disabled')
         return { verified: true, detail: 'tool-free transport' };
+    const binding = provider.restrictedReadBinding?.();
+    if (!binding) {
+        return {
+            verified: false,
+            reason: 'evidence',
+            detail: `${provider.transport}: restricted-read admission requires a restricted-read binding (provider not configured for restricted read, or binary unresolvable); no evidence can admit it.`,
+        };
+    }
     const verdict = verifyEvidenceCapability(capability, now);
     if (!verdict.verified) {
         return {
             verified: false,
             reason: 'evidence',
             detail: `${provider.transport}: restricted-read admission requires verified evidence and session isolation; ${verdict.detail ?? ''}`.trim(),
+        };
+    }
+    const [first] = capability.records;
+    if (first.implementation !== binding.implementation || first.configHash !== binding.configHash) {
+        return {
+            verified: false,
+            reason: 'evidence',
+            detail: `${provider.transport}: evidence does not match the provider implementation + config that will actually launch (binding mismatch); refusing admission.`,
         };
     }
     return { verified: true };

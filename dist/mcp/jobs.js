@@ -22,6 +22,7 @@ import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import { validateCheckpoint } from '../deliberation/checkpoint.js';
+import { SecurityFailure } from '../admission/security.js';
 const EFFORT_ROUNDS = { quick: 1, standard: 2, deep: 3 };
 const DEFAULT_BUDGET_MS = 15 * 60 * 1000;
 const MAX_BUDGET_MS = 60 * 60 * 1000; // setTimeout ceiling is ~24.8d; 1h is our product cap
@@ -523,6 +524,10 @@ export class JobManager {
                 job.status = 'failed';
                 job.finishedAt = new Date().toISOString();
                 job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                if (err instanceof SecurityFailure) {
+                    job.securityFailed = true;
+                    push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+                }
                 push(`failed: ${job.error}`);
             }
         }
@@ -740,6 +745,10 @@ export class JobManager {
                 job.status = 'failed';
                 job.finishedAt = new Date().toISOString();
                 job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                if (err instanceof SecurityFailure) {
+                    job.securityFailed = true;
+                    push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
+                }
                 push(`failed: ${job.error}`);
             }
         }

@@ -41,6 +41,13 @@ export interface RestrictedReadCallOptions {
     /** Defaults to 10 minutes; 0 disables the request deadline. */
     timeoutMs?: number;
     signal?: AbortSignal;
+    /**
+     * Manifest the published docs must still match at spawn time. The setup
+     * script re-hashes the staged docs against it before exec and aborts
+     * with exit 125 on any mismatch (same-call tamper, spec §3) — so the
+     * snapshot is verified on the production path, not only in unit tests.
+     */
+    manifest?: import('./manifest.js').DocumentManifest;
 }
 export interface RestrictedReadResult {
     code: number | null;
@@ -70,9 +77,9 @@ export declare function findUnshare(): string | null;
  * before the docs bind. Paths come from the layout, never from $HOME
  * inside (spawn env sets HOME to the private temp dir).
  */
-export declare function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[]): string;
+export declare function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string;
 /** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export declare function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[]): string[];
+export declare function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
 export declare function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv?: Record<string, string>): Record<string, string>;
 export declare function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult>;

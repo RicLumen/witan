@@ -65,6 +65,19 @@ export function projectFrozenParticipant(id, cfg) {
         out.quota_group = cfg.quota_group;
     if (cfg.free_tier !== undefined)
         out.free_tier = cfg.free_tier;
+    // Field-by-field, same rule as quota: never spread the whole object.
+    if (cfg.restricted_read !== undefined) {
+        const rr = { proxy_url: cfg.restricted_read.proxy_url };
+        if (cfg.restricted_read.proxy_env_var !== undefined)
+            rr.proxy_env_var = cfg.restricted_read.proxy_env_var;
+        if (cfg.restricted_read.home_dir !== undefined)
+            rr.home_dir = cfg.restricted_read.home_dir;
+        if (cfg.restricted_read.cover_dirs !== undefined)
+            rr.cover_dirs = [...cfg.restricted_read.cover_dirs];
+        if (cfg.restricted_read.keep_dirs !== undefined)
+            rr.keep_dirs = [...cfg.restricted_read.keep_dirs];
+        out.restricted_read = rr;
+    }
     out.had_credential = cfg.api_key !== undefined && cfg.api_key !== '';
     return out;
 }
@@ -138,6 +151,29 @@ function validatePending(v) {
         }
         pending.labelMaps = labelMaps;
     }
+    if (v.callDocs !== undefined) {
+        if (!isObj(v.callDocs))
+            fail('pending.callDocs must be an object');
+        const callDocs = {};
+        for (const [k, entry] of Object.entries(v.callDocs)) {
+            if (!isObj(entry) || !isObj(entry.manifest) || !isObj(entry.snapshot))
+                fail(`pending.callDocs[${k}] must be { manifest, snapshot }`);
+            const m = entry.manifest;
+            if (typeof m.id !== 'string' || !m.id || !Array.isArray(m.entries) ||
+                m.entries.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.bytes !== 'number' || typeof e.sha256 !== 'string')) {
+                fail(`pending.callDocs[${k}].manifest must be { id, entries: [{ name, bytes, sha256 }] }`);
+            }
+            const s = entry.snapshot;
+            if (typeof s.snapshotId !== 'string' || !s.snapshotId || typeof s.manifestId !== 'string' ||
+                typeof s.participantId !== 'string' || typeof s.phase !== 'string' || typeof s.issuedAt !== 'number') {
+                fail(`pending.callDocs[${k}].snapshot must be { snapshotId, manifestId, participantId, phase, issuedAt }`);
+            }
+            if (s.manifestId !== m.id)
+                fail(`pending.callDocs[${k}].snapshot.manifestId must equal manifest.id`);
+            callDocs[k] = entry;
+        }
+        pending.callDocs = callDocs;
+    }
     if (v.result !== undefined) {
         if (!isObj(v.result) || typeof v.result.ok !== 'boolean')
             fail('pending.result.ok must be a boolean');
@@ -199,6 +235,18 @@ function validateFrozenRoster(v, protocol) {
             (p.quota.rpm !== undefined && typeof p.quota.rpm !== 'number') ||
             (p.quota.rpd !== undefined && typeof p.quota.rpd !== 'number')) {
             fail('frozen_roster.participants[].quota must contain only numeric rpm/rpd');
+        }
+    }
+    for (const p of v.participants) {
+        if (!isObj(p) || p.restricted_read === undefined)
+            continue;
+        const rr = p.restricted_read;
+        if (!isObj(rr) || typeof rr.proxy_url !== 'string' || !rr.proxy_url ||
+            (rr.proxy_env_var !== undefined && typeof rr.proxy_env_var !== 'string') ||
+            (rr.home_dir !== undefined && typeof rr.home_dir !== 'string') ||
+            (rr.cover_dirs !== undefined && (!Array.isArray(rr.cover_dirs) || rr.cover_dirs.some((d) => typeof d !== 'string'))) ||
+            (rr.keep_dirs !== undefined && (!Array.isArray(rr.keep_dirs) || rr.keep_dirs.some((d) => typeof d !== 'string')))) {
+            fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
         }
     }
     return v;
@@ -933,6 +981,9 @@ export function validateCheckpoint(v) {
         topic: reqString(v.topic, 'topic'),
         frozen_roster: validateFrozenRoster(v.frozen_roster, protocol),
         updated_at: reqString(v.updated_at, 'updated_at'),
+        security_failed: v.security_failed === undefined
+            ? undefined
+            : (typeof v.security_failed === 'boolean' ? v.security_failed : fail('security_failed must be a boolean')),
     };
     if (!isObj(v.roles))
         fail('roles must be an object');

@@ -10,8 +10,10 @@
  *
  * Rules, all fail-closed:
  * - binds 127.0.0.1 only (loopback; the sandbox reaches it via share-net);
- * - forwards only to the single configured target base URL, only paths
- *   under the allowlist (default /v1/);
+ * - forwards only to the single configured target base URL, only for
+ *   allowlisted (method, exact path) pairs (default: POST /v1/messages
+ *   only — a prefix allowlist would also admit sibling endpoints and
+ *   any method, e.g. GET /v1/models or POST /v1/admin);
  * - overwrites any incoming Authorization with the configured credential
  *   (the CLI is configured without credentials, so none should arrive);
  * - overwrites any incoming x-api-key with the same credential (Anthropic
@@ -26,17 +28,14 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
-export function isPathAllowed(path, prefixes) {
+export function isEndpointAllowed(method, path, endpoints) {
     const clean = path.split('?')[0];
-    return prefixes.some((prefix) => {
-        if (prefix.endsWith('/'))
-            return clean.startsWith(prefix);
-        return clean === prefix || clean.startsWith(`${prefix}/`);
-    });
+    const m = (method ?? '').toUpperCase();
+    return endpoints.some((e) => e.method.toUpperCase() === m && e.path === clean);
 }
 export async function startAuthProxy(options) {
     const target = new URL(options.targetBaseUrl);
-    const prefixes = options.allowedPathPrefixes ?? ['/v1/'];
+    const endpoints = options.allowedEndpoints ?? [{ method: 'POST', path: '/v1/messages' }];
     if (!options.apiKey)
         throw new Error('auth proxy requires a credential (held host-side only)');
     const requestFn = target.protocol === 'https:' ? httpsRequest : target.protocol === 'http:' ? httpRequest : null;
@@ -44,9 +43,9 @@ export async function startAuthProxy(options) {
         throw new Error(`unsupported target protocol: ${target.protocol}`);
     const server = createServer((req, res) => {
         const path = req.url ?? '/';
-        if (!isPathAllowed(path, prefixes)) {
+        if (!isEndpointAllowed(req.method, path, endpoints)) {
             res.writeHead(404, { 'content-type': 'text/plain' });
-            res.end('path not allowed by auth proxy');
+            res.end('endpoint not allowed by auth proxy');
             return;
         }
         const headers = {};

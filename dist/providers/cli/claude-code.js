@@ -12,8 +12,9 @@
  *   and removed after. With no caller-supplied docs the docs dir is empty
  *   (the stdin prompt alone is host-provided, so the readable surface
  *   stays within host-provided content).
- *   Config-file wiring of `restrictedRead` is follow-up; probes and
- *   tests pass it programmatically.
+ *   Config-file wiring: `restricted_read` on ParticipantConfig
+ *   (see config/types.ts, loader.ts, providers/factory.ts); tests may
+ *   also pass it programmatically.
  * https://code.claude.com/docs/en/cli-reference
  */
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -22,10 +23,21 @@ import { dirname, join } from 'node:path';
 import { CliProviderBase } from './base.js';
 import { publishCallDocs } from '../../admission/publisher.js';
 import { resolveBinaryPath, runRestrictedRead } from '../../admission/wrapper.js';
+import { hashCanonicalConfig } from '../../admission/evidence.js';
+import { issueCallSnapshot } from '../../admission/manifest.js';
+import { SecurityFailure } from '../../admission/security.js';
 import { currentSignal } from '../../utils/cancellation.js';
 export class ClaudeCodeProvider extends CliProviderBase {
     transport = 'claude-code';
     restrictedReadConfig;
+    callCounter = 0;
+    /**
+     * Last issued call snapshot (set at publish time, BEFORE spawn, so the
+     * engine can capture it for in-flight calls too). The engine attaches
+     * it to the call's pending record; on resume, the supplier's docs must
+     * verify against this frozen manifest (spec §6), else resume refuses.
+     */
+    lastCallSnapshot;
     constructor(opts) {
         super(opts);
         this.restrictedReadConfig = opts.restrictedRead;
@@ -33,6 +45,32 @@ export class ClaudeCodeProvider extends CliProviderBase {
     /** Whether this provider runs every call sandboxed (restricted-read configured). */
     get restrictedRead() {
         return this.restrictedReadConfig !== undefined;
+    }
+    /**
+     * Evidence binding for admission: the exact implementation + config this
+     * instance will launch with. Undefined when not restricted-read
+     * configured (direct mode can never be admitted), or when the binary
+     * cannot be resolved (fail-closed: no binding, no admission).
+     */
+    restrictedReadBinding() {
+        const config = this.restrictedReadConfig;
+        if (!config)
+            return undefined;
+        const binary = resolveBinaryPath(this.binary);
+        if (!binary)
+            return undefined;
+        return {
+            implementation: `claude-code:${binary}`,
+            configHash: hashCanonicalConfig({
+                binary,
+                args: this.buildRestrictedArgs(),
+                proxyUrl: config.proxyUrl,
+                proxyEnvVar: config.proxyEnvVar ?? 'ANTHROPIC_BASE_URL',
+                homeDir: config.homeDir ?? process.env.HOME ?? null,
+                coverDirs: config.coverDirs ?? [],
+                keepDirs: config.keepDirs ?? [],
+            }),
+        };
     }
     buildArgs() {
         const args = ['--print', '--bare', '--tools', '', '--disallowedTools', 'mcp__*',
@@ -80,16 +118,37 @@ export class ClaudeCodeProvider extends CliProviderBase {
         const docsDir = mkdtempSync(join(tmpdir(), 'witan-docs-'));
         const tempDir = mkdtempSync(join(tmpdir(), 'witan-call-'));
         try {
-            publishCallDocs(docsDir, docs);
-            const result = await runRestrictedRead({
-                binary: binaryPath,
-                args: this.buildRestrictedArgs(),
-                layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
-                proxyUrl: config.proxyUrl,
-                proxyEnvVar: config.proxyEnvVar,
-                prompt: this.buildPrompt(messages, systemPrompt),
-                signal: currentSignal(options?.signal),
-            });
+            let result;
+            try {
+                const { manifest } = publishCallDocs(docsDir, docs);
+                // Bind the call to participant × phase × manifest BEFORE spawn, so
+                // the snapshot exists for the whole call (including in-flight).
+                const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
+                this.lastCallSnapshot = { snapshot, manifest };
+                options?.onCallSnapshot?.({ snapshot, manifest });
+                result = await runRestrictedRead({
+                    binary: binaryPath,
+                    args: this.buildRestrictedArgs(),
+                    layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
+                    proxyUrl: config.proxyUrl,
+                    proxyEnvVar: config.proxyEnvVar,
+                    prompt: this.buildPrompt(messages, systemPrompt),
+                    signal: currentSignal(options?.signal),
+                    manifest,
+                });
+            }
+            catch (err) {
+                // Publish/verification/sandbox-setup failures mean isolation could
+                // not be established: security failure, never an ordinary call
+                // failure. Abort is not a security failure.
+                if (err instanceof SecurityFailure)
+                    throw err;
+                if (err.name === 'AbortError' || currentSignal(options?.signal)?.aborted)
+                    throw err;
+                throw new SecurityFailure(`restricted-read call setup failed: ${err.message}`);
+            }
+            if (result.code === 125)
+                throw new SecurityFailure('spawn-time snapshot verification failed: staged docs differ from the call manifest');
             if (result.code !== 0)
                 throw new Error(`${this.binary} exited ${result.code}: ${result.error.slice(0, 500)}`);
             return this.parseOutput(result.output);

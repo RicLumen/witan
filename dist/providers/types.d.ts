@@ -38,6 +38,19 @@ export interface AIProvider {
     checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
     /** Release resources owned by this instance after its processes have exited. */
     dispose?(): void | Promise<void>;
+    /**
+     * Restricted-read evidence binding (spec §8, P1-1): the exact
+     * implementation identity + config hash this provider instance will
+     * actually launch with, or undefined when the provider is not
+     * configured for restricted read (direct mode, or a transport with no
+     * restricted-read mode at all, e.g. codex-cli). Admission requires
+     * evidence matching this binding exactly; a provider without a binding
+     * can never be admitted, no matter what evidence is presented.
+     */
+    restrictedReadBinding?(): {
+        implementation: string;
+        configHash: string;
+    } | undefined;
 }
 export interface ProviderCallOptions {
     signal?: AbortSignal;
@@ -51,7 +64,18 @@ export interface ProviderCallOptions {
             name: string;
             content: string;
         }[];
+        phase?: string;
     };
+    /**
+     * Called by restricted-read providers at publish time (before spawn)
+     * with the call's snapshot + manifest, so the engine can freeze the
+     * call's docs into the pending record for resume verification
+     * (spec §6). Ignored by direct providers.
+     */
+    onCallSnapshot?: (snap: {
+        snapshot: import('../admission/manifest.js').CallSnapshot;
+        manifest: import('../admission/manifest.js').DocumentManifest;
+    }) => void;
 }
 /** Quota hints for scheduling (free tiers are thin). */
 export interface QuotaHints {

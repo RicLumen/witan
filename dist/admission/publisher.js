@@ -38,12 +38,25 @@ export function buildViewFiles(sections) {
     }
     return out;
 }
+/** Publisher budgets (P2): a hostile or buggy supplier must not be able to make the host stage unbounded files. */
+export const MAX_PUBLISHED_FILES = 100;
+export const MAX_PUBLISHED_TOTAL_BYTES = 1024 * 1024;
 /**
  * Write files to dir (creating parents), then read back and verify every
  * entry against the manifest. Throws on any mismatch; the caller must not
  * spawn a CLI for an unverified directory.
  */
 export function publishCallDocs(dir, files) {
+    if (files.length > MAX_PUBLISHED_FILES) {
+        throw new Error(`published doc count ${files.length} exceeds cap ${MAX_PUBLISHED_FILES}`);
+    }
+    let totalBytes = 0;
+    for (const file of files) {
+        totalBytes += Buffer.byteLength(file.content, 'utf8');
+        if (totalBytes > MAX_PUBLISHED_TOTAL_BYTES) {
+            throw new Error(`published doc total size exceeds cap ${MAX_PUBLISHED_TOTAL_BYTES} bytes`);
+        }
+    }
     const manifest = createManifest(files);
     for (const file of files) {
         const target = join(dir, file.name);

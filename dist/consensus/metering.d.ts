@@ -152,5 +152,10 @@ export declare function meteredCall(mctx: MeteringCtx, cls: CallClass, providerI
         name: string;
         content: string;
     }[];
+    phase?: string;
+    onCallSnapshot?: (snap: {
+        snapshot: import('../admission/manifest.js').CallSnapshot;
+        manifest: import('../admission/manifest.js').DocumentManifest;
+    }) => void;
 }): Promise<string | null>;
 export { QuotaScheduler };

@@ -21,8 +21,8 @@ export declare function createManifest(files: {
     name: string;
     content: string;
 }[], now?: number): DocumentManifest;
-/** Issue one call's snapshot, bound to manifest + participant + phase. */
-export declare function issueCallSnapshot(manifest: DocumentManifest, participantId: string, phase: string, now?: number): CallSnapshot;
+/** Issue one call's snapshot, bound to manifest + participant + phase. The optional nonce disambiguates same-millisecond calls with identical inputs (the provider's per-call counter). */
+export declare function issueCallSnapshot(manifest: DocumentManifest, participantId: string, phase: string, now?: number, nonce?: string | number): CallSnapshot;
 /** Same-call tamper check: the call's actual docs must re-hash to its snapshot manifest. */
 export declare function verifyCallDocs(snapshot: CallSnapshot, manifest: DocumentManifest, files: {
     name: string;

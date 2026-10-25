@@ -41,12 +41,12 @@ export function createManifest(files, now = Date.now()) {
     const id = sha256Hex(entries.map((e) => `${e.name}\n${e.bytes}\n${e.sha256}`).join('\n'));
     return { id, entries, createdAt: now };
 }
-/** Issue one call's snapshot, bound to manifest + participant + phase. */
-export function issueCallSnapshot(manifest, participantId, phase, now = Date.now()) {
+/** Issue one call's snapshot, bound to manifest + participant + phase. The optional nonce disambiguates same-millisecond calls with identical inputs (the provider's per-call counter). */
+export function issueCallSnapshot(manifest, participantId, phase, now = Date.now(), nonce) {
     if (!participantId || !phase)
         throw new Error('call snapshot requires participantId and phase');
     return {
-        snapshotId: sha256Hex(`${manifest.id}\n${participantId}\n${phase}\n${now}`),
+        snapshotId: sha256Hex(`${manifest.id}\n${participantId}\n${phase}\n${now}\n${nonce ?? ''}`),
         manifestId: manifest.id,
         participantId,
         phase,

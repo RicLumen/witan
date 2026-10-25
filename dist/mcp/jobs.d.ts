@@ -45,6 +45,12 @@ export interface Job {
     };
     error?: string;
     /**
+     * Security-failure terminal marker (spec §6): set when the run aborted
+     * on a SecurityFailure. The checkpoint is voided by terminal settlement
+     * and a run carrying this marker permanently refuses resume.
+     */
+    securityFailed?: boolean;
+    /**
      * reasoning_effort diagnostics snapshot (runtime spec §5): one
      * frozen record per participant, captured at run preparation and
      * readable while the job is active; persisted with the job at

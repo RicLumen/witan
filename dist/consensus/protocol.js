@@ -2,6 +2,7 @@ import { createProvider, getEffortDiagnostic, resolveParticipants } from '../pro
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
+import { verifyCallDocs } from '../admission/manifest.js';
 import { abortError, currentSignal } from '../utils/cancellation.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
@@ -11,6 +12,7 @@ import { AuditLedger } from './audit.js';
 import { BudgetExceeded, CallBudget, TokenBudget, estimateTokens, meteredCall, } from './metering.js';
 import { projectFrozenParticipant, validateCheckpoint, validateV2CheckpointState, V2_PHASE_ORDER, } from '../deliberation/checkpoint.js';
 import { isAdmissibleProvider } from '../admission/evidence.js';
+import { SecurityFailure } from '../admission/security.js';
 function parseJsonBlock(text, ctx, what) {
     if (text === null)
         return null;
@@ -594,6 +596,9 @@ export async function deliberateV2(topic, config, opts = {}) {
         if (resume && topic !== resume.topic) {
             throw new Error('checkpoint: topic does not match resumeFrom.topic');
         }
+        if (resume?.security_failed) {
+            throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
+        }
         const restored = resume ? validateV2CheckpointState(resume.state, resume.phase) : undefined;
         const resumePhaseIdx = restored ? V2_PHASE_ORDER.indexOf(resume.phase) : -1;
         /** True when the named phase already completed: skip it, never re-run it. */
@@ -704,16 +709,59 @@ export async function deliberateV2(topic, config, opts = {}) {
             // phase is executing), not holder state — a holder-less caller
             // (direct deliberateV2) must still restore, it just cannot pause.
             pendingPhase = phase;
+            // A phase boundary settles every in-flight call of the previous
+            // phase: clear the map so a stale entry can never pollute the
+            // next phase's pending record.
+            inFlightCallDocs.clear();
             if (!opts.pendingHolder)
                 return;
             const restored = resumePending?.phase === phase ? resumePending : undefined;
             opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+        };
+        // In-flight restricted-read call docs (spec §6), keyed by the call
+        // key (`what`): captured at publish time via onCallSnapshot, frozen
+        // into pendingHolder.current for the pause flush, verified on resume
+        // for re-issued calls. Gate-verified docs for resumed re-issues are
+        // reused exactly (single supplier invocation per re-issued call).
+        const inFlightCallDocs = new Map();
+        const resumeVerifiedDocs = new Map();
+        const syncCallDocs = () => {
+            const cur = opts.pendingHolder?.current;
+            if (!cur)
+                return;
+            const docs = Object.fromEntries(inFlightCallDocs);
+            if (Object.keys(docs).length > 0)
+                cur.callDocs = docs;
+            else
+                delete cur.callDocs;
+        };
+        // Spec §6 resume gate, run before the call is scheduled: a re-issued
+        // call with frozen docs verifies the supplier's docs against them.
+        // Throws refusing resume; the checkpoint is untouched. No frozen
+        // entry means the call was never issued (fresh call) — no gate.
+        const verifyResumeCallDocs = (providerId, provider, what, frozen) => {
+            if (!frozen)
+                return;
+            const binding = provider.restrictedReadBinding?.();
+            if (!binding)
+                return;
+            const fresh = opts.restrictedReadDocs?.(providerId, pendingPhase) ?? [];
+            const check = verifyCallDocs(frozen.snapshot, frozen.manifest, fresh);
+            if (!check.ok) {
+                throw new Error(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${check.reason}); refusing resume`);
+            }
+            resumeVerifiedDocs.set(what, fresh);
         };
         const recordPending = (what, resp) => {
             const cur = opts.pendingHolder?.current;
             if (cur && cur.phase === pendingPhase) {
                 cur.responses = { ...(cur.responses ?? {}), [what]: resp };
             }
+            // Settled: drop the in-flight entry so it cannot leak into a
+            // later phase's pending record. (Abort-cancelled calls skip
+            // recordPending, so their entries survive for the pause flush.)
+            inFlightCallDocs.delete(what);
+            syncCallDocs();
         };
         const call = async (cls, providerId, provider, prompt, what, extra = {}) => {
             const restored = resumePending?.phase === pendingPhase && !suppressedRestores.has(what)
@@ -722,13 +770,20 @@ export async function deliberateV2(topic, config, opts = {}) {
             if (restored) {
                 return restored.ok ? (restored.text ?? null) : null;
             }
+            // Spec §6 resume gate (see verifyResumeCallDocs above): re-issued
+            // calls with frozen docs verify before scheduling.
+            verifyResumeCallDocs(providerId, provider, what, resumePending?.phase === pendingPhase ? resumePending.callDocs?.[what] : undefined);
+            const verifiedDocs = resumeVerifiedDocs.get(what);
             const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
                 scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
                 // Per-call docs bound to participant × current phase (spec §6):
                 // pendingPhase is set by setPhasePending at each phase's start, so
                 // every fresh call carries its own phase key. Restored calls return
-                // above and never reach the supplier.
-                docs: opts.restrictedReadDocs?.(providerId, pendingPhase),
+                // above and never reach the supplier. A gate-verified re-issue
+                // reuses exactly the verified docs.
+                docs: verifiedDocs ?? opts.restrictedReadDocs?.(providerId, pendingPhase),
+                phase: pendingPhase,
+                onCallSnapshot: (snap) => { inFlightCallDocs.set(what, snap); syncCallDocs(); },
             });
             // Caller abort stops the run (v1 rule): meteredCall absorbs an
             // abort as a per-call null, but a cancelled run must NOT degrade
@@ -1046,6 +1101,9 @@ export async function deliberateV2(topic, config, opts = {}) {
                     if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
                         throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
                     }
+                    if (p.restricted_read && !current.restricted_read) {
+                        throw new Error(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
+                    }
                     const cfg = {
                         transport: p.transport,
                         model: p.model,
@@ -1055,9 +1113,24 @@ export async function deliberateV2(topic, config, opts = {}) {
                         quota: p.quota,
                         quota_group: p.quota_group,
                         free_tier: p.free_tier,
+                        // Frozen sandbox shape governs; only the proxy URL is fresh
+                        // (ephemeral runtime addressing, like credentials).
+                        restricted_read: p.restricted_read ? {
+                            ...p.restricted_read,
+                            proxy_url: current.restricted_read.proxy_url,
+                        } : undefined,
                         api_key: current.api_key,
                     };
                     providers.set(p.id, create(p.id, cfg, p.reasoning_effort));
+                }
+                // Spec §6 resume gate: re-verify evidence for every frozen-roster
+                // participant against the rebuilt provider BEFORE any scheduling.
+                for (const p of frozenRoster.participants) {
+                    const provider = providers.get(p.id);
+                    const verdict = isAdmissibleProvider(provider, opts.evidenceByParticipant?.[p.id]);
+                    if (!verdict.verified) {
+                        throw new Error(`checkpoint: restricted-read evidence re-verification failed for participant "${p.id}" on resume; refusing resume (${verdict.detail ?? verdict.reason ?? 'evidence'})`);
+                    }
                 }
                 const getP = (id) => {
                     const pr = providers.get(id);
@@ -2531,8 +2604,11 @@ export async function deliberateV2(topic, config, opts = {}) {
             // A cancelled run is not a result: rethrow so the caller sees the
             // abort (JobManager pause-marks) instead of a blocked settlement
             // that would delete the pause checkpoint. No terminal audit event:
-            // the run is paused, not terminal.
+            // the run is paused, not terminal. Security failures likewise
+            // rethrow: they are run-fatal, never a blocked result.
             if (currentSignal()?.aborted)
+                throw err;
+            if (err instanceof SecurityFailure)
                 throw err;
             if (err instanceof BudgetExceeded) {
                 audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });

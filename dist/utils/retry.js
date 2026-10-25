@@ -1,6 +1,7 @@
 // Retry with exponential backoff. Only transient errors are retried.
 // Quota (429) uses longer backoff — free tiers are thin.
 import { currentSignal, delay, throwIfAborted } from './cancellation.js';
+import { SecurityFailure } from '../admission/security.js';
 const DEFAULT_BACKOFF = [1000, 2000, 4000];
 const QUOTA_BACKOFF = [5000, 15000, 30000];
 export function isQuotaError(error) {
@@ -11,6 +12,10 @@ export function isQuotaError(error) {
 }
 export function isTransientError(error) {
     if (error == null)
+        return false;
+    // Security failures are never transient: retrying a tampered or
+    // un-isolated call cannot make it safe.
+    if (error instanceof SecurityFailure)
         return false;
     const err = error;
     if (err.name === 'AbortError' || err.name === 'QuotaExceededError')

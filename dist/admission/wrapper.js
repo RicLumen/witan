@@ -114,7 +114,7 @@ export function findUnshare() {
  * before the docs bind. Paths come from the layout, never from $HOME
  * inside (spawn env sets HOME to the private temp dir).
  */
-export function buildSandboxScript(layout, binary, args) {
+export function buildSandboxScript(layout, binary, args, manifest) {
     const staging = join(layout.tempDir, DOCS_STAGING_NAME);
     const fakeProc = '/tmp/fakeproc';
     const keeps = layout.keepDirs ?? [];
@@ -128,6 +128,14 @@ export function buildSandboxScript(layout, binary, args) {
         const stage = join(layout.tempDir, `.keep-${i}`);
         lines.push(`mkdir -p ${shellQuote(stage)}`);
         lines.push(`mount --bind ${shellQuote(dir)} ${shellQuote(stage)}`);
+        // P1-5: the stage itself must be read-only too. The final /tmp rbind
+        // below is NOT remounted RO, so a writable stage would stay a
+        // writable alias for the host kept tree inside the namespace
+        // (/tmp/.keep-i) — the target-side remount alone does not close it.
+        // A recursive bind replicates submount RO flags (verified in a user
+        // namespace: a write through the replicated path fails), so this
+        // stage remount is sufficient; no post-rbind remount is needed.
+        lines.push(`mount -o remount,ro,bind ${shellQuote(stage)}`);
     });
     for (const dir of [layout.homeDir, ...layout.coverDirs]) {
         lines.push(`mount -t tmpfs tmpfs ${shellQuote(dir)}`);
@@ -144,6 +152,18 @@ export function buildSandboxScript(layout, binary, args) {
     lines.push(`mkdir -p ${shellQuote(staging)}`);
     lines.push(`mount --bind ${shellQuote(layout.docsDir)} ${shellQuote(staging)}`);
     lines.push(`mount -o remount,ro,bind ${shellQuote(staging)}`);
+    // Spawn-time snapshot verification (spec §3): re-hash the staged docs
+    // against the publish manifest BEFORE the /tmp rbind and exec. A
+    // mismatch aborts with 125 before the CLI ever runs, so a same-call
+    // mutation of the staged docs cannot reach the model. New calls carry
+    // their own manifest and never hit this path with a stale one.
+    if (manifest) {
+        for (const entry of manifest.entries) {
+            const target = join(staging, entry.name);
+            lines.push(`test -f ${shellQuote(target)} && test ! -L ${shellQuote(target)} || exit 125`);
+            lines.push(`test "$(sha256sum ${shellQuote(target)} | cut -d' ' -f1)" = ${shellQuote(entry.sha256)} || exit 125`);
+        }
+    }
     lines.push(`mount --rbind ${shellQuote(layout.tempDir)} /tmp`);
     // Fake /proc, staged at /tmp/fakeproc (the rebound tempDir, writable)
     // AFTER the /tmp rbind, for the ordering reason above. Sources must
@@ -185,10 +205,10 @@ export function buildSandboxScript(layout, binary, args) {
     return lines.join('\n');
 }
 /** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export function buildUnshareArgs(unshareBin, layout, binary, args) {
+export function buildUnshareArgs(unshareBin, layout, binary, args, manifest) {
     return [
         '--user', '--map-root-user', '--mount', '--kill-child',
-        '/bin/sh', '-c', buildSandboxScript(layout, binary, args),
+        '/bin/sh', '-c', buildSandboxScript(layout, binary, args, manifest),
     ];
 }
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
@@ -260,7 +280,7 @@ export async function runRestrictedRead(options) {
     }
     const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
     const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
-    const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args), {
+    const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args, options.manifest), {
         cwd: options.layout.tempDir,
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -307,8 +327,43 @@ export async function runRestrictedRead(options) {
         return termination;
     };
     const onAbort = () => { void stop(abortError(signal)).catch(() => { }); };
-    child.stdout.on('data', (chunk) => { output += chunk.toString(); });
-    child.stderr.on('data', (chunk) => { error += chunk.toString(); });
+    // P2: stdout/stderr accumulate in host memory — a runaway sandboxed
+    // CLI must not be able to grow them without bound. Breach kills the
+    // child and surfaces as an error at the provider (never silent
+    // truncation: a truncated reply would be misread as the model's
+    // actual output). The breach is a host-integrity failure, so the
+    // provider treats it as a security failure (run-fatal), not an
+    // ordinary provider error.
+    const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+    let outputBytes = 0;
+    let errorBytes = 0;
+    let outputCapped = false;
+    const capCheck = (chunk, stream) => {
+        if (outputCapped)
+            return null;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stream === 'stdout') {
+            outputBytes += buf.length;
+            if (outputBytes > MAX_OUTPUT_BYTES) {
+                outputCapped = true;
+                void stop(new Error(`restricted-read stdout exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
+                return null;
+            }
+        }
+        else {
+            errorBytes += buf.length;
+            if (errorBytes > MAX_OUTPUT_BYTES) {
+                outputCapped = true;
+                void stop(new Error(`restricted-read stderr exceeded ${MAX_OUTPUT_BYTES} byte cap`)).catch(() => { });
+                return null;
+            }
+        }
+        return buf.toString();
+    };
+    child.stdout.on('data', (chunk) => { const text = capCheck(chunk, 'stdout'); if (text !== null)
+        output += text; });
+    child.stderr.on('data', (chunk) => { const text = capCheck(chunk, 'stderr'); if (text !== null)
+        error += text; });
     child.on('error', (err) => { failure ??= new Error(`unshare not available: ${err.message}`); });
     child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
     child.stdin.on('error', (err) => { void stop(new Error(`restricted-read stdin error: ${err.message}`)).catch(() => { }); });
