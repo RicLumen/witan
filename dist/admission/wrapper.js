@@ -72,14 +72,13 @@ export class RestrictedReadSetupError extends Error {
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export const SETUP_OK_MARKER = '.setup-ok';
 /**
- * Pure end-of-run classification for runRestrictedRead (round-6 item
+ * Pure end-of-run classification for runRestrictedRead (round-7 item
  * P2), unit-tested without a sandbox. The exit state MUST be the
  * final one, observed after the child has exited — NOT a snapshot
  * taken when the failure was recorded: Node delivers a stdin EPIPE
  * before the exit event (verified: /bin/false + 1 MiB stdin reports
- * EPIPE with exitCode and signalCode both null, three times in a
- * row), so a stop-time snapshot misreads a self-failed child as
- * "still alive" and demotes its setup failure to an ordinary error.
+ * EPIPE with exitCode and signalCode both null), so a stop-time
+ * snapshot misreads a self-failed child as "still alive".
  * With the marker present the CLI ran, so any failure keeps its class;
  * without it:
  * - no failure → setup failure;
@@ -88,10 +87,12 @@ export const SETUP_OK_MARKER = '.setup-ok';
  * - any other failure with the child ended on its own → setup failure
  *   (the setup failure itself or its consequence, e.g. the EPIPE from
  *   its early exit);
- * - any other failure with the child killed → ordinary (the child was
- *   alive when stop ran, so the failure is a host transport issue);
- * - any other failure with no exit delivered → setup failure
- *   (fail closed: setup never completed and no host cause is proven).
+ * - any other failure with the child killed by our terminate() →
+ *   ordinary (it was alive when stop ran, so the failure is a host
+ *   transport issue);
+ * - any other failure with the child dead by an external signal, or
+ *   with no exit delivered → setup failure (fail closed: setup never
+ *   completed and no host cause is proven).
  */
 export function classifyRestrictedReadEnd(failure, markerPresent, exitState) {
     if (markerPresent) {
@@ -401,6 +402,12 @@ export async function runRestrictedRead(options) {
         }
     };
     const terminate = async () => {
+        // Round-7 item P2: whether OUR terminate() ran is what lets the
+        // end-of-run classification tell our SIGTERM/SIGKILL apart from an
+        // external or self-sent signal. Set on entry: if the child had
+        // already exited, terminate returns immediately, but then exitCode
+        // is set and the 'own' branch takes precedence anyway.
+        terminatedByUs = true;
         // Round-3 item 3: the grace wait must NOT depend on the run
         // signal — delay(20, undefined) reads currentSignal() from ALS,
         // which is already aborted when a security failure cancels the
@@ -424,6 +431,8 @@ export async function runRestrictedRead(options) {
         throw new Error('restricted-read child could not be reaped after SIGKILL');
     };
     let termination;
+    // Round-7 item P2: whether terminate() ran (see terminate above).
+    let terminatedByUs = false;
     const stop = (reason) => {
         failure ??= reason;
         // Preserve the failure class through cleanup: a cleanup failure must
@@ -479,7 +488,28 @@ export async function runRestrictedRead(options) {
         error += text; });
     child.on('error', (err) => { failure ??= new RestrictedReadSetupError(`unshare not available: ${err.message}`); });
     child.on('close', (exitCode) => { code = exitCode; closed = true; close(); });
-    child.stdin.on('error', (err) => { void stop(new Error(`restricted-read stdin error: ${err.message}`)).catch(() => { }); });
+    // Round-7 item P2: an EPIPE must NOT trigger an immediate SIGTERM.
+    // The child may have closed stdin and be about to exit on its own
+    // (e.g. setup failing with 125 right after), and our SIGTERM would
+    // rewrite its exit as signalCode, masking the setup failure. Wait up
+    // to STDIN_EXIT_GRACE_MS for the child to exit on its own — raced
+    // against pipes-close and termination, so an abort, a cap, a timer,
+    // or an already-exited child ends the wait immediately. Only if the
+    // child is still alive and no other failure won the race do we stop
+    // it, and then it is genuinely a host transport issue. The wait is
+    // failure-path-only (never on the success path).
+    const STDIN_EXIT_GRACE_MS = 500;
+    const stopAfterStdinGrace = (err) => {
+        void Promise.race([
+            new Promise((r) => setTimeout(r, STDIN_EXIT_GRACE_MS)),
+            closedPromise,
+            interrupted,
+        ]).then(() => {
+            if (!closed && failure === undefined)
+                void stop(err).catch(() => { });
+        });
+    };
+    child.stdin.on('error', (err) => { stopAfterStdinGrace(new Error(`restricted-read stdin error: ${err.message}`)); });
     // The host timer's error carries a distinct name so the end-of-run
     // classification can tell a host-killed slow setup (ordinary,
     // retryable) from a setup failure or its consequent I/O errors
@@ -498,7 +528,7 @@ export async function runRestrictedRead(options) {
                 child.stdin.end(options.prompt);
             }
             catch (err) {
-                void stop(new Error(`restricted-read failed to write prompt: ${err.message}`)).catch(() => { });
+                stopAfterStdinGrace(new Error(`restricted-read failed to write prompt: ${err.message}`));
             }
         }
         await Promise.race([closedPromise, interrupted]);
@@ -515,13 +545,14 @@ export async function runRestrictedRead(options) {
                 new Promise((r) => setTimeout(r, KILL_GRACE_MS)),
             ]);
         }
-        // End-of-run classification (round-6 item P2, pure helper
+        // End-of-run classification (round-7 item P2, pure helper
         // classifyRestrictedReadEnd above): wait for the exit event first
         // (bounded — 'close' already implies it, but the pipes-timeout
         // path may classify while exit is still undelivered), then judge
-        // by the FINAL exit state: a child that ended on its own before
-        // setup completed is a setup failure; one killed by stop was alive
-        // when the failure was recorded, so the failure is a host issue.
+        // by the FINAL exit state plus whether our terminate() ran: a
+        // child that ended on its own, died by an external signal, or
+        // never delivered an exit, all fail closed without a marker; only
+        // a child our terminate() killed counts as a host transport issue.
         await Promise.race([
             new Promise((r) => {
                 if (child.exitCode !== null || child.signalCode !== null)
@@ -532,7 +563,7 @@ export async function runRestrictedRead(options) {
             new Promise((r) => setTimeout(r, 1000)),
         ]);
         const exitState = child.exitCode !== null ? 'own'
-            : child.signalCode !== null ? 'killed'
+            : child.signalCode !== null ? (terminatedByUs ? 'killed' : 'external-signal')
                 : 'unknown';
         classifyRestrictedReadEnd(failure, existsSync(join(options.layout.tempDir, SETUP_OK_MARKER)), exitState);
         // Classification runs first (a setup/security failure must not be

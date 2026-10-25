@@ -14,20 +14,25 @@ export declare class RestrictedReadSetupError extends Error {
 export declare const SETUP_OK_MARKER = ".setup-ok";
 /**
  * Final exit state of the sandboxed child, observed at classification
- * time (round-6 item P2): 'own' — the child ended by itself
- * (exitCode set); 'killed' — it was ended by a signal, in practice
- * our terminate() (signalCode set); 'unknown' — no exit delivered yet.
+ * time (round-7 item P2): 'own' — the child ended by itself
+ * (exitCode set); 'killed' — it was ended by a signal OUR terminate()
+ * sent (signalCode set, terminate ran); 'external-signal' — it died by
+ * a signal nobody in this run sent (signalCode set, terminate never
+ * ran: self-kill, OOM killer, an external killer); 'unknown' — no exit
+ * delivered yet. signalCode alone proves nothing about cause: our own
+ * SIGTERM after an EPIPE can mask the child's imminent self-exit, and
+ * an external signal during setup is a setup-side event, not proof of
+ * a host transport fault.
  */
-export type RestrictedReadExitState = 'own' | 'killed' | 'unknown';
+export type RestrictedReadExitState = 'own' | 'killed' | 'external-signal' | 'unknown';
 /**
- * Pure end-of-run classification for runRestrictedRead (round-6 item
+ * Pure end-of-run classification for runRestrictedRead (round-7 item
  * P2), unit-tested without a sandbox. The exit state MUST be the
  * final one, observed after the child has exited — NOT a snapshot
  * taken when the failure was recorded: Node delivers a stdin EPIPE
  * before the exit event (verified: /bin/false + 1 MiB stdin reports
- * EPIPE with exitCode and signalCode both null, three times in a
- * row), so a stop-time snapshot misreads a self-failed child as
- * "still alive" and demotes its setup failure to an ordinary error.
+ * EPIPE with exitCode and signalCode both null), so a stop-time
+ * snapshot misreads a self-failed child as "still alive".
  * With the marker present the CLI ran, so any failure keeps its class;
  * without it:
  * - no failure → setup failure;
@@ -36,10 +41,12 @@ export type RestrictedReadExitState = 'own' | 'killed' | 'unknown';
  * - any other failure with the child ended on its own → setup failure
  *   (the setup failure itself or its consequence, e.g. the EPIPE from
  *   its early exit);
- * - any other failure with the child killed → ordinary (the child was
- *   alive when stop ran, so the failure is a host transport issue);
- * - any other failure with no exit delivered → setup failure
- *   (fail closed: setup never completed and no host cause is proven).
+ * - any other failure with the child killed by our terminate() →
+ *   ordinary (it was alive when stop ran, so the failure is a host
+ *   transport issue);
+ * - any other failure with the child dead by an external signal, or
+ *   with no exit delivered → setup failure (fail closed: setup never
+ *   completed and no host cause is proven).
  */
 export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitState: RestrictedReadExitState): void;
 /**
