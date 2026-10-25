@@ -46,6 +46,26 @@ deliberation:
 
 可选 `system_prompt` 是 participant 配置的一部分；v1 把它与 deliberator 提示组合，不能假定 v2 的阶段提示也会注入该字段。支持字段与校验见[配置类型](../../src/config/types.ts)及[loader](../../src/config/loader.ts)。
 
+### 受限读沙箱（仅 claude-code）
+
+```yaml
+participants:
+  claude-sandboxed:
+    transport: claude-code
+    model: claude-opus-5-5
+    restricted_read:
+      proxy_url: http://127.0.0.1:8080  # 宿主侧认证代理，沙箱内只有该地址
+      proxy_env_var: ANTHROPIC_BASE_URL  # 默认值，可省略
+      home_dir: /home/user               # 默认 $HOME，可省略
+      cover_dirs: [/home/user/repo]      # 需遮蔽的其他宿主目录，可省略
+```
+
+配置该字段后，该 participant 的每次调用都在 unshare 沙箱内运行，只读
+调用方提供的文档（默认空文档目录，提示词本身经 stdin 传入）。配置不等于
+准入：审议使用前仍需通过证据准入（见[受限读证明规范](../protocols/cli-zero-tool-proof.md)）。
+该字段在非 claude-code transport 上会被忽略并打印警告；不要误以为配了
+就有沙箱保护。
+
 ## 轮数与入口差异
 
 - CLI v1：配置 `max_rounds` 默认 3，显式 `--rounds` 覆盖，范围 1..10。

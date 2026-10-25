@@ -37,6 +37,26 @@ export interface ParticipantConfig {
   reasoning_effort?: string;
   /** System prompt for this participant (anti-sycophancy etc.). */
   system_prompt?: string;
+  /**
+   * Restricted-read sandbox config (spec docs/protocols/cli-zero-tool-proof.md §5).
+   * Only the claude-code transport reads this field; on any other transport
+   * it is ignored with a load-time warning. The proxy URL carries no secret
+   * (host-side localhost proxy), so no ${ENV_VAR} substitution is applied.
+   * Note: configuring this field does NOT admit the participant for
+   * deliberation — admission still requires verified evidence (see
+   * src/admission/evidence.ts). Unconfigured claude-code participants keep
+   * direct mode.
+   */
+  restricted_read?: {
+    /** Host-side auth proxy URL, e.g. http://127.0.0.1:8080. */
+    proxy_url: string;
+    /** Env var the CLI reads for its base URL (default ANTHROPIC_BASE_URL). */
+    proxy_env_var?: string;
+    /** Real host $HOME to cover (default process.env.HOME). */
+    home_dir?: string;
+    /** Additional host trees to cover (repo, state dir). */
+    cover_dirs?: string[];
+  };
 }
 
 export interface RolesConfig {

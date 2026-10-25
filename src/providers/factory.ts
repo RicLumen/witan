@@ -73,7 +73,15 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
       provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective });
       break;
     case 'claude-code':
-      provider = new ClaudeCodeProvider({ name: id, binary: 'claude', model: cfg.model });
+      provider = new ClaudeCodeProvider({
+        name: id, binary: 'claude', model: cfg.model,
+        restrictedRead: cfg.restricted_read ? {
+          proxyUrl: cfg.restricted_read.proxy_url,
+          proxyEnvVar: cfg.restricted_read.proxy_env_var,
+          homeDir: cfg.restricted_read.home_dir,
+          coverDirs: cfg.restricted_read.cover_dirs,
+        } : undefined,
+      });
       break;
     case 'gemini-api':
       provider = new GeminiApiProvider({

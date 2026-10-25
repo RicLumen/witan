@@ -44,6 +44,11 @@ export class ClaudeCodeProvider extends CliProviderBase {
     this.restrictedReadConfig = opts.restrictedRead;
   }
 
+  /** Whether this provider runs every call sandboxed (restricted-read configured). */
+  get restrictedRead(): boolean {
+    return this.restrictedReadConfig !== undefined;
+  }
+
   protected buildArgs(): string[] {
     const args = ['--print', '--bare', '--tools', '', '--disallowedTools', 'mcp__*',
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
