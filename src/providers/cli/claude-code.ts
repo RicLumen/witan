@@ -144,6 +144,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
         // the snapshot exists for the whole call (including in-flight).
         const snapshot = issueCallSnapshot(manifest, this.name, options?.restrictedRead?.phase || 'unknown', Date.now(), this.callCounter++);
         this.lastCallSnapshot = { snapshot, manifest };
+        options?.onCallSnapshot?.({ snapshot, manifest });
         result = await runRestrictedRead({
           binary: binaryPath,
           args: this.buildRestrictedArgs(),

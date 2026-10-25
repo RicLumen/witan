@@ -15,6 +15,7 @@
  */
 import type { ParticipantConfig } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
+import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import type {
   ConsensusActionItem,
   ConsensusDissent,
@@ -54,6 +55,19 @@ export interface FrozenParticipant {
   quota?: { rpm?: number; rpd?: number };
   quota_group?: string;
   free_tier?: boolean;
+  /**
+   * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
+   * resume time (ephemeral runtime addressing) — the rebuild takes it
+   * fresh from current config, and the frozen value is validated for
+   * shape only. All other fields govern the rebuilt provider.
+   */
+  restricted_read?: {
+    proxy_url: string;
+    proxy_env_var?: string;
+    home_dir?: string;
+    cover_dirs?: string[];
+    keep_dirs?: string[];
+  };
 }
 
 export interface FrozenRoster {
@@ -78,6 +92,21 @@ export interface PendingRoundResponse {
   error?: string;
 }
 
+/**
+ * Frozen call docs for one in-flight call (spec §6): the manifest +
+ * snapshot captured at publish time, before spawn. Keyed by participant
+ * id in v1 (one in-flight call per participant per phase) and by the
+ * call key (`what`) in v2. On resume, a re-issued call whose frozen
+ * entry exists must verify the supplier's fresh docs against it
+ * (verifyCallDocs); mismatch or a missing entry for a call that was
+ * in flight → refuse resume. No entry means the call was never issued
+ * (fresh next-phase call), which needs no gate.
+ */
+export interface PendingCallDocs {
+  manifest: DocumentManifest;
+  snapshot: CallSnapshot;
+}
+
 export interface PendingStage {
   /** Stage in progress: v1 'round:N' | 'summarize' | 'verify' | 'decide'; v2 a phase name. */
   phase: string;
@@ -96,6 +125,8 @@ export interface PendingStage {
    * same problem). Absent = no phase-2 mapping frozen yet.
    */
   labelMaps?: Record<string, Record<string, string>>;
+  /** Frozen docs of calls in flight when the checkpoint was written. */
+  callDocs?: Record<string, PendingCallDocs>;
 }
 
 /** v1 engine state at a completed phase boundary. */
@@ -314,6 +345,15 @@ export function projectFrozenParticipant(id: string, cfg: ParticipantConfig): Fr
   }
   if (cfg.quota_group !== undefined) out.quota_group = cfg.quota_group;
   if (cfg.free_tier !== undefined) out.free_tier = cfg.free_tier;
+  // Field-by-field, same rule as quota: never spread the whole object.
+  if (cfg.restricted_read !== undefined) {
+    const rr: NonNullable<FrozenParticipant['restricted_read']> = { proxy_url: cfg.restricted_read.proxy_url };
+    if (cfg.restricted_read.proxy_env_var !== undefined) rr.proxy_env_var = cfg.restricted_read.proxy_env_var;
+    if (cfg.restricted_read.home_dir !== undefined) rr.home_dir = cfg.restricted_read.home_dir;
+    if (cfg.restricted_read.cover_dirs !== undefined) rr.cover_dirs = [...cfg.restricted_read.cover_dirs];
+    if (cfg.restricted_read.keep_dirs !== undefined) rr.keep_dirs = [...cfg.restricted_read.keep_dirs];
+    out.restricted_read = rr;
+  }
   out.had_credential = cfg.api_key !== undefined && cfg.api_key !== '';
   return out;
 }
@@ -385,6 +425,26 @@ function validatePending(v: unknown): PendingStage {
     }
     pending.labelMaps = labelMaps;
   }
+  if (v.callDocs !== undefined) {
+    if (!isObj(v.callDocs)) fail('pending.callDocs must be an object');
+    const callDocs: Record<string, PendingCallDocs> = {};
+    for (const [k, entry] of Object.entries(v.callDocs)) {
+      if (!isObj(entry) || !isObj(entry.manifest) || !isObj(entry.snapshot)) fail(`pending.callDocs[${k}] must be { manifest, snapshot }`);
+      const m = entry.manifest as Record<string, unknown>;
+      if (typeof m.id !== 'string' || !m.id || !Array.isArray(m.entries) ||
+          m.entries.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.bytes !== 'number' || typeof e.sha256 !== 'string')) {
+        fail(`pending.callDocs[${k}].manifest must be { id, entries: [{ name, bytes, sha256 }] }`);
+      }
+      const s = entry.snapshot as Record<string, unknown>;
+      if (typeof s.snapshotId !== 'string' || !s.snapshotId || typeof s.manifestId !== 'string' ||
+          typeof s.participantId !== 'string' || typeof s.phase !== 'string' || typeof s.issuedAt !== 'number') {
+        fail(`pending.callDocs[${k}].snapshot must be { snapshotId, manifestId, participantId, phase, issuedAt }`);
+      }
+      if (s.manifestId !== m.id) fail(`pending.callDocs[${k}].snapshot.manifestId must equal manifest.id`);
+      callDocs[k] = entry as unknown as PendingCallDocs;
+    }
+    pending.callDocs = callDocs;
+  }
   if (v.result !== undefined) {
     if (!isObj(v.result) || typeof v.result.ok !== 'boolean') fail('pending.result.ok must be a boolean');
     // A settled call can legitimately return '' (or fail with an empty
@@ -435,6 +495,17 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
         (p.quota.rpm !== undefined && typeof p.quota.rpm !== 'number') ||
         (p.quota.rpd !== undefined && typeof p.quota.rpd !== 'number')) {
       fail('frozen_roster.participants[].quota must contain only numeric rpm/rpd');
+    }
+  }
+  for (const p of v.participants as unknown[]) {
+    if (!isObj(p) || p.restricted_read === undefined) continue;
+    const rr = p.restricted_read;
+    if (!isObj(rr) || typeof rr.proxy_url !== 'string' || !rr.proxy_url ||
+        (rr.proxy_env_var !== undefined && typeof rr.proxy_env_var !== 'string') ||
+        (rr.home_dir !== undefined && typeof rr.home_dir !== 'string') ||
+        (rr.cover_dirs !== undefined && (!Array.isArray(rr.cover_dirs) || rr.cover_dirs.some((d) => typeof d !== 'string'))) ||
+        (rr.keep_dirs !== undefined && (!Array.isArray(rr.keep_dirs) || rr.keep_dirs.some((d) => typeof d !== 'string')))) {
+      fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
     }
   }
   return v as unknown as FrozenRoster;

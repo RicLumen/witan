@@ -38,9 +38,11 @@ describe('v1 restrictedReadDocs supplier', () => {
     expect(result).toBeDefined();
     // Order: deliberator round, summarize, verify, decide.
     expect(stub.chats).toHaveLength(4);
-    expect(stub.chats[0].options).toBeUndefined();
+    // No supplier → no docs passed (the capture callback alone does not
+    // change prompts; direct providers ignore options entirely).
+    expect(stub.chats[0].options?.restrictedRead).toBeUndefined();
     expect(stub.chats[1].options?.restrictedRead?.docs).toEqual([{ name: 'brief.md', content: 'DOC' }]);
-    expect(stub.chats[2].options).toBeUndefined();
+    expect(stub.chats[2].options?.restrictedRead).toBeUndefined();
     expect(stub.chats[3].options?.restrictedRead?.docs).toEqual([{ name: 'brief.md', content: 'DOC' }]);
   });
 
@@ -48,6 +50,8 @@ describe('v1 restrictedReadDocs supplier', () => {
     const stub = new RecordingProvider();
     await deliberate('q', config(), { createProvider: () => stub });
     expect(stub.chats).toHaveLength(4);
-    expect(stub.chats.every((c) => c.options === undefined)).toBe(true);
+    // No supplier → no docs passed (the capture callback alone does not
+    // change prompts; direct providers ignore options entirely).
+    expect(stub.chats.every((c) => c.options?.restrictedRead === undefined)).toBe(true);
   });
 });

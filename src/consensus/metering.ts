@@ -260,7 +260,7 @@ export async function meteredCall(
   provider: AIProvider,
   prompt: string,
   what: string,
-  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[]; phase?: string } = {}
+  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[]; phase?: string; onCallSnapshot?: (snap: { snapshot: import('../admission/manifest.js').CallSnapshot; manifest: import('../admission/manifest.js').DocumentManifest }) => void } = {}
 ): Promise<string | null> {
   mctx.calls.consume(cls);
   const inputTokens = estimateTokens(prompt);
@@ -285,6 +285,7 @@ export async function meteredCall(
       const text = await abortable(provider.chat(messages, undefined, {
       signal,
       ...(opts.docs && opts.docs.length > 0 ? { restrictedRead: { docs: opts.docs, ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
+      ...(opts.onCallSnapshot ? { onCallSnapshot: opts.onCallSnapshot } : {}),
     }), signal);
       usage.outputTokens = estimateTokens(text);
       if (usage.outputTokens > OUTPUT_CAPS[cls]) {

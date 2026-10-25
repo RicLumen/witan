@@ -63,6 +63,13 @@ export interface ProviderCallOptions {
    * these docs readable; otherwise ignored (direct mode).
    */
   restrictedRead?: { docs: { name: string; content: string }[]; phase?: string };
+  /**
+   * Called by restricted-read providers at publish time (before spawn)
+   * with the call's snapshot + manifest, so the engine can freeze the
+   * call's docs into the pending record for resume verification
+   * (spec §6). Ignored by direct providers.
+   */
+  onCallSnapshot?: (snap: { snapshot: import('../admission/manifest.js').CallSnapshot; manifest: import('../admission/manifest.js').DocumentManifest }) => void;
 }
 
 /** Quota hints for scheduling (free tiers are thin). */

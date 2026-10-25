@@ -56,9 +56,11 @@ import {
 } from './output.js';
 import {
   projectFrozenParticipant, validateCheckpoint, validateV1CheckpointState,
-  type Checkpoint, type FrozenParticipant, type FrozenRoster, type PendingStage,
+  type Checkpoint, type FrozenParticipant, type FrozenRoster, type PendingCallDocs, type PendingStage,
 } from './checkpoint.js';
 import type { EvidenceCapability } from '../admission/evidence.js';
+import { isAdmissibleProvider } from '../admission/evidence.js';
+import { verifyCallDocs } from '../admission/manifest.js';
 import { SecurityFailure } from '../admission/security.js';
 
 export type { DeliberationResult };
@@ -208,6 +210,40 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   }
   let effortDiagnostics: EffortDiagnostic[] = resume?.runtime_metadata ? [...resume.runtime_metadata] : [];
 
+  // In-flight restricted-read call docs (spec §6): captured at publish
+  // time via onCallSnapshot, frozen into pendingHolder.current for the
+  // pause flush, verified on resume for re-issued calls. Keyed by
+  // participant id (one in-flight call per participant per phase).
+  const inFlightCallDocs = new Map<string, PendingCallDocs>();
+  // Gate-verified docs for resumed re-issues: the gate calls the supplier
+  // once for verification; the re-issued call reuses exactly those docs
+  // instead of calling the supplier a second time (which could return
+  // different docs and defeat the verification).
+  const resumeVerifiedDocs = new Map<string, { name: string; content: string }[]>();
+  const syncCallDocs = (): void => {
+    const cur = opts.pendingHolder?.current;
+    if (!cur) return;
+    const docs = Object.fromEntries(inFlightCallDocs);
+    if (Object.keys(docs).length > 0) cur.callDocs = docs;
+    else delete cur.callDocs;
+  };
+  // Resume gate (spec §6): before any call of the phase is scheduled,
+  // re-issued calls with frozen docs must verify the supplier's docs
+  // against them. Throws refusing resume; the checkpoint is untouched.
+  // No frozen entry means the call was never issued (fresh call) — no
+  // gate. A restricted provider is one with a binding; others skip.
+  const verifyResumeCallDocs = (participantId: string, phase: string, provider: AIProvider, frozen: PendingCallDocs | undefined): void => {
+    if (!frozen) return;
+    const binding = provider.restrictedReadBinding?.();
+    if (!binding) return;
+    const fresh = opts.restrictedReadDocs?.(participantId, phase) ?? [];
+    const check = verifyCallDocs(frozen.snapshot, frozen.manifest, fresh);
+    if (!check.ok) {
+      throw new Error(`checkpoint: frozen call docs mismatch for participant "${participantId}" on resume (${check.reason}); refusing resume`);
+    }
+    resumeVerifiedDocs.set(`${phase}:${participantId}`, fresh);
+  };
+
   // Frozen participant lookup (resume only): request config comes from
   // the checkpoint, never from current config. Credentials are the
   // sole exception and are resolved fresh at rebuild time.
@@ -268,6 +304,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
         throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
       }
+      if (p.restricted_read && !current.restricted_read) {
+        throw new Error(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
+      }
       const cfg: ParticipantConfig = {
         transport: p.transport,
         model: p.model,
@@ -277,11 +316,30 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         quota: p.quota,
         quota_group: p.quota_group,
         free_tier: p.free_tier,
+        // Frozen sandbox shape governs; only the proxy URL is fresh
+        // (ephemeral runtime addressing, like credentials). Frozen
+        // proxy_url is stale by construction and never reused.
+        restricted_read: p.restricted_read ? {
+          ...p.restricted_read,
+          proxy_url: current.restricted_read!.proxy_url,
+        } : undefined,
         api_key: current.api_key,
       };
       const provider = create(p.id, cfg, p.reasoning_effort);
       owned.add(provider);
       providers.set(p.id, provider);
+    }
+    // Spec §6 resume gate: re-verify evidence for every frozen-roster
+    // participant against the rebuilt provider BEFORE any scheduling.
+    // The checkpoint itself is not current evidence (a pause-period
+    // binary/config change invalidates it); caller-supplied evidence
+    // only. A failure refuses the whole resume, checkpoint untouched.
+    for (const p of frozenRoster.participants) {
+      const provider = providers.get(p.id)!;
+      const verdict = isAdmissibleProvider(provider, opts.evidenceByParticipant?.[p.id]);
+      if (!verdict.verified) {
+        throw new Error(`checkpoint: restricted-read evidence re-verification failed for participant "${p.id}" on resume; refusing resume (${verdict.detail ?? verdict.reason ?? 'evidence'})`);
+      }
     }
     const getP = (id: string): AIProvider => {
       const pr = providers.get(id);
@@ -381,9 +439,20 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> =>
     scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
   /** Restricted-read docs for one call: supplier result, or undefined (prompts unchanged). The phase travels with non-empty docs so the provider can bind the call snapshot to participant × phase; empty-docs calls publish an empty manifest with phase 'unknown'. */
+  // Docs for a call: gate-verified resumed docs win over a fresh supplier
+  // call (single supplier invocation per re-issued call); otherwise the
+  // supplier is consulted fresh. The capture callback freezes the call's
+  // published snapshot+manifest into the in-flight map for the pause
+  // flush. A call with no supplier and no verified docs gets no options
+  // (prompts unchanged for direct providers).
   const chatOptions = (id: string, phase: string): ProviderCallOptions | undefined => {
-    const docs = opts.restrictedReadDocs?.(id, phase);
-    return docs && docs.length > 0 ? { restrictedRead: { docs, phase } } : undefined;
+    const verified = resumeVerifiedDocs.get(`${phase}:${id}`);
+    const docs = verified ?? opts.restrictedReadDocs?.(id, phase);
+    const options: ProviderCallOptions = {
+      ...(docs && docs.length > 0 ? { restrictedRead: { docs, phase } } : {}),
+      onCallSnapshot: (snap) => { inFlightCallDocs.set(id, snap); syncCallDocs(); },
+    };
+    return options;
   };
 
   function emitCheckpointFor(phase: string): void {
@@ -413,7 +482,12 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     });
   }
 
+  // A phase boundary settles every in-flight call of the previous phase:
+  // clear the map so a stale entry can never pollute the next phase's
+  // pending record. In-round settles are deleted per participant by
+  // recordPending instead (the round's pending record stays live).
   const setPending = (p: PendingStage | undefined): void => {
+    inFlightCallDocs.clear();
     if (opts.pendingHolder) opts.pendingHolder.current = p;
   };
 
@@ -442,7 +516,22 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       if (cur && cur.phase === `round:${round}`) {
         cur.responses = { ...(cur.responses ?? {}), [id]: resp };
       }
+      // Settled: drop the in-flight entry so it cannot leak into a
+      // later phase's pending record. (Abort-cancelled calls skip
+      // recordPending, so their entries survive for the pause flush.)
+      inFlightCallDocs.delete(id);
+      syncCallDocs();
     };
+
+    // Spec §6 resume gate, run BEFORE any call of this round is
+    // scheduled: re-issued calls with frozen docs verify the supplier's
+    // docs against them. A mismatch refuses the whole resume while no
+    // call has been dispatched yet.
+    for (const { id, provider } of roster.deliberators) {
+      if (!roundPending?.responses?.[id]) {
+        verifyResumeCallDocs(id, 'deliberate', provider, roundPending?.callDocs?.[id]);
+      }
+    }
 
     const results = await Promise.all(roster.deliberators.map(async ({ id, provider }): Promise<RoundResponse> => {
       // A pending-recorded call is restored, never re-issued (no charge).
@@ -529,6 +618,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       }
     } else {
       summaryStatus = 'ok';
+      // Spec §6 resume gate (see the round gate above): a re-issued
+      // summarize call with frozen docs verifies before dispatch.
+      verifyResumeCallDocs(roster.summarizer.id, 'summarize', roster.summarizer.provider, sumPending?.callDocs?.[roster.summarizer.id]);
       try {
         const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat(
           [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }],
@@ -601,6 +693,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         stages.push({ stage: 'verify', status: 'failed', detail: 'verifier call failed' });
       }
     } else {
+      // Spec §6 resume gate (see the round gate above).
+      verifyResumeCallDocs(roster.verifier.id, 'verify', roster.verifier.provider, verPending?.callDocs?.[roster.verifier.id]);
       try {
         const verificationText = await call(roster.verifier.id, () => roster.verifier!.provider.chat(
           [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }],
@@ -655,6 +749,8 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     if (decPending.result.ok) decisionText = decPending.result.output;
     else decisionError = decPending.result.error;
   } else {
+    // Spec §6 resume gate (see the round gate above).
+    verifyResumeCallDocs(roster.decider.id, 'decide', roster.decider.provider, decPending?.callDocs?.[roster.decider.id]);
     try {
       decisionText = await call(roster.decider.id, () => roster.decider.provider.chat(
         [{
