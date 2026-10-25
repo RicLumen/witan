@@ -13,23 +13,29 @@ export declare class RestrictedReadSetupError extends Error {
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export declare const SETUP_OK_MARKER = ".setup-ok";
 /**
- * Pure end-of-run classification for runRestrictedRead (round-4 item 2),
- * unit-tested without a sandbox. The marker is the signal ONLY when the
- * child exited on its own (no failure set). With no marker, setup never
- * completed, and the failure's class must reflect WHO ended the run:
- * - AbortError: a pause during setup is a pause, not a failure.
- * - SecurityFailure / RestrictedReadSetupError: pass through.
- * - TimeoutError (the host timer's named error): the host killed a
- *   slow-but-healthy setup — ordinary and retryable.
- * - Anything else (stdin EPIPE, spawn/transport errors): the setup
- *   failure itself or its consequence (a child that exits early breaks
- *   the stdin pipe) — fail closed as a setup failure, never an
- *   ordinary error. Reporting it as ordinary would lose the security
- *   terminal semantics for a real integrity failure.
- * With the marker present, the CLI ran, so any failure keeps its own
- * class (a timeout or I/O failure after exec is ordinary).
+ * Pure end-of-run classification for runRestrictedRead (round-5 item P2),
+ * unit-tested without a sandbox. `exitedAtFailure` records whether the
+ * child had already exited when the failure was first recorded (see
+ * stop() below): it is what distinguishes a setup failure's
+ * consequence (stdin EPIPE after an early exit) from a host transport
+ * error while setup was still running. The marker rule: with the marker
+ * present the CLI ran, so any failure keeps its class; without it:
+ * - no failure → setup failure;
+ * - AbortError, SecurityFailure, RestrictedReadSetupError → as-is;
+ * - TimeoutError (the host timer's named error) → ordinary, retryable;
+ * - any other failure recorded after the child exited → setup failure
+ *   (fail closed: it is the setup failure itself or its consequence);
+ * - any other failure recorded while the child was alive → ordinary
+ *   (a host transport error, not an integrity failure).
  */
-export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean): void;
+export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean, exitedAtFailure: boolean): void;
+/**
+ * Pure failure-class preservation for stop()'s cleanup path (round-5
+ * item P2): a cleanup failure must not demote the original failure's
+ * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
+ * and TimeoutError; anything else becomes an ordinary Error.
+ */
+export declare function withCleanupSuffix(prev: Error | undefined, suffix: string): Error;
 export interface WrapperLayout {
     /** Host path of the published docs dir (already populated by the publisher). */
     docsDir: string;

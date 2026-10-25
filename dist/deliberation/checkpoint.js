@@ -977,6 +977,62 @@ export function validateV2CheckpointState(v, phase) {
     return v;
 }
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
+/**
+ * Old-scheme role-call key → new-scheme `role:...` key (round-5 item P1).
+ * Participant keys (`phase1:<id>`, `phase2:<id>`, `phase6:<id>:r<n>`)
+ * are never renamed. Exception: `phase2:tiebreak` is a BALLOT key when
+ * a deliberator is literally named `tiebreak` (the ballot key never
+ * changed) — it migrates to the role key only when no such deliberator
+ * exists. Unknown keys pass through unchanged.
+ */
+export function migrateRoleKey(key, deliberators) {
+    if (key === 'phase2:tiebreak')
+        return deliberators.includes('tiebreak') ? key : 'role:phase2:tiebreak';
+    if (key === 'phase3:gray' || key === 'phase5:decider' || key === 'phase5:riskDisposition'
+        || key === 'phase6:revise' || key === 'phase6:review' || key === 'phase6:authorize')
+        return `role:${key}`;
+    if (key.startsWith('phase4:') && /:(advocate|critic|fix|fixReview|riskDisposition)$/.test(key))
+        return `role:${key}`;
+    return key;
+}
+function migrateRoleKeys(pending, deliberators) {
+    // New-scheme keys win regardless of insertion order: copy them first,
+    // then migrate old keys only into vacant slots.
+    if (pending.responses !== undefined) {
+        const migrated = {};
+        for (const [k, r] of Object.entries(pending.responses)) {
+            if (k.startsWith('role:'))
+                migrated[k] = r;
+        }
+        for (const [k, r] of Object.entries(pending.responses)) {
+            if (k.startsWith('role:'))
+                continue;
+            const nk = migrateRoleKey(k, deliberators);
+            if (nk === k)
+                migrated[k] = r;
+            else if (!(nk in migrated))
+                migrated[nk] = r;
+        }
+        pending.responses = migrated;
+    }
+    if (pending.callDocs !== undefined) {
+        const migrated = {};
+        for (const [k, e] of Object.entries(pending.callDocs)) {
+            if (k.startsWith('role:'))
+                migrated[k] = e;
+        }
+        for (const [k, e] of Object.entries(pending.callDocs)) {
+            if (k.startsWith('role:'))
+                continue;
+            const nk = migrateRoleKey(k, deliberators);
+            if (nk === k)
+                migrated[k] = e;
+            else if (!(nk in migrated))
+                migrated[nk] = e;
+        }
+        pending.callDocs = migrated;
+    }
+}
 export function validateCheckpoint(v) {
     if (!isObj(v))
         fail('top level must be an object');
@@ -1038,6 +1094,15 @@ export function validateCheckpoint(v) {
     // phase-gated (only the in-flight phase's calls restore), so a stale
     // pending (e.g. a pause during the phase6 assembly tail) is safely
     // ignored rather than rejected.
+    // Role-key migration (round-5 item P1): role calls moved from
+    // `phase<N>:...` keys to the disjoint `role:...` namespace, so no
+    // participant id can ever collide with a role key. Checkpoints
+    // written by older code carry the old keys; translate them here —
+    // this pending copy is what both engines consume, so the migration
+    // takes effect for every resume path. New-scheme keys win if both
+    // are present.
+    if (pending !== undefined)
+        migrateRoleKeys(pending, base.frozen_roster.deliberators);
     if (!isObj(v.audit_digest))
         fail('v2 audit_digest is required');
     if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {

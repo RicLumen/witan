@@ -330,5 +330,14 @@ export declare const V2_CALL_CLASSES: string[];
 /** Validate the v2 engine state inside a checkpoint (shape + phase consistency + cross-references). */
 export declare function validateV2CheckpointState(v: unknown, phase: string): V2CheckpointState;
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
+/**
+ * Old-scheme role-call key → new-scheme `role:...` key (round-5 item P1).
+ * Participant keys (`phase1:<id>`, `phase2:<id>`, `phase6:<id>:r<n>`)
+ * are never renamed. Exception: `phase2:tiebreak` is a BALLOT key when
+ * a deliberator is literally named `tiebreak` (the ballot key never
+ * changed) — it migrates to the role key only when no such deliberator
+ * exists. Unknown keys pass through unchanged.
+ */
+export declare function migrateRoleKey(key: string, deliberators: readonly string[]): string;
 export declare function validateCheckpoint(v: unknown): Checkpoint;
 export {};
