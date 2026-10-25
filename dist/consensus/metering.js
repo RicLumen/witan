@@ -190,7 +190,17 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
         mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
         try {
             const messages = [{ role: 'user', content: prompt }];
-            const text = await abortable(provider.chat(messages, undefined, {
+            // Round-3 item 4: abortable() settles with AbortError as soon as
+            // the signal fires, so a SecurityFailure that the provider
+            // already produced would be lost to the pause branch. Observe
+            // the provider promise BEFORE abortable subscribes (subscription
+            // order = microtask order), and let an already-produced security
+            // failure win over a concurrent abort. A security failure that
+            // arrives only after cancellation was already decided still
+            // loses — that race is inherent to prompt cancellation, and the
+            // withRetry bypass above covers the synchronous case.
+            let securityErr;
+            const attemptPromise = provider.chat(messages, undefined, {
                 signal,
                 // The phase ALWAYS travels with the docs (possibly empty), so a
                 // restricted provider binds every call's snapshot to participant ×
@@ -198,7 +208,23 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
                 // Direct providers ignore these options.
                 ...(opts.docs !== undefined || opts.phase !== undefined ? { restrictedRead: { docs: opts.docs ?? [], ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
                 ...(opts.onCallSnapshot ? { onCallSnapshot: opts.onCallSnapshot } : {}),
-            }), signal);
+            });
+            attemptPromise.catch((err) => { if (err instanceof SecurityFailure)
+                securityErr = err; });
+            let text;
+            try {
+                text = await abortable(attemptPromise, signal);
+            }
+            catch (err) {
+                // abortable() throws synchronously when the signal is already
+                // aborted, before the observer's microtask ran. Yield one tick
+                // so an already-produced security failure is observed before
+                // deciding whether the abort or the security failure wins.
+                await Promise.resolve();
+                if (securityErr)
+                    throw securityErr;
+                throw err;
+            }
             usage.outputTokens = estimateTokens(text);
             if (usage.outputTokens > OUTPUT_CAPS[cls]) {
                 mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });

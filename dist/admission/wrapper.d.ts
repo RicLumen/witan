@@ -12,6 +12,16 @@ export declare class RestrictedReadSetupError extends Error {
 }
 /** Marker the setup script touches immediately before exec. Absent ⟺ the CLI never ran under the sandbox (setup or verification failed). */
 export declare const SETUP_OK_MARKER = ".setup-ok";
+/**
+ * Pure end-of-run classification for runRestrictedRead (round-3 item 6b),
+ * unit-tested without a sandbox. The marker is the signal ONLY when the
+ * child exited on its own (no failure set). A host-killed run — timeout,
+ * stdin/write error, abort — never established isolation but also never
+ * breached it, so its failure keeps its own class instead of being
+ * upgraded to a setup/security failure merely because the marker is
+ * absent. Throws the failure (or a setup error) or returns void.
+ */
+export declare function classifyRestrictedReadEnd(failure: Error | undefined, markerPresent: boolean): void;
 export interface WrapperLayout {
     /** Host path of the published docs dir (already populated by the publisher). */
     docsDir: string;

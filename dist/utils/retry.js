@@ -2,6 +2,7 @@
 // Quota (429) uses longer backoff — free tiers are thin.
 import { currentSignal, delay, throwIfAborted } from './cancellation.js';
 import { SecurityFailure } from '../admission/security.js';
+import { ResumeRefusedError } from '../deliberation/checkpoint.js';
 const DEFAULT_BACKOFF = [1000, 2000, 4000];
 const QUOTA_BACKOFF = [5000, 15000, 30000];
 export function isQuotaError(error) {
@@ -56,6 +57,14 @@ export async function withRetry(fn, opts) {
         }
         catch (err) {
             lastError = err;
+            // Round-3 item 4: a SecurityFailure (or a resume refusal) must
+            // never be replaced by an AbortError merely because the run
+            // signal was aborted concurrently — security takes priority
+            // over pause, and a refusal must reach the refusal branch, not
+            // the pause branch. The abort check below applies only to
+            // errors whose class may be superseded by cancellation.
+            if (err instanceof SecurityFailure || err instanceof ResumeRefusedError)
+                throw err;
             throwIfAborted(signal);
             const retryable = opts?.shouldRetry ? opts.shouldRetry(err) : isTransientError(err);
             if (!retryable || attempt === maxAttempts)
