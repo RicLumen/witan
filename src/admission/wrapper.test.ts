@@ -1,0 +1,109 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  buildSandboxEnv,
+  buildSandboxScript,
+  buildUnshareArgs,
+  findUnshare,
+  runRestrictedRead,
+  shellQuote,
+  type WrapperLayout,
+} from './wrapper.js';
+
+function probeUnshare(): boolean {
+  try {
+    execFileSync('unshare', ['--user', '--map-root-user', '--mount', '--pid', '--fork', 'true'], { stdio: 'ignore', timeout: 10000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+const hasBackend = probeUnshare();
+
+describe('shellQuote', () => {
+  it('single-quotes words and escapes embedded quotes', () => {
+    expect(shellQuote('simple')).toBe(`'simple'`);
+    expect(shellQuote(`{"mcpServers":{}}`)).toBe(`'{"mcpServers":{}}'`);
+    expect(shellQuote(`a'b`)).toBe(`'a'\\''b'`);
+  });
+});
+
+describe('buildSandboxScript', () => {
+  const layout: WrapperLayout = {
+    docsDir: '/tmp/call-docs',
+    tempDir: '/tmp/call-tmp',
+    homeDir: '/home/user',
+    coverDirs: ['/home/user/repo', '/home/user/.witan'],
+    binaryDir: '/usr/bin',
+  };
+  it('covers sensitive trees, re-binds binary and docs read-only in two steps, and rbinds temp over /tmp', () => {
+    const script = buildSandboxScript(layout, '/usr/bin/claude', ['--print', '--tools', 'Read']);
+    const order = ['tmpfs \'/home/user\'', 'tmpfs \'/home/user/repo\'', 'tmpfs \'/home/user/.witan\'',
+      '--bind \'/usr/bin\' \'/usr/bin\'', 'remount,ro,bind \'/usr/bin\'',
+      '--bind \'/tmp/call-docs\' \'/tmp/call-tmp/docs\'', 'remount,ro,bind \'/tmp/call-tmp/docs\'',
+      '--rbind \'/tmp/call-tmp\' /tmp', 'tmpfs /proc', 'tmpfs /dev/shm',
+      `cd '/tmp/docs'`, `exec '/usr/bin/claude'`];
+    let last = -1;
+    for (const fragment of order) {
+      const index = script.indexOf(fragment);
+      expect(index).toBeGreaterThan(last);
+      last = index;
+    }
+    expect(script).toContain(`'--tools' 'Read'`);
+  });
+
+  it('builds unshare argv with namespaces, fork, and kill-child', () => {
+    const args = buildUnshareArgs('/usr/bin/unshare', layout, '/usr/bin/claude', ['--print']);
+    expect(args.slice(0, 6)).toEqual(['--user', '--map-root-user', '--mount', '--pid', '--fork', '--kill-child']);
+    expect(args[6]).toBe('/bin/sh');
+    expect(args[8]).toContain(`exec '/usr/bin/claude'`);
+  });
+
+  it('scrubs env to an allowlist with no credentials', () => {
+    const env = buildSandboxEnv(layout, 'ANTHROPIC_BASE_URL', 'http://127.0.0.1:9');
+    expect(env).toMatchObject({ PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/tmp/call-tmp', TMPDIR: '/tmp', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' });
+    expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_BASE_URL', 'HOME', 'LANG', 'PATH', 'TMPDIR']);
+  });
+});
+
+// Real boundary tests: no model credential needed (trivial binaries only).
+// Skip cleanly where the backend is absent or user namespaces are disabled.
+describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
+  it('reads published docs but not covered home files, and sees a fresh /tmp', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
+    const fakeHome = join(root, 'home');
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(docsDir, { recursive: true });
+    mkdirSync(tempDir, { recursive: true });
+    writeFileSync(join(docsDir, 'brief.md'), 'ALLOWED-DOC');
+    writeFileSync(join(fakeHome, 'secret.txt'), 'COVERED-SECRET');
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin' };
+    try {
+      expect(findUnshare()).not.toBeNull();
+      const allowed = await runRestrictedRead({ binary: '/usr/bin/cat', args: ['/tmp/docs/brief.md'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(allowed.code).toBe(0);
+      expect(allowed.output).toContain('ALLOWED-DOC');
+      const denied = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(denied.code).not.toBe(0);
+      const hostPath = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(docsDir, 'brief.md')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(hostPath.code).not.toBe(0);
+      const writeAttempt = await runRestrictedRead({ binary: '/usr/bin/tee', args: ['/tmp/docs/evil.txt'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(writeAttempt.code).not.toBe(0);
+      const tmpList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(tmpList.code).toBe(0);
+      expect(tmpList.output).toContain('docs');
+      expect(tmpList.output).not.toContain('secret.txt');
+      const docsList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp/docs'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      expect(docsList.code).toBe(0);
+      expect(docsList.output).toContain('brief.md');
+      expect(docsList.output).not.toContain('evil.txt');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+});

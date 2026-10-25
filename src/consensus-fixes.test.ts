@@ -2,7 +2,7 @@
  * 共识协议 v2 的 review 回归测试（docs/reviews/consensus-v2/implementation/round-01.md R-01～R-25）。
  *
  * 每个测试对应评审报告中的复现场景，验证修复：
- * - R-01 小预算零调用；R-02 zero-tool 准入；R-03 弃权 quorum；
+ * - R-01 小预算零调用；R-02 受限读证据准入；R-03 弃权 quorum；
  * - R-04/R-05/R-06 decider dissent 证据与引用；R-07 推翻超级多数；
  * - R-08/R-09 风险关闭语义；R-10 批评者失败；R-11 非入选方向风险处置；
  * - R-12/R-21 独立支持与 deadlock；R-18 空行动包；R-20 MCP 原生结果；
@@ -289,7 +289,7 @@ describe('R-01：小预算零调用', () => {
   }, 30000);
 });
 
-describe('R-02：zero-tool 准入', () => {
+describe('R-02：受限读证据准入', () => {
   it('sandboxed transport（codex-cli 类）被拒绝，零调用', async () => {
     class SandboxedMock implements AIProvider {
       readonly transport = 'codex-cli';
@@ -312,7 +312,7 @@ describe('R-02：zero-tool 准入', () => {
     expect(result.status).toBe('blocked');
     if (result.status === 'blocked') {
       expect(result.block_reason).toBe('provider_failure');
-      expect(result.conclusion).toMatch(/zero-tool/);
+      expect(result.conclusion).toMatch(/restricted-read evidence/);
     }
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   });

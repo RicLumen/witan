@@ -63,7 +63,7 @@ afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
 });
 
-describe('R01 zero-tool admission', () => {
+describe('R01 restricted-read evidence admission', () => {
   it.each(['codex-cli', 'claude-code'])('rejects %s before tools or cross-session reads can run', async (transport) => {
     vi.stubEnv('WITAN_CLI_TEST_MODE', 'unsafe');
     const secret = join(directory, 'prior-session.txt'), writeTarget = join(directory, 'absolute-write.txt');
@@ -76,7 +76,7 @@ describe('R01 zero-tool admission', () => {
       },
     });
     expect(result.status).toBe('blocked'); expect(result.callsMade).toBe(0);
-    expect(result.degraded[0]).toMatchObject({ reason: 'tool_policy', detail: expect.stringContaining('session isolation') });
+    expect(result.degraded[0]).toMatchObject({ reason: 'evidence', detail: expect.stringContaining('session isolation') });
     expect(entries()).toEqual([]); expect(existsSync(writeTarget)).toBe(false);
     expect(readFileSync(secret, 'utf8')).toBe('CROSS-SESSION-SECRET');
     expect(readdirSync(directory).filter((name) => name.startsWith('witan-delib-'))).toEqual([]);

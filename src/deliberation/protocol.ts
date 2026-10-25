@@ -58,6 +58,7 @@ import {
   projectFrozenParticipant, validateCheckpoint, validateV1CheckpointState,
   type Checkpoint, type FrozenParticipant, type FrozenRoster, type PendingStage,
 } from './checkpoint.js';
+import type { EvidenceCapability } from '../admission/evidence.js';
 
 export type { DeliberationResult };
 
@@ -65,6 +66,12 @@ export interface DeliberationOptions {
   onEvent?: (event: string) => void;
   /** Override provider creation (testing, custom transports). */
   createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
+  /**
+   * Restricted-read evidence per participant id (spec §8), produced by the
+   * verification flow. Absent evidence fails CLI admission (fail-closed);
+   * tool-free transports do not need it.
+   */
+  evidenceByParticipant?: Record<string, EvidenceCapability>;
   /** Override quota scheduler (testing). */
   scheduler?: QuotaScheduler;
   signal?: AbortSignal;
@@ -294,7 +301,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         effortDiagnostics.push(d);
       }
     };
-    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireZeroTools: true, onProvider: (provider) => { owned.add(provider); collectEffort(provider); } });
+    const resolved = await resolveParticipants(needed, config.participants, opts.createProvider, { signal, requireRestrictedRead: true, evidenceByParticipant: opts.evidenceByParticipant, onProvider: (provider) => { owned.add(provider); collectEffort(provider); } });
     throwIfAborted(signal);
     opts.onEffortDiagnostics?.(effortDiagnostics);
     degraded = resolved.filter((r) => !r.status.available)
