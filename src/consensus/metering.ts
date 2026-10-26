@@ -20,6 +20,7 @@
  * R-24：meteredCall 经 QuotaScheduler 做共享配额账本排队/记账。
  */
 import type { AIProvider, ChatMessage } from '../providers/types.js';
+import { callWithReceipt } from '../providers/types.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -222,20 +223,41 @@ export class CallBudget {
   }
 }
 
-/** 每次实际尝试的 usage 记录（R-01 可观测）。 */
+/** 每次实际尝试的 usage 记录（R-01 可观测；S0 §5 回执字段）。 */
 export interface AttemptUsage {
+  /**
+   * 本次尝试的标识。Deterministic within a run: `${cls}:${provider}:${what}#${ordinal}`,
+   * where ordinal counts dispatches of that call identity (retries included).
+   * Determinism matters because checkpoint state is compared byte-identically
+   * across golden and resumed runs — a random ID would make resumed state
+   * uncomparable. Restored calls keep their checkpoint-recorded IDs.
+   */
+  attemptId: string;
   cls: CallClass;
   provider: string;
+  /** 连接引用（S2 接线前可能缺失；缺失不等于无连接）。 */
+  connectionRef?: string;
   inputTokens: number;
   outputTokens: number;
   /** 预留的上界（input + outputCap）。 */
   reserved: number;
-  /** 实际结算（估算）。 */
+  /** 实际结算（回执用量优先，缺失时为估算）。 */
   settled: number;
   ok: boolean;
   /** 超时后迟到到达（不改变结果，只审计）。 */
   late?: boolean;
   note?: string;
+  /** witan 请求时写的模型名。 */
+  requestedModel?: string;
+  /** 回执里报的模型名；null 表示回执未报（不得回填请求名）。 */
+  reportedModel?: string | null;
+  /** 回执上报的输入 / 输出 token（仅 basis 为 reported 时有值）。 */
+  reportedInputTokens?: number;
+  reportedOutputTokens?: number;
+  /** usage 来源：reported（回执上报）/ estimated（witan 估算）/ unknown（失败且无回执）。 */
+  usageSource?: 'reported' | 'estimated' | 'unknown';
+  /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
+  gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
 }
 
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
@@ -246,6 +268,11 @@ export interface MeteringCtx {
   audit: AuditLedger;
   parseErrors: string[];
   quotaOf?: (providerId: string) => QuotaConfig | undefined;
+  /**
+   * Per-call-identity dispatch counters, backing deterministic attemptIds.
+   * Lazily initialized by meteredCall; callers never set it.
+   */
+  attemptSeq?: Map<string, number>;
 }
 
 /**
@@ -260,7 +287,7 @@ export async function meteredCall(
   provider: AIProvider,
   prompt: string,
   what: string,
-  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[]; phase?: string; onCallSnapshot?: (snap: { snapshot: import('../admission/manifest.js').CallSnapshot; manifest: import('../admission/manifest.js').DocumentManifest }) => void } = {}
+  opts: { scheduler?: QuotaScheduler; timeoutMs?: number; docs?: { name: string; content: string }[]; phase?: string; connectionRef?: string; onCallSnapshot?: (snap: { snapshot: import('../admission/manifest.js').CallSnapshot; manifest: import('../admission/manifest.js').DocumentManifest }) => void } = {}
 ): Promise<string | null> {
   mctx.calls.consume(cls);
   const inputTokens = estimateTokens(prompt);
@@ -275,9 +302,16 @@ export async function meteredCall(
   const attempt = async (): Promise<string> => {
     throwIfAborted(signal);
     const res = mctx.tokens.reserve(cls, inputTokens);
+    // Deterministic attempt identity: same call identity + dispatch
+    // ordinal yields the same ID in golden and resumed runs.
+    const seqKey = `${cls}:${providerId}:${what}`;
+    const seqMap = (mctx.attemptSeq ??= new Map<string, number>());
+    const ordinal = (seqMap.get(seqKey) ?? 0) + 1;
+    seqMap.set(seqKey, ordinal);
     const usage: AttemptUsage = {
-      cls, provider: providerId, inputTokens, outputTokens: 0,
+      attemptId: `${seqKey}#${ordinal}`, cls, provider: providerId, inputTokens, outputTokens: 0,
       reserved: res.amount, settled: 0, ok: false,
+      ...(opts.connectionRef ? { connectionRef: opts.connectionRef } : {}),
     };
     mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
     try {
@@ -292,7 +326,7 @@ export async function meteredCall(
       // loses — that race is inherent to prompt cancellation, and the
       // withRetry bypass above covers the synchronous case.
       let securityErr: SecurityFailure | undefined;
-      const attemptPromise = provider.chat(messages, undefined, {
+      const attemptPromise = callWithReceipt(provider, messages, undefined, {
       signal,
       // The phase ALWAYS travels with the docs (possibly empty), so a
       // restricted provider binds every call's snapshot to participant ×
@@ -304,17 +338,41 @@ export async function meteredCall(
       attemptPromise.catch((err: unknown) => { if (err instanceof SecurityFailure) securityErr = err; });
       let text: string;
       try {
-        text = await abortable(attemptPromise, signal);
+        const reply = await abortable(attemptPromise, signal);
+        text = reply.text;
+        // S0 §5: receipt fields land on the usage record. Reported
+        // usage wins for settlement; anything missing falls back to
+        // the estimate (never zero-filled, never fabricated).
+        const r = reply.receipt;
+        usage.requestedModel = r.requestedModel;
+        usage.reportedModel = r.reportedModel;
+        usage.gatewayVisibility = r.source;
+        if (r.usage.basis === 'reported') {
+          usage.usageSource = 'reported';
+          if (typeof r.usage.input === 'number') usage.reportedInputTokens = r.usage.input;
+          if (typeof r.usage.output === 'number') usage.reportedOutputTokens = r.usage.output;
+          usage.outputTokens = r.usage.output ?? estimateTokens(text);
+        } else {
+          usage.usageSource = 'estimated';
+          usage.outputTokens = estimateTokens(text);
+        }
       } catch (err) {
         // abortable() throws synchronously when the signal is already
-        // aborted, before the observer's microtask ran. Yield one tick
+        // aborted, before the observer's microtask ran. Drain microtasks
         // so an already-produced security failure is observed before
-        // deciding whether the abort or the security failure wins.
-        await Promise.resolve();
+        // deciding whether the abort or the security failure wins. Each
+        // async wrapper between the provider and this observer costs one
+        // microtask turn (currently two: the provider frame plus
+        // callWithReceipt); the bound covers several more layers. The
+        // drain is microtask-only on purpose: a still-pending provider
+        // must never block the abort path, and setTimeout-based drains
+        // hang under vi.useFakeTimers (two timeout tests regressed on
+        // a macrotask drain). After the bound, the abort wins, exactly
+        // as before for genuinely-pending providers.
+        for (let i = 0; i < 10 && !securityErr; i++) await Promise.resolve();
         if (securityErr) throw securityErr;
         throw err;
       }
-      usage.outputTokens = estimateTokens(text);
       if (usage.outputTokens > OUTPUT_CAPS[cls]) {
         mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
         throw new Error(`output ~${usage.outputTokens} tokens exceeded class cap ${OUTPUT_CAPS[cls]}`);
@@ -323,11 +381,16 @@ export async function meteredCall(
       return text;
     } catch (err) {
       usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
+      // A failure before any receipt leaves the source unknown; a
+      // failure after a receipt (e.g. output overrun) keeps it.
+      usage.usageSource ??= 'unknown';
+      usage.gatewayVisibility ??= 'unknown';
       throw err;
     } finally {
       // Unknown usage on an aborted in-flight request is charged at its reservation.
       // Known output (including an overrun) is accounted in full, never clipped.
-      usage.settled = signal.aborted ? res.amount : inputTokens + usage.outputTokens;
+      // Settlement prefers the receipt's reported input over the estimate.
+      usage.settled = signal.aborted ? res.amount : (usage.reportedInputTokens ?? inputTokens) + usage.outputTokens;
       mctx.tokens.settle(res, usage.settled);
       mctx.usage.push(usage);
       mctx.audit.record(usage.ok ? 'attempt_ok' : signal.aborted ? 'attempt_timeout' : 'attempt_failed', {

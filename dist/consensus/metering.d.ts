@@ -116,20 +116,41 @@ export declare class CallBudget {
      */
     restore(counts: Record<string, number>): void;
 }
-/** 每次实际尝试的 usage 记录（R-01 可观测）。 */
+/** 每次实际尝试的 usage 记录（R-01 可观测；S0 §5 回执字段）。 */
 export interface AttemptUsage {
+    /**
+     * 本次尝试的标识。Deterministic within a run: `${cls}:${provider}:${what}#${ordinal}`,
+     * where ordinal counts dispatches of that call identity (retries included).
+     * Determinism matters because checkpoint state is compared byte-identically
+     * across golden and resumed runs — a random ID would make resumed state
+     * uncomparable. Restored calls keep their checkpoint-recorded IDs.
+     */
+    attemptId: string;
     cls: CallClass;
     provider: string;
+    /** 连接引用（S2 接线前可能缺失；缺失不等于无连接）。 */
+    connectionRef?: string;
     inputTokens: number;
     outputTokens: number;
     /** 预留的上界（input + outputCap）。 */
     reserved: number;
-    /** 实际结算（估算）。 */
+    /** 实际结算（回执用量优先，缺失时为估算）。 */
     settled: number;
     ok: boolean;
     /** 超时后迟到到达（不改变结果，只审计）。 */
     late?: boolean;
     note?: string;
+    /** witan 请求时写的模型名。 */
+    requestedModel?: string;
+    /** 回执里报的模型名；null 表示回执未报（不得回填请求名）。 */
+    reportedModel?: string | null;
+    /** 回执上报的输入 / 输出 token（仅 basis 为 reported 时有值）。 */
+    reportedInputTokens?: number;
+    reportedOutputTokens?: number;
+    /** usage 来源：reported（回执上报）/ estimated（witan 估算）/ unknown（失败且无回执）。 */
+    usageSource?: 'reported' | 'estimated' | 'unknown';
+    /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
+    gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
 }
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
 export interface MeteringCtx {
@@ -139,6 +160,11 @@ export interface MeteringCtx {
     audit: AuditLedger;
     parseErrors: string[];
     quotaOf?: (providerId: string) => QuotaConfig | undefined;
+    /**
+     * Per-call-identity dispatch counters, backing deterministic attemptIds.
+     * Lazily initialized by meteredCall; callers never set it.
+     */
+    attemptSeq?: Map<string, number>;
 }
 /**
  * 可观测调用适配层（R-01）：逻辑计数 + token 两层预留 + usage 记录 +
@@ -153,6 +179,7 @@ export declare function meteredCall(mctx: MeteringCtx, cls: CallClass, providerI
         content: string;
     }[];
     phase?: string;
+    connectionRef?: string;
     onCallSnapshot?: (snap: {
         snapshot: import('../admission/manifest.js').CallSnapshot;
         manifest: import('../admission/manifest.js').DocumentManifest;

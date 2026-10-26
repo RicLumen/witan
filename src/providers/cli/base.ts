@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply } from '../types.js';
 import { abortError, currentSignal, delay, throwIfAborted, withoutAbortSignal } from '../../utils/cancellation.js';
 
 export interface CliProviderOptions {
@@ -142,6 +142,24 @@ export abstract class CliProviderBase implements AIProvider {
 
   async chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string> {
     return this.runCli(this.buildPrompt(messages, systemPrompt), currentSignal(options?.signal));
+  }
+
+  /**
+   * CLI receipts are always unknown-basis: CLI stdout carries no
+   * reliable model or usage fields, so nothing is fabricated. One
+   * attempt only — this delegates to chat(), never runs the CLI twice.
+   */
+  async chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply> {
+    const text = await this.chat(messages, systemPrompt, options);
+    return {
+      text,
+      receipt: {
+        requestedModel: this.model,
+        reportedModel: null,
+        usage: { basis: 'unknown' },
+        source: 'unknown',
+      },
+    };
   }
 
   protected buildPrompt(messages: ChatMessage[], systemPrompt?: string): string {

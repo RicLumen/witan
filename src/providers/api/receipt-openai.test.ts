@@ -1,0 +1,66 @@
+/**
+ * S1 receipt mapping (OpenAI-compatible adapter): the response's model
+ * field becomes reportedModel as received, usage fields map to the
+ * receipt, and missing fields stay missing (never zero-filled or
+ * backfilled with the requested name).
+ */
+import { afterEach, expect, it, vi } from 'vitest';
+import { OpenAICompatibleProvider } from './openai-compatible.js';
+
+afterEach(() => vi.unstubAllGlobals());
+
+function stubChatCompletion(body: Record<string, unknown>): void {
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+}
+
+const baseBody = {
+  id: 'chatcmpl-1',
+  object: 'chat.completion',
+  created: 0,
+  model: 'served-model',
+  choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+  usage: {
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    total_tokens: 15,
+    prompt_tokens_details: { cached_tokens: 3 },
+    completion_tokens_details: { reasoning_tokens: 2 },
+  },
+};
+
+it('maps model + usage to the receipt and keeps chat() returning text', async () => {
+  stubChatCompletion(baseBody);
+  const provider = new OpenAICompatibleProvider({ name: 'a', apiKey: 'controlled', model: 'req-model' });
+  const reply = await provider.chatWithReceipt([{ role: 'user', content: 'q' }]);
+  expect(reply.text).toBe('hello');
+  expect(reply.receipt.requestedModel).toBe('req-model');
+  expect(reply.receipt.reportedModel).toBe('served-model');
+  expect(reply.receipt.usage).toEqual({ input: 10, output: 5, cached: 3, reasoning: 2, basis: 'reported' });
+  expect(reply.receipt.responseId).toBe('chatcmpl-1');
+  expect(reply.receipt.source).toBe('direct');
+
+  stubChatCompletion(baseBody);
+  await expect(provider.chat([{ role: 'user', content: 'q' }])).resolves.toBe('hello');
+});
+
+it('leaves reportedModel null and usage unknown when the endpoint omits them', async () => {
+  stubChatCompletion({
+    id: 'chatcmpl-2',
+    object: 'chat.completion',
+    created: 0,
+    choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+  });
+  const provider = new OpenAICompatibleProvider({ name: 'a', apiKey: 'controlled', model: 'req-model' });
+  const reply = await provider.chatWithReceipt([{ role: 'user', content: 'q' }]);
+  expect(reply.receipt.reportedModel).toBeNull();
+  expect(reply.receipt.usage).toEqual({ input: undefined, output: undefined, cached: undefined, reasoning: undefined, basis: 'unknown' });
+});
+
+it('labels gateway-routed calls with the configured receipt source', async () => {
+  stubChatCompletion(baseBody);
+  const provider = new OpenAICompatibleProvider({ name: 'a', apiKey: 'controlled', model: 'req-model', receiptSource: 'gateway' });
+  const reply = await provider.chatWithReceipt([{ role: 'user', content: 'q' }]);
+  expect(reply.receipt.source).toBe('gateway');
+  expect(reply.receipt.reportedModel).toBe('served-model');
+});

@@ -1,6 +1,6 @@
 /** Managed CLI processes. Empty cwd is hygiene, not a restricted-read boundary. */
 import { type ChildProcess } from 'node:child_process';
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply } from '../types.js';
 export interface CliProviderOptions {
     name: string;
     binary: string;
@@ -38,6 +38,12 @@ export declare abstract class CliProviderBase implements AIProvider {
     protected abstract buildArgs(): string[];
     protected abstract parseOutput(output: string): string;
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
+    /**
+     * CLI receipts are always unknown-basis: CLI stdout carries no
+     * reliable model or usage fields, so nothing is fabricated. One
+     * attempt only — this delegates to chat(), never runs the CLI twice.
+     */
+    chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;
     protected buildPrompt(messages: ChatMessage[], systemPrompt?: string): string;
     protected runCli(prompt: string, signal?: AbortSignal | undefined): Promise<string>;
     private runProcess;

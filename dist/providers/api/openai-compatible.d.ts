@@ -1,4 +1,4 @@
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply, ReceiptSource } from '../types.js';
 export declare class OpenAICompatibleProvider implements AIProvider {
     readonly name: string;
     readonly transport = "openai-compatible";
@@ -8,6 +8,12 @@ export declare class OpenAICompatibleProvider implements AIProvider {
     private readonly apiKey;
     private readonly baseURL?;
     private readonly effectiveReasoningEffort?;
+    /**
+     * Receipt provenance. 'direct' by default; S2 sets 'gateway' when the
+     * participant's connection routes through a gateway (e.g. magpie),
+     * so gateway-routed calls are never mislabeled as direct.
+     */
+    private readonly receiptSource;
     private client;
     constructor(opts: {
         name: string;
@@ -15,8 +21,10 @@ export declare class OpenAICompatibleProvider implements AIProvider {
         model: string;
         baseURL?: string;
         effectiveReasoningEffort?: string;
+        receiptSource?: ReceiptSource;
     });
     private getClient;
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
+    chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;
     checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
 }

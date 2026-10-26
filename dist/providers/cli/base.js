@@ -133,6 +133,23 @@ export class CliProviderBase {
     async chat(messages, systemPrompt, options) {
         return this.runCli(this.buildPrompt(messages, systemPrompt), currentSignal(options?.signal));
     }
+    /**
+     * CLI receipts are always unknown-basis: CLI stdout carries no
+     * reliable model or usage fields, so nothing is fabricated. One
+     * attempt only — this delegates to chat(), never runs the CLI twice.
+     */
+    async chatWithReceipt(messages, systemPrompt, options) {
+        const text = await this.chat(messages, systemPrompt, options);
+        return {
+            text,
+            receipt: {
+                requestedModel: this.model,
+                reportedModel: null,
+                usage: { basis: 'unknown' },
+                source: 'unknown',
+            },
+        };
+    }
     buildPrompt(messages, systemPrompt) {
         const parts = [];
         if (systemPrompt)

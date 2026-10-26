@@ -21,6 +21,12 @@ export class OpenAICompatibleProvider {
     apiKey;
     baseURL;
     effectiveReasoningEffort;
+    /**
+     * Receipt provenance. 'direct' by default; S2 sets 'gateway' when the
+     * participant's connection routes through a gateway (e.g. magpie),
+     * so gateway-routed calls are never mislabeled as direct.
+     */
+    receiptSource;
     client = null;
     constructor(opts) {
         this.name = opts.name;
@@ -28,6 +34,7 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+        this.receiptSource = opts.receiptSource ?? 'direct';
     }
     getClient() {
         if (!this.apiKey)
@@ -37,6 +44,9 @@ export class OpenAICompatibleProvider {
         return this.client;
     }
     async chat(messages, systemPrompt, options) {
+        return (await this.chatWithReceipt(messages, systemPrompt, options)).text;
+    }
+    async chatWithReceipt(messages, systemPrompt, options) {
         const signal = currentSignal(options?.signal);
         throwIfAborted(signal);
         const client = this.getClient();
@@ -72,7 +82,26 @@ export class OpenAICompatibleProvider {
         const text = result.choices[0]?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from OpenAI-compatible endpoint');
-        return text;
+        // S0 §5 receipt: reportedModel is the response's model field as
+        // received (null when absent — never backfilled with the request
+        // name); usage fields stay undefined when the endpoint omits them.
+        const usage = result.usage;
+        return {
+            text,
+            receipt: {
+                requestedModel: this.model,
+                reportedModel: typeof result.model === 'string' && result.model ? result.model : null,
+                usage: {
+                    input: usage?.prompt_tokens,
+                    output: usage?.completion_tokens,
+                    cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+                    reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+                    basis: usage ? 'reported' : 'unknown',
+                },
+                responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
+                source: this.receiptSource,
+            },
+        };
     }
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);
