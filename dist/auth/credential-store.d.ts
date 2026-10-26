@@ -22,6 +22,15 @@ export declare class CredentialStore {
     };
     /** Auth-module-internal full read. Returns undefined when absent. */
     load(ref: CredentialRef): CredentialRecord | undefined;
+    /**
+     * List all stored credentials (metadata only). Files that fail to
+     * read or validate are reported as broken ids rather than hiding the
+     * rest of the listing behind one corrupt file.
+     */
+    list(): {
+        credentials: CredentialMetadata[];
+        broken: string[];
+    };
     /** Non-secret metadata for config/admission layers. Throws when absent. */
     inspect(ref: CredentialRef): CredentialMetadata;
     /**

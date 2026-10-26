@@ -126,6 +126,62 @@ export function validateConfig(config) {
     if (config.consensus_v2 !== undefined) {
         validateConsensusV2Config(config.consensus_v2);
     }
+    // Connections + auth declarations (S3): shape validation only. Profile
+    // existence, wire-protocol agreement, scheme support and credential
+    // existence resolve in src/connections/auth-resolver.ts.
+    if (config.connections !== undefined) {
+        if (!isObject(config.connections))
+            throw new Error('connections must be an object');
+        for (const [name, c] of Object.entries(config.connections)) {
+            if (!name.trim() || !isObject(c))
+                throw new Error(`Connection "${name}": must be an object with a non-empty name`);
+            if (typeof c.endpoint !== 'string' || !c.endpoint.trim())
+                throw new Error(`Connection "${name}": endpoint must be a non-empty string`);
+            let url;
+            try {
+                url = new URL(c.endpoint);
+            }
+            catch {
+                throw new Error(`Connection "${name}": endpoint must be a URL`);
+            }
+            if ((url.protocol !== 'http:' && url.protocol !== 'https:') || (url.pathname !== '/' && url.pathname !== '')) {
+                throw new Error(`Connection "${name}": endpoint must be an http(s) origin without a path`);
+            }
+            if (typeof c.wire_protocol !== 'string' || !c.wire_protocol.trim())
+                throw new Error(`Connection "${name}": wire_protocol must be a non-empty string`);
+            if (typeof c.route_profile !== 'string' || !c.route_profile.trim())
+                throw new Error(`Connection "${name}": route_profile must be a non-empty string`);
+            if (c.auth_ref !== undefined && (typeof c.auth_ref !== 'string' || !c.auth_ref.trim())) {
+                throw new Error(`Connection "${name}": auth_ref must be a non-empty string`);
+            }
+        }
+    }
+    if (config.auth !== undefined) {
+        if (!isObject(config.auth))
+            throw new Error('auth must be an object');
+        for (const [name, a] of Object.entries(config.auth)) {
+            if (!name.trim() || !isObject(a))
+                throw new Error(`Auth "${name}": must be an object with a non-empty name`);
+            if (a.mode !== 'none' && a.mode !== 'credential')
+                throw new Error(`Auth "${name}": mode must be 'none' or 'credential'`);
+            if (a.mode === 'none') {
+                if (a.scheme !== undefined || a.credential_ref !== undefined) {
+                    throw new Error(`Auth "${name}": mode 'none' carries no scheme or credential_ref`);
+                }
+            }
+            else {
+                if (typeof a.scheme !== 'string' || !a.scheme.trim())
+                    throw new Error(`Auth "${name}": credential mode requires a scheme`);
+                if (!isObject(a.credential_ref))
+                    throw new Error(`Auth "${name}": credential mode requires a credential_ref`);
+                if (a.credential_ref.store !== 'witan')
+                    throw new Error(`Auth "${name}": credential_ref.store must be 'witan'`);
+                if (typeof a.credential_ref.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(a.credential_ref.id)) {
+                    throw new Error(`Auth "${name}": credential_ref.id has an unsafe shape`);
+                }
+            }
+        }
+    }
     // Quota hints must be sane numbers when present.
     for (const [id, p] of Object.entries(participants)) {
         if (!id.trim() || !isObject(p))

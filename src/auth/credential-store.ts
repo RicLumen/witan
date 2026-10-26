@@ -14,7 +14,7 @@
  * `CredentialRef` around; they never see a value.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureStateDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
@@ -150,6 +150,36 @@ export class CredentialStore {
   /** Auth-module-internal full read. Returns undefined when absent. */
   load(ref: CredentialRef): CredentialRecord | undefined {
     return this.readValidated(ref.id);
+  }
+
+  /**
+   * List all stored credentials (metadata only). Files that fail to
+   * read or validate are reported as broken ids rather than hiding the
+   * rest of the listing behind one corrupt file.
+   */
+  list(): { credentials: CredentialMetadata[]; broken: string[] } {
+    const credentials: CredentialMetadata[] = [];
+    const broken: string[] = [];
+    let names: string[];
+    try {
+      names = readdirSync(this.credentialsDir);
+    } catch {
+      return { credentials, broken };
+    }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const id = name.slice(0, -'.json'.length);
+      if (!ID_RE.test(id)) {
+        broken.push(id);
+        continue;
+      }
+      try {
+        credentials.push(this.inspect({ store: 'witan', id }));
+      } catch {
+        broken.push(id);
+      }
+    }
+    return { credentials, broken };
   }
 
   /** Non-secret metadata for config/admission layers. Throws when absent. */

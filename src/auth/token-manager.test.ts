@@ -237,6 +237,27 @@ describe('S3 token manager', () => {
     expect(store.load(ref)?.value).toMatchObject({ accessToken: 'new-at' });
   });
 
+  it('logout drops a remembered pending result instead of resurrecting it', async () => {
+    const store = new FakeStore();
+    store.failOnCommitCount = 2; // intent commit ok, result commit fails
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'new-at', refreshToken: 'new-rt', expiresAt: '2027-01-01T00:00:00.000Z' });
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    expect(refresher.calls).toBe(1);
+    // Logout tombstones and changes the version; the pending result's
+    // base version no longer matches, so it must be dropped, not applied.
+    await store.withExclusive(ref, async (tx) => {
+      tx.record.state = 'signed-out';
+      tx.record.value = null;
+      tx.record.credentialVersion = 'v-logout';
+      await tx.commit();
+    });
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_RELOGIN_REQUIRED' });
+    expect(refresher.calls).toBe(1);
+    expect(store.load(ref)?.value).toBeNull();
+  });
+
   it('backs off after a temporary failure and retries after the window', async () => {
     const store = new FakeStore();
     const ref = store.seed(oauthRecord());

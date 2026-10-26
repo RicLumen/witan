@@ -468,4 +468,65 @@ function renderReport(result, effortDiags = []) {
     }
     return lines.join('\n');
 }
+const authCommand = program
+    .command('auth')
+    .description('Manage witan-held credentials (S3 native auth foundation)');
+authCommand
+    .command('import')
+    .description('Import an externally obtained credential into witan\'s own store (no device-flow UI; secrets are never printed)')
+    .requiredOption('--format <format>', 'codex-auth-json | witan-oauth-v1')
+    .requiredOption('--file <path>', 'credential file to import')
+    .action(async (opts) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { importCredential, resolveAuthDir } = await import('./auth/commands.js');
+    if (opts.format !== 'codex-auth-json' && opts.format !== 'witan-oauth-v1') {
+        throw new Error(`Unknown auth import format: ${opts.format}`);
+    }
+    const { ref, record, note } = importCredential(new CredentialStore(resolveAuthDir()), opts.format, opts.file);
+    console.log(`Imported credential ${ref.id} (profile: ${record.providerProfile}, state: ${record.state})`);
+    console.log(note);
+});
+authCommand
+    .command('add-api-key')
+    .description('Store an API key (read from stdin, never from argv)')
+    .requiredOption('--provider <profile>', 'provider profile for the key')
+    .action(async (opts) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { addApiKey, resolveAuthDir } = await import('./auth/commands.js');
+    const chunks = [];
+    for await (const chunk of process.stdin)
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const { ref, record } = addApiKey(new CredentialStore(resolveAuthDir()), opts.provider, Buffer.concat(chunks).toString('utf8'));
+    console.log(`Stored api-key credential ${ref.id} (profile: ${record.providerProfile})`);
+});
+authCommand
+    .command('status')
+    .description('Show non-secret credential status (all, or one id)')
+    .argument('[id]', 'credential id')
+    .action(async (id) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { listCredentials, resolveAuthDir, statusCredential } = await import('./auth/commands.js');
+    const store = new CredentialStore(resolveAuthDir());
+    if (id) {
+        const m = statusCredential(store, id);
+        console.log(JSON.stringify(m, null, 2));
+        return;
+    }
+    const { credentials, broken } = listCredentials(store);
+    for (const m of credentials) {
+        console.log(`${m.id} profile=${m.providerProfile} state=${m.state} version=${m.credentialVersion} refresh=${m.hasRefreshToken ? 'yes' : 'no'}${m.reauthReason ? ` reason=${m.reauthReason}` : ''}`);
+    }
+    for (const b of broken)
+        console.log(`${b} BROKEN (unreadable or invalid record)`);
+});
+authCommand
+    .command('logout')
+    .description('Local logout: tombstone a credential (remote revocation is not claimed)')
+    .argument('<id>', 'credential id')
+    .action(async (id) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { logoutCredential, resolveAuthDir } = await import('./auth/commands.js');
+    const m = await logoutCredential(new CredentialStore(resolveAuthDir()), id);
+    console.log(`Credential ${m.id} signed out locally (state: ${m.state})`);
+});
 program.parse();
