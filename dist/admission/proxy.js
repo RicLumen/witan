@@ -28,6 +28,16 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
+/**
+ * Header names declared by a Connection header value (RFC 9110 §7.6.1).
+ * Node lowercases incoming header names, so tokens are lowercased here too.
+ * The Connection header itself is already dropped by the HOP_HEADERS filter;
+ * the headers it NAMES must be dropped as well, or they leak hop-by-hop.
+ */
+export function connectionTokens(value) {
+    const raw = Array.isArray(value) ? value.join(',') : value ?? '';
+    return raw.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+}
 export function isEndpointAllowed(method, path, endpoints) {
     const clean = path.split('?')[0];
     const m = (method ?? '').toUpperCase();
@@ -60,6 +70,13 @@ export async function startAuthProxy(options) {
         // or HTTP 403. The local stub masked this because it ignores Host.
         // Deleting it lets node set Host from the target hostname instead.
         delete headers.host;
+        // Hop-by-hop headers named by the downstream Connection header, plus
+        // proxy credentials, must not reach the backend either (RFC 9110
+        // §7.6.1, §11.7.2). Connection itself is already dropped above, so its
+        // tokens are read from the original request headers.
+        delete headers['proxy-authorization'];
+        for (const token of connectionTokens(req.headers.connection))
+            delete headers[token];
         headers.authorization = `Bearer ${options.apiKey}`;
         headers['x-api-key'] = options.apiKey;
         const upstream = requestFn({
@@ -78,6 +95,12 @@ export async function startAuthProxy(options) {
                     continue;
                 outHeaders[key] = value;
             }
+            // Mirror of the request direction: drop hop-by-hop headers named by
+            // the upstream Connection header, and the proxy-auth challenge
+            // header (RFC 9110 §7.6.1, §11.7.2).
+            delete outHeaders['proxy-authenticate'];
+            for (const token of connectionTokens(upstreamRes.headers.connection))
+                delete outHeaders[token];
             res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
             upstreamRes.pipe(res);
         });
