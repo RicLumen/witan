@@ -13,7 +13,7 @@
  *    { ok: false, error }; absence means "not executed, re-issue".
  *    A cancelled call is never recorded (cancelled != failed).
  */
-import type { ParticipantConfig } from '../config/types.js';
+import type { ParticipantConfig, SubscriptionQuota } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
@@ -43,10 +43,7 @@ export interface FrozenParticipant {
     had_credential?: boolean;
     reasoning_effort?: string;
     system_prompt?: string;
-    quota?: {
-        rpm?: number;
-        rpd?: number;
-    };
+    quota?: SubscriptionQuota;
     quota_group?: string;
     free_tier?: boolean;
     /**

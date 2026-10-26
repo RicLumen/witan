@@ -118,6 +118,30 @@ describe('projectFrozenParticipant', () => {
     }).frozen_roster.participants[0].quota).toEqual({ rpm: 10, rpd: 5 });
   });
 
+  it('projects subscription quota fields field-by-field (nested keys never leak)', () => {
+    const full = {
+      rpm: 10, billing_type: 'subscription', pool_state: 'declared', window: 'weekly',
+      reset_at: '2026-11-02T00:00:00.000Z', remaining: 42, remaining_unit: 'requests',
+      remaining_source: 'manual', remaining_observed_at: '2026-10-26T19:00:00.000Z',
+      max_concurrency: 5, api_key: 'sk-secret',
+    };
+    const frozen = projectFrozenParticipant('a', {
+      transport: 'mock', quota: full,
+    } as never);
+    const { api_key: _dropped, ...expected } = full;
+    expect(frozen.quota).toEqual(expected);
+    expect(validateCheckpoint({
+      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: v1State('preflight', 1),
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [frozen],
+      },
+      updated_at: 't0',
+    }).frozen_roster.participants[0].quota).toEqual(expected);
+  });
+
   it('strips URL-embedded auth even with surrounding whitespace', () => {
     const frozen = projectFrozenParticipant('a', {
       transport: 'openai-compatible', base_url: ' https://user:pass@host/v1 ',
