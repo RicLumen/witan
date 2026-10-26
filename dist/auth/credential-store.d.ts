@@ -1,0 +1,39 @@
+import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialValue } from './types.js';
+/** Strict shape validation (allowlist). Unknown keys are rejected. */
+export declare function validateCredentialRecord(v: unknown): CredentialRecord;
+export interface CredentialStoreOptions {
+    /** File-lock wait before AUTH_BUSY. Default 10000ms. */
+    lockTimeoutMs?: number;
+}
+export declare class CredentialStore {
+    private readonly credentialsDir;
+    private readonly locks;
+    /**
+     * @param rootDir Host-configured absolute auth root (e.g.
+     *   ~/.witan/auth). Never derived from participant or model input.
+     */
+    constructor(rootDir: string, options?: CredentialStoreOptions);
+    private pathFor;
+    private readValidated;
+    /** Create a new credential. Returns its ref and stored record. */
+    create(providerProfile: string, value: Exclude<CredentialValue, null>): {
+        ref: CredentialRef;
+        record: CredentialRecord;
+    };
+    /** Auth-module-internal full read. Returns undefined when absent. */
+    load(ref: CredentialRef): CredentialRecord | undefined;
+    /** Non-secret metadata for config/admission layers. Throws when absent. */
+    inspect(ref: CredentialRef): CredentialMetadata;
+    /**
+     * Run `op` inside the credential's exclusive transaction: the record
+     * is re-read under the lock, `op` mutates the copy, and a changed
+     * record is validated, revision-bumped and atomically committed. An
+     * unchanged record is not rewritten; a throwing `op` writes nothing.
+     * `credentialVersion` is caller-managed: the store bumps only
+     * `revision`, so a version change always means the caller changed the
+     * secret itself.
+     */
+    withExclusive<T>(ref: CredentialRef, op: (tx: {
+        record: CredentialRecord;
+    }) => Promise<T>): Promise<T>;
+}
