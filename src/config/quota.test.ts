@@ -58,6 +58,18 @@ describe('S4 subscription quota config', () => {
     },
   );
 
+  it('does not conflict when one same-group participant declares pool fields and another declares none', () => {
+    const quota = { billing_type: 'subscription', window: 'weekly' };
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota },
+      b: { transport: 'mock', quota_group: 'g', quota: {} },
+    }))).not.toThrow();
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota },
+      b: { transport: 'mock', quota_group: 'g' },
+    }))).not.toThrow();
+  });
+
   it('does not compare pool fields across different groups', () => {
     expect(() => validateConfig(base({
       a: { transport: 'mock', quota_group: 'g1', quota: { billing_type: 'api' } },

@@ -17,14 +17,37 @@ const memoryStore = () => {
 };
 
 describe('S4 ledger pool observations', () => {
-  it('merges pool descriptive fields first-wins', async () => {
+  it('tracks the latest pool description; a quota-less alias never clobbers', async () => {
     const { persistence } = memoryStore();
     const ledger = new QuotaLedger({ persistence });
-    await ledger.acquire('group:g', { billing_type: 'subscription', window: 'weekly', group: 'g' });
-    expect(ledger.poolObservation('group:g')).toMatchObject({ billing_type: 'subscription', window: 'weekly' });
-    // A conflicting alias must not rewrite a known pool fact.
-    await ledger.acquire('group:g', { billing_type: 'api', window: '5h', group: 'g' });
-    expect(ledger.poolObservation('group:g')).toMatchObject({ billing_type: 'subscription', window: 'weekly' });
+    await ledger.acquire('group:g', { billing_type: 'subscription', pool_state: 'verified', window: 'weekly', reset_at: '2026-11-01T00:00:00.000Z', group: 'g' });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'verified', reset_at: '2026-11-01T00:00:00.000Z' });
+    // A quota-less alias must not erase the declaration.
+    await ledger.acquire('group:g', { group: 'g' });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'verified', window: 'weekly' });
+    // Cross-restart: a new config's declaration supersedes the stale fact;
+    // fields absent from the new declaration are retained, not cleared.
+    const restarted = new QuotaLedger({ persistence });
+    await restarted.acquire('group:g', { billing_type: 'subscription', pool_state: 'declared', reset_at: '2026-11-08T00:00:00.000Z', group: 'g' });
+    expect(restarted.poolObservation('group:g')).toMatchObject({ pool_state: 'declared', reset_at: '2026-11-08T00:00:00.000Z', window: 'weekly' });
+  });
+
+  it('rejects invalid observations before mutating the pool', async () => {
+    const { persistence } = memoryStore();
+    const ledger = new QuotaLedger({ persistence });
+    await ledger.acquire('group:g', { remaining: 8, remaining_source: 'gateway', remaining_observed_at: '2026-10-26T19:00:00.000Z' });
+    await expect(ledger.acquire('group:g', { remaining: 3, remaining_observed_at: 'not-a-date' })).rejects.toThrow(/remaining_observed_at/);
+    await expect(ledger.acquire('group:g', { remaining: 3, remaining_source: 'bogus' } as never)).rejects.toThrow(/remaining_source/);
+    await expect(ledger.acquire('group:g', { remaining: -1 })).rejects.toThrow(/remaining/);
+    expect(ledger.poolObservation('group:g')).toMatchObject({ remaining: 8, remaining_source: 'gateway' });
+  });
+
+  it('lets a newer manual observation overwrite an older upstream one (newest-wins by time, regardless of source)', async () => {
+    const { persistence } = memoryStore();
+    const ledger = new QuotaLedger({ persistence });
+    await ledger.acquire('group:g', { remaining: 8, remaining_source: 'upstream', remaining_observed_at: '2026-10-26T19:00:00.000Z' });
+    await ledger.acquire('group:g', { remaining: 5, remaining_source: 'manual', remaining_observed_at: '2026-10-26T20:00:00.000Z' });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ remaining: 5, remaining_source: 'manual' });
   });
 
   it('keeps the newest remaining observation; untimestamped never overwrites', async () => {
@@ -76,6 +99,19 @@ describe('S4 ledger pool observations', () => {
       writeFileSync(path, JSON.stringify({
         schema_version: 1, day_counts: {}, limits: {},
         pools: { 'group:g': { billing_type: 'bogus' } },
+        last_call_at: {}, cooldown_until: {},
+      }));
+      expect(() => store.load()).toThrow(/corrupt state file/);
+      // Blank labels are rejected too (round-1 P2-1: same rule as the loader).
+      writeFileSync(path, JSON.stringify({
+        schema_version: 1, day_counts: {}, limits: {},
+        pools: { 'group:g': { window: '' } },
+        last_call_at: {}, cooldown_until: {},
+      }));
+      expect(() => store.load()).toThrow(/corrupt state file/);
+      writeFileSync(path, JSON.stringify({
+        schema_version: 1, day_counts: {}, limits: {},
+        pools: { 'group:g': { remaining_unit: '   ' } },
         last_call_at: {}, cooldown_until: {},
       }));
       expect(() => store.load()).toThrow(/corrupt state file/);

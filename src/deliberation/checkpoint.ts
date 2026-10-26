@@ -570,10 +570,10 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
         (q.rpd !== undefined && typeof q.rpd !== 'number') ||
         (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') ||
         (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') ||
-        (q.window !== undefined && typeof q.window !== 'string') ||
+        (q.window !== undefined && (typeof q.window !== 'string' || !q.window.trim())) ||
         (q.reset_at !== undefined && (typeof q.reset_at !== 'string' || Number.isNaN(Date.parse(q.reset_at)))) ||
         (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || (q.remaining as number) < 0)) ||
-        (q.remaining_unit !== undefined && typeof q.remaining_unit !== 'string') ||
+        (q.remaining_unit !== undefined && (typeof q.remaining_unit !== 'string' || !q.remaining_unit.trim())) ||
         (q.remaining_source !== undefined && q.remaining_source !== 'manual' && q.remaining_source !== 'gateway' && q.remaining_source !== 'upstream' && q.remaining_source !== 'unknown') ||
         (q.remaining_observed_at !== undefined && (typeof q.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(q.remaining_observed_at)))) ||
         (q.max_concurrency !== undefined && (typeof q.max_concurrency !== 'number' || !Number.isInteger(q.max_concurrency) || (q.max_concurrency as number) <= 0))) {

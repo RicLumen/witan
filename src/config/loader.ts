@@ -215,7 +215,11 @@ export function validateConfig(config: WitanConfig): void {
     const prev = poolFirst.get(p.quota_group);
     if (prev === undefined) { poolFirst.set(p.quota_group, { id, quota }); continue; }
     for (const k of poolFields) {
-      if (prev.quota[k] !== quota[k]) {
+      // Only fields declared on both sides are compared: a participant
+      // with quota {} (or no pool fields) must not conflict with a
+      // declaring alias, just as a participant with no quota at all
+      // does not.
+      if (prev.quota[k] !== undefined && quota[k] !== undefined && prev.quota[k] !== quota[k]) {
         throw new Error(`Participants "${prev.id}" and "${id}" share quota_group "${p.quota_group}" but disagree on quota.${k}`);
       }
     }

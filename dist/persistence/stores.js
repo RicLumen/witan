@@ -124,13 +124,13 @@ function isPoolEntry(v) {
         return false;
     if (v.pool_state !== undefined && v.pool_state !== 'declared' && v.pool_state !== 'verified' && v.pool_state !== 'unknown')
         return false;
-    if (v.window !== undefined && typeof v.window !== 'string')
+    if (v.window !== undefined && (typeof v.window !== 'string' || !v.window.trim()))
         return false;
     if (v.reset_at !== undefined && (typeof v.reset_at !== 'string' || Number.isNaN(Date.parse(v.reset_at))))
         return false;
     if (v.remaining !== undefined && (typeof v.remaining !== 'number' || !Number.isFinite(v.remaining) || v.remaining < 0))
         return false;
-    if (v.remaining_unit !== undefined && typeof v.remaining_unit !== 'string')
+    if (v.remaining_unit !== undefined && (typeof v.remaining_unit !== 'string' || !v.remaining_unit.trim()))
         return false;
     if (v.remaining_source !== undefined && v.remaining_source !== 'manual' && v.remaining_source !== 'gateway' && v.remaining_source !== 'upstream' && v.remaining_source !== 'unknown')
         return false;
@@ -156,6 +156,8 @@ export class FileQuotaStore {
             return undefined;
         const parsed = parseVersioned(text, 'quota.json');
         // Old snapshots predate pools: absent means no observations, not corruption.
+        // Migration is forward-only: an older binary that rewrites this file drops
+        // pools (it does not know the field). Do not downgrade after upgrading.
         const pools = parsed.pools === undefined ? {} : parsed.pools;
         const snap = {
             schema_version: SCHEMA_VERSION,

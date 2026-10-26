@@ -108,21 +108,44 @@ export class QuotaLedger {
     async acquire(key, quota, signal = currentSignal(), dispatch) {
         throwIfAborted(signal);
         this.health?.assertWritable('quota acquire');
+        // Pool observations are validated before any state changes: an invalid
+        // observation must fail the acquire, never lodge an unpersistable
+        // entry in the pool map (round-1 P2-2).
+        if (quota?.remaining !== undefined) {
+            if (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0) {
+                throw new Error(`quota.remaining must be a finite number >= 0, got ${String(quota.remaining)}`);
+            }
+            if (quota.remaining_source !== undefined && quota.remaining_source !== 'manual' && quota.remaining_source !== 'gateway' && quota.remaining_source !== 'upstream' && quota.remaining_source !== 'unknown') {
+                throw new Error(`quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(quota.remaining_source)}`);
+            }
+            if (quota.remaining_observed_at !== undefined && (typeof quota.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(quota.remaining_observed_at)))) {
+                throw new Error(`quota.remaining_observed_at must be an ISO 8601 date string, got ${String(quota.remaining_observed_at)}`);
+            }
+        }
         // An alias with looser/missing hints cannot erase a known account limit.
         const known = this.limits.get(key);
         const min = (a, b) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
         const merged = { rpm: min(known?.rpm, quota?.rpm), rpd: min(known?.rpd, quota?.rpd) };
         this.limits.set(key, merged);
         const limitsTightened = merged.rpm !== known?.rpm || merged.rpd !== known?.rpd;
-        // Subscription-pool state (S4): descriptive fields are first-wins (an
-        // alias cannot rewrite a known pool fact); the remaining observation
-        // is newest-wins by observed time, untimestamped treated as oldest,
-        // so a config seed never overwrites a real observation.
+        // Subscription-pool state (S4): descriptive fields track the latest
+        // config declaration — a present field overwrites the stored value, so
+        // a new config's reset/verified supersedes a stale persisted fact
+        // (round-1 P1-1). Absent fields never clobber: a quota-less alias must
+        // not erase another participant's declaration. Within one config the
+        // loader requires same-group participants to agree, so in-run
+        // conflicts cannot arise from loader-validated configs; direct
+        // acquire calls resolve last-writer-wins per call order. The
+        // remaining observation is newest-wins by observed time regardless of
+        // source (a newer manual observation overwrites an older upstream
+        // one — that is the rule, stated plainly, not a convergence
+        // guarantee); untimestamped counts as oldest, so a config seed never
+        // overwrites a timestamped observation.
         const knownPool = this.pools.get(key);
         const mergedPool = { ...knownPool };
         let poolChanged = false;
         for (const k of ['billing_type', 'pool_state', 'window', 'reset_at', 'max_concurrency']) {
-            if (mergedPool[k] === undefined && quota?.[k] !== undefined) {
+            if (quota?.[k] !== undefined && mergedPool[k] !== quota[k]) {
                 mergedPool[k] = quota[k];
                 poolChanged = true;
             }

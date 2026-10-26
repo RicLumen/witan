@@ -142,6 +142,22 @@ describe('projectFrozenParticipant', () => {
     }).frozen_roster.participants[0].quota).toEqual(expected);
   });
 
+  it('rejects blank window/remaining_unit in a frozen quota (round-1 P2-1)', () => {
+    const frozen = projectFrozenParticipant('a', {
+      transport: 'mock', quota: { window: '', remaining_unit: '   ' },
+    } as never);
+    expect(() => validateCheckpoint({
+      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: v1State('preflight', 1),
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [frozen],
+      },
+      updated_at: 't0',
+    })).toThrow(/quota/);
+  });
+
   it('strips URL-embedded auth even with surrounding whitespace', () => {
     const frozen = projectFrozenParticipant('a', {
       transport: 'openai-compatible', base_url: ' https://user:pass@host/v1 ',

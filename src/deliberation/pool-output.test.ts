@@ -12,7 +12,7 @@ describe('S4 pool observation display', () => {
       reset_at: '2026-11-02T00:00:00.000Z', remaining: 8, remaining_unit: 'requests',
       remaining_source: 'gateway', remaining_observed_at: '2026-10-26T19:00:00.000Z',
       max_concurrency: 5,
-    })).toBe('group:g: 订阅 / 池已证实 / 窗口 weekly / 重置 2026-11-02T00:00:00.000Z / 剩余 8 requests / 并发上限 5（网关报告，观测于 2026-10-26T19:00:00.000Z）');
+    })).toBe('group:g: 订阅 / 池已证实（配置声明，归属未核验） / 窗口 weekly / 重置 2026-11-02T00:00:00.000Z / 剩余 8 requests / 声明并发上限 5（未强制）（网关报告，观测于 2026-10-26T19:00:00.000Z）');
   });
 
   it('renders unknown remaining without a provenance claim', () => {
