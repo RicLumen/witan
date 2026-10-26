@@ -44,9 +44,9 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
 });
 
 describe('preset catalog (acceptance 1, 5)', () => {
-  it('contains the 8 spec presets with the specified connection facts', () => {
+  it('contains the 9 spec presets with the specified connection facts', () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
-      'codex', 'claude-code', 'gemini-aistudio', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio',
+      'codex', 'claude-code', 'gemini-aistudio', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio', 'magpie',
     ]);
     const byId = Object.fromEntries(PRESETS.map((p) => [p.id, p]));
     expect(byId['codex'].transport).toBe('codex-cli');
@@ -58,6 +58,9 @@ describe('preset catalog (acceptance 1, 5)', () => {
     expect(byId['anthropic']).toMatchObject({ base_url: 'https://api.anthropic.com/v1', api_key_env: 'ANTHROPIC_API_KEY' });
     expect(byId['ollama']).toMatchObject({ base_url: 'http://localhost:11434/v1', local: true });
     expect(byId['lmstudio']).toMatchObject({ base_url: 'http://localhost:1234/v1', local: true });
+    expect(byId['magpie']).toMatchObject({ base_url: 'http://127.0.0.1:3425/v1', local: true });
+    expect(byId['magpie'].transport).toBe('openai-compatible');
+    expect(byId['magpie'].api_key_env).toBeUndefined();
   });
 
   it('passes its own integrity validation', () => {
@@ -80,7 +83,7 @@ describe('preset catalog (acceptance 1, 5)', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await runPresetsCommand({ json: true });
     const parsed = JSON.parse(log.mock.calls.map((c) => c.join(' ')).join('\n'));
-    expect(parsed).toHaveLength(8);
+    expect(parsed).toHaveLength(9);
     expect(parsed.find((p: { id: string }) => p.id === 'openai')).toEqual({
       id: 'openai', name: 'OpenAI API', transport: 'openai-compatible',
       base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY',

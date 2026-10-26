@@ -91,6 +91,14 @@ export const PRESETS: ProviderPreset[] = [
     local: true,
     note: 'Default local server (auth disabled) ignores the API key; a placeholder literal is written. If you enabled token auth on the server, replace it with a ${LM_STUDIO_API_KEY} reference.',
   },
+  {
+    id: 'magpie',
+    name: 'Magpie gateway (local subscriptions as APIs)',
+    transport: 'openai-compatible',
+    base_url: 'http://127.0.0.1:3425/v1',
+    local: true,
+    note: 'Requires the magpie gateway running on this machine (default 127.0.0.1:3425). Model names are gateway names (codex/<model>, claude/<model>); the gateway holds your logins — witan never sees them, and no upstream credential is ever imported. The placeholder key satisfies the SDK; the gateway ignores it for loopback requests. If the gateway is shared or key-gated, replace it with a ${MAGPIE_GATEWAY_KEY} reference. Ledger: requested model + returned usage are visible, but the served subscription is unverified; a shared model prefix does NOT imply a shared account pool, so no quota_group is inferred — set one yourself only if you know the accounts share a pool.',
+  },
 ];
 
 const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'];

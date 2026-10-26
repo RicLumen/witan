@@ -32,7 +32,7 @@ applies_to: release/v0.4
 
 ## 非目标
 
-- **网关预设**（magpie/cc-switch 式订阅中转、聚合端点）：ROADMAP 第 6 项，原生路径扎实后再做，本 spec 不含。
+- **网关预设**（cc-switch 式聚合端点）：ROADMAP 第 6 项，原生路径扎实后再做；magpie 网关预设已于 S2（2026-10-26）以本地 preset 形态落地（见下表），cc-switch 式聚合仍不在本 spec 内。
 - 密钥录入、校验与存储 UX（如交互式粘贴 key、连通性试连）：实例化后用既有 `doctor`/`models` 发现验证即可，本 spec 不新做。
 - 用户自定义 preset 文件（`~/.witan/presets.yaml` 之类）：v1 只内置；确有需求再立项。
 - 发现/保存/激活语义的任何变更；preset 生成的 source 与手写 source 在后续流程中不可区分。
@@ -49,6 +49,7 @@ applies_to: release/v0.4
 | `anthropic` | Anthropic API（兼容端点） | openai-compatible | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | witan 无原生 anthropic-api transport（明确不支持），走其 OpenAI 兼容端点 |
 | `ollama` | Ollama（本地） | openai-compatible | `http://localhost:11434/v1` | —（占位，见设计） | 默认本地服务不验 key；当前 provider 要求非空 key，故落盘占位字面值 |
 | `lmstudio` | LM Studio（本地） | openai-compatible | `http://localhost:1234/v1` | —（占位，同上） | 默认本地服务未开启认证时忽略 key；若服务端开启了 token 认证，把占位值改成 `${LM_STUDIO_API_KEY}` 引用 |
+| `magpie` | Magpie 网关（本地订阅转 API） | openai-compatible | `http://127.0.0.1:3425/v1` | —（占位，同上） | 需本机 magpie 网关进程开着；模型名是网关名（`codex/<模型>`、`claude/<模型>`），网关持有你的登录、witan 不碰上游 token；loopback 请求网关不验 key，占位值仅满足 SDK 非空要求；网关共享或设 key 后，把占位值改成 `${MAGPIE_GATEWAY_KEY}` 引用；同前缀不代表同账号池，不推断 `quota_group` |
 
 ## 设计
 
