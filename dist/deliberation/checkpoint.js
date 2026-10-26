@@ -125,6 +125,47 @@ function reqInt(v, field, min) {
         fail(`${field} must be an integer >= ${min}`);
     return v;
 }
+function validUsageNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+/**
+ * Receipt shape validation (S1 round-1 P1-1/P2-3): a present receipt must
+ * be well-formed — requested model, reported model-or-null, usage with a
+ * known basis and finite non-negative numbers, known source. Absent
+ * receipts stay absent (old records); malformed ones fail closed rather
+ * than flowing into receiptUsageLabel() or the budget.
+ */
+function validateReceipt(v, field) {
+    if (!isObj(v))
+        fail(`${field} must be an object`);
+    const o = v;
+    if (typeof o.requestedModel !== 'string' || !o.requestedModel)
+        fail(`${field}.requestedModel must be a non-empty string`);
+    if (!(o.reportedModel === null || (typeof o.reportedModel === 'string' && o.reportedModel))) {
+        fail(`${field}.reportedModel must be a non-empty string or null`);
+    }
+    if (!isObj(o.usage))
+        fail(`${field}.usage must be an object`);
+    const u = o.usage;
+    if (u.basis !== 'reported' && u.basis !== 'estimated' && u.basis !== 'unknown') {
+        fail(`${field}.usage.basis must be reported|estimated|unknown`);
+    }
+    for (const k of ['input', 'output', 'cached', 'reasoning']) {
+        if (u[k] !== undefined && !validUsageNumber(u[k]))
+            fail(`${field}.usage.${k} must be a finite number >= 0 when present`);
+    }
+    if (o.responseId !== undefined && typeof o.responseId !== 'string')
+        fail(`${field}.responseId must be a string when present`);
+    if (o.source !== 'direct' && o.source !== 'gateway' && o.source !== 'unknown') {
+        fail(`${field}.source must be direct|gateway|unknown`);
+    }
+    return v;
+}
+function optReceipt(v, field) {
+    if (v === undefined)
+        return undefined;
+    return validateReceipt(v, field);
+}
 function validatePending(v) {
     if (!isObj(v))
         fail('pending must be an object');
@@ -137,7 +178,10 @@ function validatePending(v) {
         for (const [k, r] of Object.entries(v.responses)) {
             if (!isObj(r) || typeof r.ok !== 'boolean')
                 fail(`pending.responses[${k}].ok must be a boolean`);
-            responses[k] = { ok: r.ok, text: optString(r.text, `pending.responses[${k}].text`), error: optString(r.error, `pending.responses[${k}].error`) };
+            responses[k] = {
+                ok: r.ok, text: optString(r.text, `pending.responses[${k}].text`), error: optString(r.error, `pending.responses[${k}].error`),
+                receipt: optReceipt(r.receipt, `pending.responses[${k}].receipt`),
+            };
         }
         pending.responses = responses;
     }
@@ -198,7 +242,7 @@ function validatePending(v) {
         // unresumable. Empty outputs flow into the existing parse-degrade
         // path on resume instead of failing validation.
         pending.result = v.result.ok
-            ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output') }
+            ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') }
             : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
     }
     return pending;
@@ -277,8 +321,13 @@ export function validateV1CheckpointState(v, phase, maxRounds) {
         fail('v1 state.summaryMarkdown must be a string');
     if (typeof v.summaryStatus !== 'string')
         fail('v1 state.summaryStatus must be a string');
+    if (v.summaryReceipt !== undefined)
+        validateReceipt(v.summaryReceipt, 'v1 state.summaryReceipt');
     if (v.verification !== null && !isObj(v.verification))
         fail('v1 state.verification must be an object or null');
+    if (isObj(v.verification) && v.verification.receipt !== undefined) {
+        validateReceipt(v.verification.receipt, 'v1 state.verification.receipt');
+    }
     if (!Array.isArray(v.stages))
         fail('v1 state.stages must be an array');
     if (!Array.isArray(v.parseErrors))
@@ -304,6 +353,9 @@ export function validateV1CheckpointState(v, phase, maxRounds) {
             if (!isObj(x) || typeof x.participant !== 'string' || !x.participant || typeof x.ok !== 'boolean' ||
                 (x.text !== undefined && typeof x.text !== 'string') || (x.error !== undefined && typeof x.error !== 'string')) {
                 fail(`v1 state.rounds[${i}].responses[${j}] must be { participant: string, ok: boolean, text?: string, error?: string }`);
+            }
+            if (x.receipt !== undefined) {
+                validateReceipt(x.receipt, `v1 state.rounds[${i}].responses[${j}].receipt`);
             }
         }
     }
@@ -560,6 +612,26 @@ export function validateV2CheckpointState(v, phase) {
             typeof u.reserved !== 'number' || typeof u.settled !== 'number' || typeof u.ok !== 'boolean') {
             fail(`v2 state.usage[${i}] must be { cls: call class, provider: string, inputTokens/outputTokens/reserved/settled: number, ok: boolean }`);
         }
+        // S1 receipt fields: optional (old records), but present ones must be well-formed.
+        const uu = u;
+        if (uu.attemptId !== undefined && (typeof uu.attemptId !== 'string' || !uu.attemptId))
+            fail(`v2 state.usage[${i}].attemptId must be a non-empty string when present`);
+        if (uu.connectionRef !== undefined && typeof uu.connectionRef !== 'string')
+            fail(`v2 state.usage[${i}].connectionRef must be a string when present`);
+        if (uu.requestedModel !== undefined && (typeof uu.requestedModel !== 'string' || !uu.requestedModel))
+            fail(`v2 state.usage[${i}].requestedModel must be a non-empty string when present`);
+        if (uu.reportedModel !== undefined && !(uu.reportedModel === null || (typeof uu.reportedModel === 'string' && uu.reportedModel)))
+            fail(`v2 state.usage[${i}].reportedModel must be a non-empty string or null when present`);
+        for (const k of ['reportedInputTokens', 'reportedOutputTokens', 'reportedCachedTokens', 'reportedReasoningTokens']) {
+            if (uu[k] !== undefined && !validUsageNumber(uu[k]))
+                fail(`v2 state.usage[${i}].${k} must be a finite number >= 0 when present`);
+        }
+        if (uu.usageSource !== undefined && uu.usageSource !== 'reported' && uu.usageSource !== 'mixed' && uu.usageSource !== 'estimated' && uu.usageSource !== 'unknown')
+            fail(`v2 state.usage[${i}].usageSource must be reported|mixed|estimated|unknown when present`);
+        if (uu.gatewayVisibility !== undefined && uu.gatewayVisibility !== 'direct' && uu.gatewayVisibility !== 'gateway' && uu.gatewayVisibility !== 'unknown')
+            fail(`v2 state.usage[${i}].gatewayVisibility must be direct|gateway|unknown when present`);
+        if (uu.responseId !== undefined && typeof uu.responseId !== 'string')
+            fail(`v2 state.usage[${i}].responseId must be a string when present`);
     }
     validateRiskList(v.risks, 'v2 state.risks');
     validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');

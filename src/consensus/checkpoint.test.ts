@@ -523,3 +523,39 @@ describe('v2 断点校验（第 4 轮：评审 findings 回归）', () => {
     expect(() => validateCheckpoint(envelope('phase6', s))).toThrow(/duplicate direction_id/);
   });
 });
+
+describe('v2 usage 回执字段校验（S1 round-1 P2-3）', () => {
+  const usageEntry = (extra: Record<string, unknown>): Record<string, unknown> => ({
+    cls: 'phase1', provider: 'alice', inputTokens: 10, outputTokens: 20, reserved: 30, settled: 30, ok: true,
+    ...extra,
+  });
+  it('带完整回执字段的 usage 通过', () => {
+    const s = stateFor('phase1');
+    s.usage = [usageEntry({
+      attemptId: 'independent:alice:phase1:alice#1', connectionRef: 'magpie/codex',
+      requestedModel: 'codex/gpt-6.1-sol', reportedModel: 'gpt-6.1-sol',
+      reportedInputTokens: 11, reportedOutputTokens: 21, reportedCachedTokens: 3, reportedReasoningTokens: 5,
+      usageSource: 'reported', gatewayVisibility: 'gateway', responseId: 'resp-1',
+    })];
+    expect(() => validateCheckpoint(envelope('phase1', s))).not.toThrow();
+  });
+  it('旧记录（无回执字段）仍通过', () => {
+    const s = stateFor('phase1');
+    s.usage = [usageEntry({})];
+    expect(() => validateCheckpoint(envelope('phase1', s))).not.toThrow();
+  });
+  it('负数上报、非法 usageSource、非法 gatewayVisibility 均拒绝', () => {
+    for (const extra of [
+      { reportedInputTokens: -5 },
+      { reportedOutputTokens: Number.NaN },
+      { usageSource: 'guess' },
+      { gatewayVisibility: 'proxy' },
+      { reportedModel: '' },
+      { attemptId: '' },
+    ]) {
+      const s = stateFor('phase1');
+      s.usage = [usageEntry(extra)];
+      expect(() => validateCheckpoint(envelope('phase1', s))).toThrow();
+    }
+  });
+});

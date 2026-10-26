@@ -39,6 +39,9 @@ export class GeminiApiProvider {
         return this.client;
     }
     async chat(messages, systemPrompt, options) {
+        return (await this.chatWithReceipt(messages, systemPrompt, options)).text;
+    }
+    async chatWithReceipt(messages, systemPrompt, options) {
         const signal = currentSignal(options?.signal);
         throwIfAborted(signal);
         const client = this.getClient();
@@ -86,7 +89,25 @@ export class GeminiApiProvider {
         const text = result.response.text();
         if (!text.trim())
             throw new Error('Gemini returned empty response');
-        return text;
+        // S0 §5 receipt: the JS SDK response carries usageMetadata but no
+        // model field, so reportedModel stays null (receipt did not report
+        // one) — never backfilled with the requested name.
+        const usage = result.response.usageMetadata;
+        return {
+            text,
+            receipt: {
+                requestedModel: this.model,
+                reportedModel: null,
+                usage: {
+                    input: usage?.promptTokenCount,
+                    output: usage?.candidatesTokenCount,
+                    cached: usage?.cachedContentTokenCount,
+                    reasoning: usage?.thoughtsTokenCount,
+                    basis: usage ? 'reported' : 'unknown',
+                },
+                source: 'direct',
+            },
+        };
     }
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);

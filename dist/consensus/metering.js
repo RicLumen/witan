@@ -1,3 +1,4 @@
+import { callWithReceipt } from '../providers/types.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
@@ -183,9 +184,18 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
     const attempt = async () => {
         throwIfAborted(signal);
         const res = mctx.tokens.reserve(cls, inputTokens);
+        // Deterministic attempt identity within one MeteringCtx: same call
+        // identity + dispatch ordinal yields the same ID in this context.
+        // Across resume the sequence restarts (attemptSeq is not persisted),
+        // so a resumed re-dispatch ID is NOT evidence of the same attempt.
+        const seqKey = `${cls}:${providerId}:${what}`;
+        const seqMap = (mctx.attemptSeq ??= new Map());
+        const ordinal = (seqMap.get(seqKey) ?? 0) + 1;
+        seqMap.set(seqKey, ordinal);
         const usage = {
-            cls, provider: providerId, inputTokens, outputTokens: 0,
+            attemptId: `${seqKey}#${ordinal}`, cls, provider: providerId, inputTokens, outputTokens: 0,
             reserved: res.amount, settled: 0, ok: false,
+            ...(opts.connectionRef ? { connectionRef: opts.connectionRef } : {}),
         };
         mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
         try {
@@ -200,7 +210,7 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
             // loses — that race is inherent to prompt cancellation, and the
             // withRetry bypass above covers the synchronous case.
             let securityErr;
-            const attemptPromise = provider.chat(messages, undefined, {
+            const attemptPromise = callWithReceipt(provider, messages, undefined, {
                 signal,
                 // The phase ALWAYS travels with the docs (possibly empty), so a
                 // restricted provider binds every call's snapshot to participant ×
@@ -213,19 +223,69 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
                 securityErr = err; });
             let text;
             try {
-                text = await abortable(attemptPromise, signal);
+                const reply = await abortable(attemptPromise, signal);
+                text = reply.text;
+                // S0 §5: receipt fields land on the usage record. Reported
+                // usage wins for settlement; anything missing falls back to
+                // the estimate (never zero-filled, never fabricated).
+                const r = reply.receipt;
+                usage.requestedModel = r.requestedModel;
+                usage.reportedModel = r.reportedModel;
+                usage.gatewayVisibility = r.source;
+                if (typeof r.responseId === 'string' && r.responseId)
+                    usage.responseId = r.responseId;
+                // S1 round-1 P2-3: external usage numbers enter the budget only
+                // when finite and non-negative; an invalid side falls back to
+                // the estimate and is audited, never silently clipped or charged.
+                const valid = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+                const invalidSides = [];
+                const take = (side, value) => {
+                    if (value === undefined)
+                        return undefined;
+                    if (!valid(value)) {
+                        invalidSides.push(side);
+                        return undefined;
+                    }
+                    return value;
+                };
+                const repInput = r.usage.basis === 'reported' ? take('input', r.usage.input) : undefined;
+                const repOutput = r.usage.basis === 'reported' ? take('output', r.usage.output) : undefined;
+                const repCached = r.usage.basis === 'reported' ? take('cached', r.usage.cached) : undefined;
+                const repReasoning = r.usage.basis === 'reported' ? take('reasoning', r.usage.reasoning) : undefined;
+                if (repInput !== undefined)
+                    usage.reportedInputTokens = repInput;
+                if (repOutput !== undefined)
+                    usage.reportedOutputTokens = repOutput;
+                if (repCached !== undefined)
+                    usage.reportedCachedTokens = repCached;
+                if (repReasoning !== undefined)
+                    usage.reportedReasoningTokens = repReasoning;
+                if (invalidSides.length > 0) {
+                    mctx.audit.record('receipt_usage_invalid', { cls, provider: providerId, what, sides: invalidSides });
+                }
+                usage.outputTokens = repOutput ?? estimateTokens(text);
+                usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
+                    : repInput !== undefined || repOutput !== undefined ? 'mixed' : 'estimated';
             }
             catch (err) {
                 // abortable() throws synchronously when the signal is already
-                // aborted, before the observer's microtask ran. Yield one tick
+                // aborted, before the observer's microtask ran. Drain microtasks
                 // so an already-produced security failure is observed before
-                // deciding whether the abort or the security failure wins.
-                await Promise.resolve();
+                // deciding whether the abort or the security failure wins. Each
+                // async wrapper between the provider and this observer costs one
+                // microtask turn (currently two: the provider frame plus
+                // callWithReceipt); the bound covers several more layers. The
+                // drain is microtask-only on purpose: a still-pending provider
+                // must never block the abort path, and setTimeout-based drains
+                // hang under vi.useFakeTimers (two timeout tests regressed on
+                // a macrotask drain). After the bound, the abort wins, exactly
+                // as before for genuinely-pending providers.
+                for (let i = 0; i < 10 && !securityErr; i++)
+                    await Promise.resolve();
                 if (securityErr)
                     throw securityErr;
                 throw err;
             }
-            usage.outputTokens = estimateTokens(text);
             if (usage.outputTokens > OUTPUT_CAPS[cls]) {
                 mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
                 throw new Error(`output ~${usage.outputTokens} tokens exceeded class cap ${OUTPUT_CAPS[cls]}`);
@@ -235,12 +295,17 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
         }
         catch (err) {
             usage.note = `failed: ${(err.message ?? 'unknown').slice(0, 200)}`;
+            // A failure before any receipt leaves the source unknown; a
+            // failure after a receipt (e.g. output overrun) keeps it.
+            usage.usageSource ??= 'unknown';
+            usage.gatewayVisibility ??= 'unknown';
             throw err;
         }
         finally {
             // Unknown usage on an aborted in-flight request is charged at its reservation.
             // Known output (including an overrun) is accounted in full, never clipped.
-            usage.settled = signal.aborted ? res.amount : inputTokens + usage.outputTokens;
+            // Settlement prefers the receipt's reported input over the estimate.
+            usage.settled = signal.aborted ? res.amount : (usage.reportedInputTokens ?? inputTokens) + usage.outputTokens;
             mctx.tokens.settle(res, usage.settled);
             mctx.usage.push(usage);
             mctx.audit.record(usage.ok ? 'attempt_ok' : signal.aborted ? 'attempt_timeout' : 'attempt_failed', {

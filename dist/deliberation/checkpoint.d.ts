@@ -20,6 +20,7 @@ import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPac
 import type { RankedCandidate } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+import type { ProviderReceipt } from '../providers/types.js';
 /**
  * Resume refusal: the checkpoint is valid but the resume attempt must not
  * proceed (evidence re-verification failed, frozen call docs mismatched,
@@ -85,6 +86,8 @@ export interface PendingRoundResponse {
     ok: boolean;
     text?: string;
     error?: string;
+    /** The settled attempt's receipt, when recorded (S0 §5). */
+    receipt?: ProviderReceipt;
 }
 /**
  * Frozen call docs for one in-flight call (spec §6): the manifest +
@@ -114,6 +117,7 @@ export interface PendingStage {
     result?: {
         ok: true;
         output: string;
+        receipt?: ProviderReceipt;
     } | {
         ok: false;
         error: string;
@@ -136,6 +140,8 @@ export interface V1CheckpointState {
     summaryMarkdown: string;
     /** 'skipped' here means "stage not yet run" (pre-summarize checkpoints). */
     summaryStatus: StageStatus['status'];
+    /** The summarizer attempt's receipt, when recorded (S0 §5). */
+    summaryReceipt?: ProviderReceipt;
     /** null before the verify stage has run. */
     verification: VerificationResult | null;
     stages: StageStatus[];

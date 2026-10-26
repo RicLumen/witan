@@ -61,7 +61,7 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     expect(Object.keys(out).sort()).toEqual([
       ...baseKeys, 'action_items', 'calls_made', 'conclusion', 'confidence', 'dissent',
       'gaps_block_conclusion', 'information_gaps',
-      'parse_errors', 'participants', 'protocol', 'stages', 'topic', 'verification_status',
+      'parse_errors', 'participants', 'protocol', 'receipts', 'stages', 'topic', 'verification_status',
     ].sort());
     expect(out.runtime_metadata).toEqual(META);
     expect(out.conclusion).toBe('go');
@@ -402,10 +402,11 @@ describe('config → generation integration (acceptance §9)', () => {
     // Native-shape regression (§11, round-1 P2): the REAL v1 result
     // carries exactly the pre-slice field set — not just the MCP
     // projection — and projecting it neither mutates nor re-shapes it.
+    // S1 extends the set with summarizer + summaryReceipt (receipt ledger).
     expect(Object.keys(result).sort()).toEqual([
       'actionItems', 'callsMade', 'decision', 'degraded', 'finishedAt', 'gapsBlockConclusion',
       'informationGaps', 'parseErrors', 'participants', 'rounds', 'startedAt', 'stages',
-      'status', 'summaryMarkdown', 'summaryStatus', 'topic', 'verification',
+      'status', 'summarizer', 'summaryMarkdown', 'summaryReceipt', 'summaryStatus', 'topic', 'verification',
     ].sort());
     const beforeV1 = JSON.stringify(result);
     const projectedV1 = jobToResult({

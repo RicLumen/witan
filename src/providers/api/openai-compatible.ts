@@ -10,7 +10,7 @@
  * because it lacks model discovery.
  */
 import OpenAI from 'openai';
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply, ReceiptSource } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 
@@ -23,23 +23,53 @@ export class OpenAICompatibleProvider implements AIProvider {
   private readonly apiKey: string;
   private readonly baseURL?: string;
   private readonly effectiveReasoningEffort?: string;
+  /**
+   * Receipt provenance. Explicitly configured by the caller (S2 sets
+   * 'gateway' when the participant's connection routes through a
+   * gateway). Undeclared: 'direct' only for the SDK's default endpoint
+   * (no custom baseURL); a custom baseURL is 'unknown' — it may point
+   * at a vendor endpoint, a relay, or a gateway, and witan must not
+   * assert directness without a source declaration (S1 round-1 P1-2).
+   *
+   * The default is NOT snapshotted in the constructor: the SDK reads
+   * OPENAI_BASE_URL lazily at first client creation, so a
+   * construction-time snapshot could disagree with the endpoint the
+   * SDK actually uses (S1 round-3 P1). Instead the default is resolved
+   * in getClient(), at the same instant the SDK resolves its endpoint,
+   * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
+   * An explicit declaration always wins; if the source is somehow still
+   * unresolved when a receipt is built, it falls back to 'unknown',
+   * never 'direct'.
+   */
+  private receiptSource: ReceiptSource | undefined;
   private client: OpenAI | null = null;
 
-  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string }) {
+  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string; receiptSource?: ReceiptSource }) {
     this.name = opts.name;
     this.model = opts.model;
     this.apiKey = opts.apiKey ?? '';
     this.baseURL = opts.baseURL;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+    this.receiptSource = opts.receiptSource;
   }
 
   private getClient(): OpenAI {
     if (!this.apiKey) throw new Error(`API key missing for participant "${this.name}"`);
-    if (!this.client) this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL, maxRetries: 0 });
+    if (!this.client) {
+      if (this.receiptSource === undefined) {
+        const effectiveBaseURL = this.baseURL ?? process.env.OPENAI_BASE_URL;
+        this.receiptSource = effectiveBaseURL ? 'unknown' : 'direct';
+      }
+      this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL, maxRetries: 0 });
+    }
     return this.client;
   }
 
   async chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string> {
+    return (await this.chatWithReceipt(messages, systemPrompt, options)).text;
+  }
+
+  async chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply> {
     const signal = currentSignal(options?.signal);
     throwIfAborted(signal);
     const client = this.getClient();
@@ -82,7 +112,26 @@ export class OpenAICompatibleProvider implements AIProvider {
     }
     const text = result.choices[0]?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from OpenAI-compatible endpoint');
-    return text;
+    // S0 §5 receipt: reportedModel is the response's model field as
+    // received (null when absent — never backfilled with the request
+    // name); usage fields stay undefined when the endpoint omits them.
+    const usage = result.usage;
+    return {
+      text,
+      receipt: {
+        requestedModel: this.model,
+        reportedModel: typeof result.model === 'string' && result.model ? result.model : null,
+        usage: {
+          input: usage?.prompt_tokens,
+          output: usage?.completion_tokens,
+          cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+          reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+          basis: usage ? 'reported' : 'unknown',
+        },
+        responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
+        source: this.receiptSource ?? 'unknown',
+      },
+    };
   }
 
   async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {

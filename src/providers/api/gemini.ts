@@ -10,7 +10,7 @@
  *   compatible gateway if you need a custom endpoint.
  */
 import { GoogleGenerativeAI, type GenerationConfig } from '@google/generative-ai';
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 
@@ -55,6 +55,10 @@ export class GeminiApiProvider implements AIProvider {
   }
 
   async chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string> {
+    return (await this.chatWithReceipt(messages, systemPrompt, options)).text;
+  }
+
+  async chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply> {
     const signal = currentSignal(options?.signal);
     throwIfAborted(signal);
     const client = this.getClient();
@@ -100,7 +104,28 @@ export class GeminiApiProvider implements AIProvider {
     }
     const text = result.response.text();
     if (!text.trim()) throw new Error('Gemini returned empty response');
-    return text;
+    // S0 §5 receipt: the JS SDK response carries usageMetadata but no
+    // model field, so reportedModel stays null (receipt did not report
+    // one) — never backfilled with the requested name.
+    const usage = (result.response as { usageMetadata?: {
+      promptTokenCount?: number; candidatesTokenCount?: number;
+      cachedContentTokenCount?: number; thoughtsTokenCount?: number;
+    } }).usageMetadata;
+    return {
+      text,
+      receipt: {
+        requestedModel: this.model,
+        reportedModel: null,
+        usage: {
+          input: usage?.promptTokenCount,
+          output: usage?.candidatesTokenCount,
+          cached: usage?.cachedContentTokenCount,
+          reasoning: usage?.thoughtsTokenCount,
+          basis: usage ? 'reported' : 'unknown',
+        },
+        source: 'direct',
+      },
+    };
   }
 
   async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {

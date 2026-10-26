@@ -39,6 +39,15 @@ export interface AIProvider {
   /** One actual generation attempt; retries belong to the quota scheduler. */
   chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
 
+  /**
+   * Same attempt, with its receipt (S0 §5). Providers that can observe
+   * the upstream response implement it; others leave it undefined and
+   * callers use callWithReceipt, which synthesizes an honest
+   * unknown-basis receipt from chat(). Never implemented by re-calling
+   * chat() a second time: one attempt, one receipt.
+   */
+  chatWithReceipt?(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;
+
   /** Lightweight check. Must not consume meaningful quota. */
   checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus>;
   /** Release resources owned by this instance after its processes have exited. */
@@ -78,4 +87,74 @@ export interface QuotaHints {
   rpm?: number;
   /** Requests per day, if known. */
   rpd?: number;
+}
+
+/**
+ * Receipt usage (S0 unified API access spec §5): token counts as the
+ * receipt reports them. Fields are optional because a receipt may report
+ * only some of them; missing stays missing, never zero-filled.
+ * `basis` says how the numbers were obtained: 'reported' (upstream
+ * reported them), 'estimated' (witan estimated from text), 'unknown'.
+ */
+export interface ReceiptUsage {
+  input?: number;
+  output?: number;
+  cached?: number;
+  reasoning?: number;
+  basis: 'reported' | 'estimated' | 'unknown';
+}
+
+/**
+ * Where a receipt came from. 'direct' = the upstream answered witan
+ * directly; 'gateway' = the answer came through a gateway (e.g. magpie);
+ * 'unknown' = the transport exposes no receipt provenance.
+ */
+export type ReceiptSource = 'direct' | 'gateway' | 'unknown';
+
+/**
+ * One actual attempt's receipt (S0 §5). `reportedModel` is the model
+ * field as received: null means the receipt did not report one — it
+ * must NOT be backfilled with the requested name. Display may fall
+ * back to the requested name, but the fallback value must never be
+ * written back into this field. The receipt model is "as reported",
+ * never a proof of service identity.
+ */
+export interface ProviderReceipt {
+  requestedModel: string;
+  reportedModel: string | null;
+  usage: ReceiptUsage;
+  responseId?: string;
+  source: ReceiptSource;
+}
+
+/** A generation attempt's text plus its receipt. */
+export interface ProviderReply {
+  text: string;
+  receipt: ProviderReceipt;
+}
+
+/**
+ * One attempt with its receipt, for any provider. Providers with
+ * chatWithReceipt use it; the rest run chat() once and get an honest
+ * unknown-basis receipt (requested model known, reported model null,
+ * usage unknown). The fallback never re-issues the attempt and never
+ * fabricates reported values.
+ */
+export async function callWithReceipt(
+  provider: AIProvider,
+  messages: ChatMessage[],
+  systemPrompt?: string,
+  options?: ProviderCallOptions,
+): Promise<ProviderReply> {
+  if (provider.chatWithReceipt) return provider.chatWithReceipt(messages, systemPrompt, options);
+  const text = await provider.chat(messages, systemPrompt, options);
+  return {
+    text,
+    receipt: {
+      requestedModel: provider.model,
+      reportedModel: null,
+      usage: { basis: 'unknown' },
+      source: 'unknown',
+    },
+  };
 }

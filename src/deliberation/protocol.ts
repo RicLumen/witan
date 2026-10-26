@@ -62,6 +62,7 @@ import type { EvidenceCapability } from '../admission/evidence.js';
 import { isAdmissibleProvider } from '../admission/evidence.js';
 import { verifyCallDocs } from '../admission/manifest.js';
 import { SecurityFailure } from '../admission/security.js';
+import { callWithReceipt, type ProviderReceipt } from '../providers/types.js';
 
 export type { DeliberationResult };
 
@@ -212,6 +213,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   const rounds: RoundResult[] = restored ? [...restored.rounds] : [];
   let summaryMarkdown = restored?.summaryMarkdown ?? '';
   let summaryStatus: StageStatus['status'] = restored?.summaryStatus ?? 'skipped';
+  let summaryReceipt: ProviderReceipt | undefined = restored?.summaryReceipt;
   let verification: VerificationResult | null = restored?.verification ?? null;
   let degraded: { id: string; reason?: string; detail?: string }[] = restored ? [...restored.degraded] : [];
   let prevTexts: { participant: string; text: string }[] = [];
@@ -287,6 +289,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     status: 'blocked',
     stages: [{ stage: 'rounds', status: 'failed', detail }],
     participants: [],
+    summarizer: roles.summarizer,
     degraded,
     rounds: [],
     summaryMarkdown: '',
@@ -494,6 +497,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         rounds: rounds.map((r) => ({ ...r, responses: r.responses.map((x) => ({ ...x })) })),
         summaryMarkdown,
         summaryStatus,
+        summaryReceipt,
         verification: verification ? { ...verification, issues: [...verification.issues] } : null,
         stages: stages.map((s) => ({ ...s })),
         parseErrors: [...parseErrors],
@@ -556,7 +560,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       }
       syncCallDocs();
     }
-    const recordPending = (id: string, resp: { ok: boolean; text?: string; error?: string }): void => {
+    const recordPending = (id: string, resp: { ok: boolean; text?: string; error?: string; receipt?: ProviderReceipt }): void => {
       const cur = opts.pendingHolder?.current;
       if (cur && cur.phase === `round:${round}`) {
         cur.responses = { ...(cur.responses ?? {}), [id]: resp };
@@ -582,7 +586,10 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       // A pending-recorded call is restored, never re-issued (no charge).
       const pendingResp = roundPending?.responses?.[id];
       if (pendingResp) {
-        return { participant: id, ok: pendingResp.ok, text: pendingResp.text, error: pendingResp.error };
+        return {
+          participant: id, ok: pendingResp.ok, text: pendingResp.text, error: pendingResp.error,
+          ...(pendingResp.receipt ? { receipt: pendingResp.receipt } : {}),
+        };
       }
       // Build the request fresh from the allowlist (R02): topic + previous
       // round's OTHER participants' responses only. No history.
@@ -592,9 +599,17 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       const messages: ChatMessage[] = [{ role: 'user', content: roundPrompt }];
       const sysPrompt = participantPrompt(cfgOf(id)?.system_prompt);
       try {
-        const text = await call(id, () => provider.chat(messages, sysPrompt, chatOptions(id, 'deliberate')));
-        recordPending(id, { ok: true, text });
-        return { participant: id, ok: true, text };
+        // S1: the attempt goes through callWithReceipt so the settling
+        // attempt's receipt lands on the round record (v1 keeps one
+        // receipt per stage, not every scheduler re-dispatch).
+        let receipt: ProviderReceipt | undefined;
+        const text = await call(id, async () => {
+          const reply = await callWithReceipt(provider, messages, sysPrompt, chatOptions(id, 'deliberate'));
+          receipt = reply.receipt;
+          return reply.text;
+        });
+        recordPending(id, { ok: true, text, ...(receipt ? { receipt } : {}) });
+        return { participant: id, ok: true, text, ...(receipt ? { receipt } : {}) };
       } catch (err) {
         // Security failures are run-fatal, never a degraded participant:
         // rethrow so the run aborts instead of recording a failure.
@@ -654,6 +669,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     if (sumPending?.result) {
       if (sumPending.result.ok) {
         summaryMarkdown = sumPending.result.output;
+        summaryReceipt = sumPending.result.receipt;
         const parsed = parseSummary(extractJsonBlock(summaryMarkdown), parseErrors);
         summaryStatus = parsed.valid ? 'ok' : 'partial';
       } else {
@@ -667,12 +683,18 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       // summarize call with frozen docs verifies before dispatch.
       verifyResumeCallDocs(roster.summarizer.id, 'summarize', roster.summarizer.provider, sumPending?.callDocs?.[roster.summarizer.id]);
       try {
-        const summaryText = await call(roster.summarizer.id, () => roster.summarizer.provider.chat(
-          [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }],
-          SUMMARIZER_PROMPT,
-          chatOptions(roster.summarizer.id, 'summarize')
-        ));
-        setPending({ phase: 'summarize', result: { ok: true, output: summaryText } });
+        let receipt: ProviderReceipt | undefined;
+        const summaryText = await call(roster.summarizer.id, async () => {
+          const reply = await callWithReceipt(roster.summarizer.provider,
+            [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n以下是完整的辩论记录：\n\n${transcript}` }],
+            SUMMARIZER_PROMPT,
+            chatOptions(roster.summarizer.id, 'summarize')
+          );
+          receipt = reply.receipt;
+          return reply.text;
+        });
+        setPending({ phase: 'summarize', result: { ok: true, output: summaryText, ...(receipt ? { receipt } : {}) } });
+        summaryReceipt = receipt;
         summaryMarkdown = summaryText;
         const rawJson = extractJsonBlock(summaryText);
         const parsed = parseSummary(rawJson, parseErrors);
@@ -724,6 +746,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
           verifiedConclusion: parsed.correctedSummary || verPending.result.output,
           correctedSummary: parsed.correctedSummary,
           rawText: verPending.result.output,
+          ...(verPending.result.receipt ? { receipt: verPending.result.receipt } : {}),
         };
         stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
       } else {
@@ -741,12 +764,17 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       // Spec §6 resume gate (see the round gate above).
       verifyResumeCallDocs(roster.verifier.id, 'verify', roster.verifier.provider, verPending?.callDocs?.[roster.verifier.id]);
       try {
-        const verificationText = await call(roster.verifier.id, () => roster.verifier!.provider.chat(
-          [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }],
-          VERIFIER_PROMPT,
-          chatOptions(roster.verifier!.id, 'verify')
-        ));
-        setPending({ phase: 'verify', result: { ok: true, output: verificationText } });
+        let receipt: ProviderReceipt | undefined;
+        const verificationText = await call(roster.verifier.id, async () => {
+          const reply = await callWithReceipt(roster.verifier!.provider,
+            [{ role: 'user', content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n待核验的总结：\n${summaryMarkdown}` }],
+            VERIFIER_PROMPT,
+            chatOptions(roster.verifier!.id, 'verify')
+          );
+          receipt = reply.receipt;
+          return reply.text;
+        });
+        setPending({ phase: 'verify', result: { ok: true, output: verificationText, ...(receipt ? { receipt } : {}) } });
         const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
         verification = {
           status: parsed.status,
@@ -755,6 +783,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
           verifiedConclusion: parsed.correctedSummary || verificationText,
           correctedSummary: parsed.correctedSummary,
           rawText: verificationText,
+          ...(receipt ? { receipt } : {}),
         };
         stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
       } catch (err) {
@@ -790,27 +819,34 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   setPending(undefined);
   let decisionText: string | undefined;
   let decisionError: string | undefined;
+  let decisionReceipt: ProviderReceipt | undefined;
   if (decPending?.result) {
-    if (decPending.result.ok) decisionText = decPending.result.output;
-    else decisionError = decPending.result.error;
+    if (decPending.result.ok) {
+      decisionText = decPending.result.output;
+      decisionReceipt = decPending.result.receipt;
+    } else decisionError = decPending.result.error;
   } else {
     // Spec §6 resume gate (see the round gate above).
     verifyResumeCallDocs(roster.decider.id, 'decide', roster.decider.provider, decPending?.callDocs?.[roster.decider.id]);
     try {
-      decisionText = await call(roster.decider.id, () => roster.decider.provider.chat(
-        [{
-          role: 'user',
-          content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n总结（解析状态：${summaryStatus}）：\n${summaryMarkdown}\n\n核验状态：${verification?.status}\n核验结果（必须逐条处理 issues，修正总结不能替代问题清单）：\n${JSON.stringify({ verification: {
-            status: verification?.status,
-            issues: verification?.issues ?? [],
-            corrected_summary: verification?.correctedSummary ?? '',
-            raw_text: verification?.rawText ?? '',
-          } }, null, 2)}`,
-        }],
-        DECIDER_PROMPT,
-        chatOptions(roster.decider.id, 'decide')
-      ));
-      setPending({ phase: 'decide', result: { ok: true, output: decisionText } });
+      decisionText = await call(roster.decider.id, async () => {
+        const reply = await callWithReceipt(roster.decider.provider,
+          [{
+            role: 'user',
+            content: `研讨话题：${effectiveTopic}\n\n辩论记录：\n${transcript}\n\n总结（解析状态：${summaryStatus}）：\n${summaryMarkdown}\n\n核验状态：${verification?.status}\n核验结果（必须逐条处理 issues，修正总结不能替代问题清单）：\n${JSON.stringify({ verification: {
+              status: verification?.status,
+              issues: verification?.issues ?? [],
+              corrected_summary: verification?.correctedSummary ?? '',
+              raw_text: verification?.rawText ?? '',
+            } }, null, 2)}`,
+          }],
+          DECIDER_PROMPT,
+          chatOptions(roster.decider.id, 'decide')
+        );
+        decisionReceipt = reply.receipt;
+        return reply.text;
+      });
+      setPending({ phase: 'decide', result: { ok: true, output: decisionText, ...(decisionReceipt ? { receipt: decisionReceipt } : {}) } });
     } catch (err) {
       if (signal?.aborted) throw err;
       if (err instanceof SecurityFailure) throw err;
@@ -828,6 +864,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       dissent: parsed.dissent,
       approvedActions: parsed.approvedActions,
       rawText: decisionText,
+      ...(decisionReceipt ? { receipt: decisionReceipt } : {}),
     };
     informationGaps = parsed.informationGaps;
     gapsBlockConclusion = parsed.gapsBlockConclusion;
@@ -863,10 +900,12 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     status: failedStages.length > 0 || partialStages.length > 0 || parseErrors.length > 0 || gapsBlockConclusion ? 'partial' : 'completed',
     stages,
     participants: roster.deliberators.map((d) => d.id),
+    summarizer: roster.summarizer.id,
     degraded,
     rounds,
     summaryMarkdown,
     summaryStatus,
+    summaryReceipt,
     verification,
     decision,
     // R07: ONLY decider-approved actions. Never the summarizer draft.

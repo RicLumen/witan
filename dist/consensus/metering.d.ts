@@ -116,20 +116,56 @@ export declare class CallBudget {
      */
     restore(counts: Record<string, number>): void;
 }
-/** 每次实际尝试的 usage 记录（R-01 可观测）。 */
+/** 每次实际尝试的 usage 记录（R-01 可观测；S0 §5 回执字段）。 */
 export interface AttemptUsage {
+    /**
+     * 本次尝试的标识。Deterministic within one MeteringCtx:
+     * `${cls}:${provider}:${what}#${ordinal}`, where ordinal counts
+     * dispatches of that call identity in this context. It is NOT stable
+     * across resume: attemptSeq lives only in memory, and the stage
+     * boundary ledger does not carry current-phase usage, so a
+     * re-dispatched call after resume restarts numbering. That cannot
+     * collide with a persisted record of the same call (the original
+     * record was never in the boundary ledger), but IDs must not be
+     * treated as globally stable across runs. Restored calls keep their
+     * checkpoint-recorded IDs.
+     */
+    attemptId: string;
     cls: CallClass;
     provider: string;
+    /** 连接引用（S2 接线前可能缺失；缺失不等于无连接）。 */
+    connectionRef?: string;
     inputTokens: number;
     outputTokens: number;
     /** 预留的上界（input + outputCap）。 */
     reserved: number;
-    /** 实际结算（估算）。 */
+    /** 实际结算（回执用量优先，缺失时为估算）。 */
     settled: number;
     ok: boolean;
     /** 超时后迟到到达（不改变结果，只审计）。 */
     late?: boolean;
     note?: string;
+    /** witan 请求时写的模型名。 */
+    requestedModel?: string;
+    /** 回执里报的模型名；null 表示回执未报（不得回填请求名）。 */
+    reportedModel?: string | null;
+    /** 回执上报的输入 / 输出 token（仅对应分项有效上报时有值）。 */
+    reportedInputTokens?: number;
+    reportedOutputTokens?: number;
+    /** 回执上报的缓存 / 推理 token（仅有效上报时有值）。 */
+    reportedCachedTokens?: number;
+    reportedReasoningTokens?: number;
+    /** 回执的响应标识（仅回执提供时有值）。 */
+    responseId?: string;
+    /**
+     * usage 来源：reported（结算的输入与输出分项均来自回执）/
+     * mixed（仅一侧来自回执，另一侧为估算）/ estimated（两侧均为估算）/
+     * unknown（失败且无回执）。单一标签不掩盖混合口径：各分项是否
+     * 上报以 reported* 字段的有无为准。
+     */
+    usageSource?: 'reported' | 'mixed' | 'estimated' | 'unknown';
+    /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
+    gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
 }
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
 export interface MeteringCtx {
@@ -139,6 +175,11 @@ export interface MeteringCtx {
     audit: AuditLedger;
     parseErrors: string[];
     quotaOf?: (providerId: string) => QuotaConfig | undefined;
+    /**
+     * Per-call-identity dispatch counters, backing deterministic attemptIds.
+     * Lazily initialized by meteredCall; callers never set it.
+     */
+    attemptSeq?: Map<string, number>;
 }
 /**
  * 可观测调用适配层（R-01）：逻辑计数 + token 两层预留 + usage 记录 +
@@ -153,6 +194,7 @@ export declare function meteredCall(mctx: MeteringCtx, cls: CallClass, providerI
         content: string;
     }[];
     phase?: string;
+    connectionRef?: string;
     onCallSnapshot?: (snap: {
         snapshot: import('../admission/manifest.js').CallSnapshot;
         manifest: import('../admission/manifest.js').DocumentManifest;

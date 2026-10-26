@@ -39,6 +39,7 @@ import {
 } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+import type { ProviderReceipt } from '../providers/types.js';
 
 /**
  * Resume refusal: the checkpoint is valid but the resume attempt must not
@@ -105,6 +106,8 @@ export interface PendingRoundResponse {
   ok: boolean;
   text?: string;
   error?: string;
+  /** The settled attempt's receipt, when recorded (S0 §5). */
+  receipt?: ProviderReceipt;
 }
 
 /**
@@ -130,7 +133,7 @@ export interface PendingStage {
   /** Per-receiver anonymized views, computed once at round start; re-issues reuse them verbatim. */
   views?: Record<string, { name: string; text: string }[]>;
   /** Settled single-call-stage result; absent = not executed. */
-  result?: { ok: true; output: string } | { ok: false; error: string };
+  result?: { ok: true; output: string; receipt?: ProviderReceipt } | { ok: false; error: string };
   /**
    * v2 phase 2 only: per-voter anonymized label mapping (voter →
    * label → proposal_id), frozen once at phase start. Ballot
@@ -150,6 +153,8 @@ export interface V1CheckpointState {
   summaryMarkdown: string;
   /** 'skipped' here means "stage not yet run" (pre-summarize checkpoints). */
   summaryStatus: StageStatus['status'];
+  /** The summarizer attempt's receipt, when recorded (S0 §5). */
+  summaryReceipt?: ProviderReceipt;
   /** null before the verify stage has run. */
   verification: VerificationResult | null;
   stages: StageStatus[];
@@ -405,6 +410,44 @@ function reqInt(v: unknown, field: string, min: number): number {
   return v;
 }
 
+function validUsageNumber(v: unknown): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && (v as number) >= 0;
+}
+
+/**
+ * Receipt shape validation (S1 round-1 P1-1/P2-3): a present receipt must
+ * be well-formed — requested model, reported model-or-null, usage with a
+ * known basis and finite non-negative numbers, known source. Absent
+ * receipts stay absent (old records); malformed ones fail closed rather
+ * than flowing into receiptUsageLabel() or the budget.
+ */
+function validateReceipt(v: unknown, field: string): ProviderReceipt {
+  if (!isObj(v)) fail(`${field} must be an object`);
+  const o = v as Record<string, unknown>;
+  if (typeof o.requestedModel !== 'string' || !o.requestedModel) fail(`${field}.requestedModel must be a non-empty string`);
+  if (!(o.reportedModel === null || (typeof o.reportedModel === 'string' && o.reportedModel))) {
+    fail(`${field}.reportedModel must be a non-empty string or null`);
+  }
+  if (!isObj(o.usage)) fail(`${field}.usage must be an object`);
+  const u = o.usage as Record<string, unknown>;
+  if (u.basis !== 'reported' && u.basis !== 'estimated' && u.basis !== 'unknown') {
+    fail(`${field}.usage.basis must be reported|estimated|unknown`);
+  }
+  for (const k of ['input', 'output', 'cached', 'reasoning']) {
+    if (u[k] !== undefined && !validUsageNumber(u[k])) fail(`${field}.usage.${k} must be a finite number >= 0 when present`);
+  }
+  if (o.responseId !== undefined && typeof o.responseId !== 'string') fail(`${field}.responseId must be a string when present`);
+  if (o.source !== 'direct' && o.source !== 'gateway' && o.source !== 'unknown') {
+    fail(`${field}.source must be direct|gateway|unknown`);
+  }
+  return v as unknown as ProviderReceipt;
+}
+
+function optReceipt(v: unknown, field: string): ProviderReceipt | undefined {
+  if (v === undefined) return undefined;
+  return validateReceipt(v, field);
+}
+
 function validatePending(v: unknown): PendingStage {
   if (!isObj(v)) fail('pending must be an object');
   const phase = reqString(v.phase, 'pending.phase');
@@ -414,7 +457,10 @@ function validatePending(v: unknown): PendingStage {
     const responses: Record<string, PendingRoundResponse> = {};
     for (const [k, r] of Object.entries(v.responses)) {
       if (!isObj(r) || typeof r.ok !== 'boolean') fail(`pending.responses[${k}].ok must be a boolean`);
-      responses[k] = { ok: r.ok, text: optString(r.text, `pending.responses[${k}].text`), error: optString(r.error, `pending.responses[${k}].error`) };
+      responses[k] = {
+        ok: r.ok, text: optString(r.text, `pending.responses[${k}].text`), error: optString(r.error, `pending.responses[${k}].error`),
+        receipt: optReceipt(r.receipt, `pending.responses[${k}].receipt`),
+      };
     }
     pending.responses = responses;
   }
@@ -468,7 +514,7 @@ function validatePending(v: unknown): PendingStage {
     // unresumable. Empty outputs flow into the existing parse-degrade
     // path on resume instead of failing validation.
     pending.result = v.result.ok
-      ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output') }
+      ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') }
       : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
   }
   return pending;
@@ -533,7 +579,11 @@ export function validateV1CheckpointState(v: unknown, phase: string, maxRounds: 
   if (!Array.isArray(v.rounds)) fail('v1 state.rounds must be an array');
   if (typeof v.summaryMarkdown !== 'string') fail('v1 state.summaryMarkdown must be a string');
   if (typeof v.summaryStatus !== 'string') fail('v1 state.summaryStatus must be a string');
+  if (v.summaryReceipt !== undefined) validateReceipt(v.summaryReceipt, 'v1 state.summaryReceipt');
   if (v.verification !== null && !isObj(v.verification)) fail('v1 state.verification must be an object or null');
+  if (isObj(v.verification) && (v.verification as Record<string, unknown>).receipt !== undefined) {
+    validateReceipt((v.verification as Record<string, unknown>).receipt, 'v1 state.verification.receipt');
+  }
   if (!Array.isArray(v.stages)) fail('v1 state.stages must be an array');
   if (!Array.isArray(v.parseErrors)) fail('v1 state.parseErrors must be an array');
   if (!Array.isArray(v.degraded)) fail('v1 state.degraded must be an array');
@@ -555,6 +605,9 @@ export function validateV1CheckpointState(v: unknown, phase: string, maxRounds: 
       if (!isObj(x) || typeof x.participant !== 'string' || !x.participant || typeof x.ok !== 'boolean' ||
           (x.text !== undefined && typeof x.text !== 'string') || (x.error !== undefined && typeof x.error !== 'string')) {
         fail(`v1 state.rounds[${i}].responses[${j}] must be { participant: string, ok: boolean, text?: string, error?: string }`);
+      }
+      if ((x as Record<string, unknown>).receipt !== undefined) {
+        validateReceipt((x as Record<string, unknown>).receipt, `v1 state.rounds[${i}].responses[${j}].receipt`);
       }
     }
   }
@@ -781,6 +834,18 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
         typeof u.reserved !== 'number' || typeof u.settled !== 'number' || typeof u.ok !== 'boolean') {
       fail(`v2 state.usage[${i}] must be { cls: call class, provider: string, inputTokens/outputTokens/reserved/settled: number, ok: boolean }`);
     }
+    // S1 receipt fields: optional (old records), but present ones must be well-formed.
+    const uu = u as Record<string, unknown>;
+    if (uu.attemptId !== undefined && (typeof uu.attemptId !== 'string' || !uu.attemptId)) fail(`v2 state.usage[${i}].attemptId must be a non-empty string when present`);
+    if (uu.connectionRef !== undefined && typeof uu.connectionRef !== 'string') fail(`v2 state.usage[${i}].connectionRef must be a string when present`);
+    if (uu.requestedModel !== undefined && (typeof uu.requestedModel !== 'string' || !uu.requestedModel)) fail(`v2 state.usage[${i}].requestedModel must be a non-empty string when present`);
+    if (uu.reportedModel !== undefined && !(uu.reportedModel === null || (typeof uu.reportedModel === 'string' && uu.reportedModel))) fail(`v2 state.usage[${i}].reportedModel must be a non-empty string or null when present`);
+    for (const k of ['reportedInputTokens', 'reportedOutputTokens', 'reportedCachedTokens', 'reportedReasoningTokens']) {
+      if (uu[k] !== undefined && !validUsageNumber(uu[k])) fail(`v2 state.usage[${i}].${k} must be a finite number >= 0 when present`);
+    }
+    if (uu.usageSource !== undefined && uu.usageSource !== 'reported' && uu.usageSource !== 'mixed' && uu.usageSource !== 'estimated' && uu.usageSource !== 'unknown') fail(`v2 state.usage[${i}].usageSource must be reported|mixed|estimated|unknown when present`);
+    if (uu.gatewayVisibility !== undefined && uu.gatewayVisibility !== 'direct' && uu.gatewayVisibility !== 'gateway' && uu.gatewayVisibility !== 'unknown') fail(`v2 state.usage[${i}].gatewayVisibility must be direct|gateway|unknown when present`);
+    if (uu.responseId !== undefined && typeof uu.responseId !== 'string') fail(`v2 state.usage[${i}].responseId must be a string when present`);
   }
   validateRiskList(v.risks, 'v2 state.risks');
   validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');
