@@ -28,6 +28,10 @@ export class OpenAICompatibleProvider {
      * (no custom baseURL); a custom baseURL is 'unknown' — it may point
      * at a vendor endpoint, a relay, or a gateway, and witan must not
      * assert directness without a source declaration (S1 round-1 P1-2).
+     * The effective endpoint includes the SDK's environment fallback:
+     * when baseURL is unset the SDK reads OPENAI_BASE_URL, so an env-set
+     * endpoint is likewise 'unknown' unless explicitly declared
+     * (S1 round-2 P1).
      */
     receiptSource;
     client = null;
@@ -37,7 +41,8 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-        this.receiptSource = opts.receiptSource ?? (opts.baseURL ? 'unknown' : 'direct');
+        const effectiveBaseURL = opts.baseURL ?? process.env.OPENAI_BASE_URL;
+        this.receiptSource = opts.receiptSource ?? (effectiveBaseURL ? 'unknown' : 'direct');
     }
     getClient() {
         if (!this.apiKey)

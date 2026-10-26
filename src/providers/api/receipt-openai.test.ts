@@ -77,3 +77,23 @@ it('receiptSource 默认规则：未声明 + 默认端点 → direct', async () 
   const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
   expect(reply.receipt.source).toBe('direct');
 });
+it('receiptSource 默认规则：OPENAI_BASE_URL 环境变量端点 → unknown，且请求确实发往该端点（S1 round-2 P1）', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  process.env.OPENAI_BASE_URL = 'https://gateway.example/v1';
+  try {
+    let seenUrl = '';
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
+      seenUrl = String(url);
+      return new Response(JSON.stringify({ id: 'r', model: 'm', choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1, completion_tokens: 2 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const p = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm' });
+    const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+    expect(seenUrl).toContain('gateway.example');
+    expect(reply.receipt.source).toBe('unknown');
+    const explicit = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm', receiptSource: 'direct' });
+    const reply2 = await explicit.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+    expect(reply2.receipt.source).toBe('direct');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
+});

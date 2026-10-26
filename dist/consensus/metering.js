@@ -184,8 +184,10 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
     const attempt = async () => {
         throwIfAborted(signal);
         const res = mctx.tokens.reserve(cls, inputTokens);
-        // Deterministic attempt identity: same call identity + dispatch
-        // ordinal yields the same ID in golden and resumed runs.
+        // Deterministic attempt identity within one MeteringCtx: same call
+        // identity + dispatch ordinal yields the same ID in this context.
+        // Across resume the sequence restarts (attemptSeq is not persisted),
+        // so a resumed re-dispatch ID is NOT evidence of the same attempt.
         const seqKey = `${cls}:${providerId}:${what}`;
         const seqMap = (mctx.attemptSeq ??= new Map());
         const ordinal = (seqMap.get(seqKey) ?? 0) + 1;

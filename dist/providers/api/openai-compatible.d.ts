@@ -15,6 +15,10 @@ export declare class OpenAICompatibleProvider implements AIProvider {
      * (no custom baseURL); a custom baseURL is 'unknown' — it may point
      * at a vendor endpoint, a relay, or a gateway, and witan must not
      * assert directness without a source declaration (S1 round-1 P1-2).
+     * The effective endpoint includes the SDK's environment fallback:
+     * when baseURL is unset the SDK reads OPENAI_BASE_URL, so an env-set
+     * endpoint is likewise 'unknown' unless explicitly declared
+     * (S1 round-2 P1).
      */
     private readonly receiptSource;
     private client;
