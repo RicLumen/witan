@@ -8,6 +8,51 @@
  * - `result.actionItems` is ONLY the decider's approved list. Never the draft.
  * - Parse failures are explicit states, never silent defaults.
  */
+export function receiptUsageLabel(receipt) {
+    if (receipt.usage.basis === 'reported')
+        return receipt.source === 'gateway' ? '网关报告' : '回执报告';
+    return receipt.usage.basis === 'estimated' ? '估算' : '未知';
+}
+/**
+ * One-line human rendering of a receipt, or null when absent.
+ * Mismatch = reported model differs from requested (both present).
+ * Missing usage numbers render as 未知, never zero.
+ */
+export function formatReceipt(label, receipt) {
+    if (!receipt)
+        return null;
+    const reported = receipt.reportedModel ?? '回执未报';
+    const mismatch = receipt.reportedModel !== null && receipt.reportedModel !== receipt.requestedModel ? '（不一致）' : '';
+    const u = receipt.usage;
+    const usageText = u.basis === 'unknown' ? '用量未知' : `输入 ${u.input ?? '未知'} / 输出 ${u.output ?? '未知'}（${receiptUsageLabel(receipt)}）`;
+    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；${usageText}`;
+}
+/** Structured receipt ledger for a v1 result (MCP projection input). */
+export function collectV1Receipts(result) {
+    const entries = [];
+    const push = (stage, participant, receipt) => {
+        if (!receipt)
+            return;
+        entries.push({
+            stage,
+            participant,
+            requestedModel: receipt.requestedModel,
+            reportedModel: receipt.reportedModel,
+            mismatch: receipt.reportedModel !== null && receipt.reportedModel !== receipt.requestedModel,
+            usage: receipt.usage,
+            usageLabel: receiptUsageLabel(receipt),
+            source: receipt.source,
+        });
+    };
+    for (const round of result.rounds) {
+        for (const r of round.responses)
+            push(`round:${round.round}`, r.participant, r.receipt);
+    }
+    push('summarize', result.summarizer ?? 'summarizer', result.summaryReceipt);
+    push('verify', result.verification.verifier, result.verification.receipt);
+    push('decide', result.decision.decidedBy, result.decision.receipt);
+    return entries;
+}
 /** Extract the first ```json fenced block; null when absent. */
 export function extractJsonBlock(text) {
     const match = text.match(/```json\s*([\s\S]*?)```/);

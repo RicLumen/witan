@@ -17,6 +17,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deliberate } from '../deliberation/protocol.js';
+import { collectV1Receipts } from '../deliberation/output.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
@@ -843,6 +844,9 @@ export function jobToResult(job, persistence) {
         calls_made: r.callsMade,
         parse_errors: r.parseErrors,
         verification_status: r.verification.status,
+        // S1 receipt ledger: per-attempt requested/reported models, mismatch
+        // flags, usage + provenance labels (unknown never rendered as zero).
+        receipts: collectV1Receipts(r),
         // 缺口字段（切片 1 加入 DeliberationResult 后，此处曾漏透传；
         // MCP 默认走 v1，漏了它 host 就无法闭环）。
         information_gaps: r.informationGaps,

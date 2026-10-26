@@ -8,6 +8,7 @@
  * - `result.actionItems` is ONLY the decider's approved list. Never the draft.
  * - Parse failures are explicit states, never silent defaults.
  */
+import type { ProviderReceipt } from '../providers/types.js';
 export type StageState = 'ok' | 'partial' | 'skipped' | 'failed' | 'unknown';
 export interface ActionItem {
     id: string;
@@ -37,6 +38,8 @@ export interface DecisionRecord {
     approvedActions: ActionItem[];
     /** Raw decider text, kept for audit. */
     rawText: string;
+    /** The decider attempt's receipt, when recorded (S0 §5). */
+    receipt?: ProviderReceipt;
 }
 export interface VerificationResult {
     status: 'passed' | 'failed' | 'skipped' | 'unknown';
@@ -45,12 +48,16 @@ export interface VerificationResult {
     verifiedConclusion: string;
     correctedSummary?: string;
     rawText: string;
+    /** The verifier attempt's receipt, when recorded (S0 §5). */
+    receipt?: ProviderReceipt;
 }
 export interface RoundResponse {
     participant: string;
     ok: boolean;
     text?: string;
     error?: string;
+    /** The attempt's receipt, when recorded (S0 §5). */
+    receipt?: ProviderReceipt;
 }
 export interface RoundResult {
     round: number;
@@ -68,6 +75,8 @@ export interface DeliberationResult {
     status: 'completed' | 'partial' | 'blocked';
     stages: StageStatus[];
     participants: string[];
+    /** The roster's summarizer id (receipt attribution for the summarize stage). */
+    summarizer?: string;
     degraded: {
         id: string;
         reason?: string;
@@ -76,6 +85,8 @@ export interface DeliberationResult {
     rounds: RoundResult[];
     summaryMarkdown: string;
     summaryStatus: StageState;
+    /** The summarizer attempt's receipt, when recorded (S0 §5). */
+    summaryReceipt?: ProviderReceipt;
     verification: VerificationResult;
     decision: DecisionRecord;
     /** ONLY the decider-approved actions. Empty when none approved or parse failed. */
@@ -90,6 +101,27 @@ export interface DeliberationResult {
     startedAt: string;
     finishedAt: string;
 }
+/** Usage provenance label for display (S0 §5). Unknown is never rendered as zero. */
+export type ReceiptUsageLabel = '网关报告' | '回执报告' | '估算' | '未知';
+export declare function receiptUsageLabel(receipt: ProviderReceipt): ReceiptUsageLabel;
+/**
+ * One-line human rendering of a receipt, or null when absent.
+ * Mismatch = reported model differs from requested (both present).
+ * Missing usage numbers render as 未知, never zero.
+ */
+export declare function formatReceipt(label: string, receipt?: ProviderReceipt): string | null;
+export interface V1ReceiptEntry {
+    stage: string;
+    participant: string;
+    requestedModel: string;
+    reportedModel: string | null;
+    mismatch: boolean;
+    usage: ProviderReceipt['usage'];
+    usageLabel: ReceiptUsageLabel;
+    source: ProviderReceipt['source'];
+}
+/** Structured receipt ledger for a v1 result (MCP projection input). */
+export declare function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[];
 /** Extract the first ```json fenced block; null when absent. */
 export declare function extractJsonBlock(text: string): unknown | null;
 /**

@@ -39,6 +39,7 @@ import {
 } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+import type { ProviderReceipt } from '../providers/types.js';
 
 /**
  * Resume refusal: the checkpoint is valid but the resume attempt must not
@@ -105,6 +106,8 @@ export interface PendingRoundResponse {
   ok: boolean;
   text?: string;
   error?: string;
+  /** The settled attempt's receipt, when recorded (S0 §5). */
+  receipt?: ProviderReceipt;
 }
 
 /**
@@ -130,7 +133,7 @@ export interface PendingStage {
   /** Per-receiver anonymized views, computed once at round start; re-issues reuse them verbatim. */
   views?: Record<string, { name: string; text: string }[]>;
   /** Settled single-call-stage result; absent = not executed. */
-  result?: { ok: true; output: string } | { ok: false; error: string };
+  result?: { ok: true; output: string; receipt?: ProviderReceipt } | { ok: false; error: string };
   /**
    * v2 phase 2 only: per-voter anonymized label mapping (voter →
    * label → proposal_id), frozen once at phase start. Ballot
@@ -150,6 +153,8 @@ export interface V1CheckpointState {
   summaryMarkdown: string;
   /** 'skipped' here means "stage not yet run" (pre-summarize checkpoints). */
   summaryStatus: StageStatus['status'];
+  /** The summarizer attempt's receipt, when recorded (S0 §5). */
+  summaryReceipt?: ProviderReceipt;
   /** null before the verify stage has run. */
   verification: VerificationResult | null;
   stages: StageStatus[];

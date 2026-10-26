@@ -8,6 +8,7 @@ import { join, dirname } from 'node:path';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
+import { formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic } from './models/catalog.js';
 import { stringify } from 'yaml';
 import { version } from './version.js';
@@ -127,6 +128,28 @@ program
                 console.log(`  ! ${e}`);
         }
         console.log(`\nModel calls made: ${result.callsMade}`);
+        const receiptLines = [];
+        for (const round of result.rounds) {
+            for (const r of round.responses) {
+                const line = formatReceipt(`round ${round.round} ${r.participant}`, r.receipt);
+                if (line)
+                    receiptLines.push(line);
+            }
+        }
+        for (const [label, receipt] of [
+            ['summarize', result.summaryReceipt],
+            ['verify', result.verification.receipt],
+            ['decide', result.decision.receipt],
+        ]) {
+            const line = formatReceipt(label, receipt);
+            if (line)
+                receiptLines.push(line);
+        }
+        if (receiptLines.length > 0) {
+            console.log('\nReceipts (requested / reported; mismatch flagged, unknown never zero):');
+            for (const line of receiptLines)
+                console.log(`  ${line}`);
+        }
         if (opts.output) {
             writeFileSync(opts.output, JSON.stringify(result, null, 2));
             console.log(`\nJSON saved to ${opts.output}`);
