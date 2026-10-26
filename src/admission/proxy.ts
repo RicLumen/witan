@@ -80,6 +80,12 @@ export async function startAuthProxy(options: AuthProxyOptions): Promise<AuthPro
       if (value === undefined || HOP_HEADERS.has(key.toLowerCase())) continue;
       headers[key] = value;
     }
+    // Never forward the downstream Host header: the sandboxed CLI talks to
+    // the proxy's loopback address, and real backends behind Host-validating
+    // front doors (e.g. CloudFront) reject a foreign Host with a TLS alert
+    // or HTTP 403. The local stub masked this because it ignores Host.
+    // Deleting it lets node set Host from the target hostname instead.
+    delete headers.host;
     headers.authorization = `Bearer ${options.apiKey}`;
     headers['x-api-key'] = options.apiKey;
     const upstream = requestFn(
