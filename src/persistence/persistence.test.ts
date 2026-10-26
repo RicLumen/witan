@@ -131,6 +131,7 @@ describe('snapshot stores: version gates and corruption', () => {
       schema_version: 1,
       day_counts: { 'participant:a': { day: '2026-10-22', count: 3 } },
       limits: { 'participant:a': { rpd: 5 } },
+      pools: {},
       last_call_at: { 'participant:a': 123 },
       cooldown_until: {},
     };

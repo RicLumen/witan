@@ -43,6 +43,9 @@ export interface SubscriptionQuota {
   max_concurrency?: number;
 }
 
+/** Subscription-pool state learned per ledger key (S4): quota minus scheduling hints. */
+export type PoolObservation = Omit<SubscriptionQuota, 'rpm' | 'rpd'>;
+
 export interface ParticipantConfig {
   /** Transport: 'codex-cli' | 'claude-code' | 'gemini-cli' | 'openai-compatible' | 'anthropic-api' | 'gemini-api' | 'mock' */
   transport: string;

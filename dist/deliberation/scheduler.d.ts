@@ -1,6 +1,7 @@
 import { type RetryOptions } from '../utils/retry.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import { type QuotaSnapshot } from '../persistence/stores.js';
+import type { PoolObservation, SubscriptionQuota } from '../config/types.js';
 /** Durable quota backing (spec: docs/architecture/persistence.md). */
 export interface QuotaPersistence {
     load(): QuotaSnapshot | undefined;
@@ -12,9 +13,7 @@ export interface QuotaLedgerOptions {
     /** Clock injection for tests (midnight-crossing cases). Defaults to real time. */
     now?: () => Date;
 }
-export interface QuotaConfig {
-    rpm?: number;
-    rpd?: number;
+export interface QuotaConfig extends SubscriptionQuota {
     /** Explicit shared account group, independent of participant IDs. */
     group?: string;
 }
@@ -27,6 +26,8 @@ export declare class QuotaLedger {
     private queues;
     private cooldownUntil;
     private limits;
+    /** Subscription-pool state learned per ledger key (S4). */
+    private pools;
     private writesDisabled;
     private readonly persistence?;
     private readonly health?;
@@ -45,6 +46,8 @@ export declare class QuotaLedger {
      * accounting continues; only the disk write is suppressed.
      */
     disableWrites(): void;
+    /** Current pool observation for a ledger key, if any (copy; S4 output reads this). */
+    poolObservation(key: string): PoolObservation | undefined;
     cooldown(key: string, ms: number): void;
     acquire(key: string, quota: QuotaConfig | undefined, signal?: AbortSignal | undefined, dispatch?: () => void): Promise<void>;
 }

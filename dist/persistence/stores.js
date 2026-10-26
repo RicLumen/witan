@@ -104,7 +104,7 @@ export class FileCheckpointStore {
     }
 }
 export function emptyQuotaSnapshot() {
-    return { schema_version: SCHEMA_VERSION, day_counts: {}, limits: {}, last_call_at: {}, cooldown_until: {} };
+    return { schema_version: SCHEMA_VERSION, day_counts: {}, limits: {}, pools: {}, last_call_at: {}, cooldown_until: {} };
 }
 function isCountEntry(v) {
     return isPlainObject(v) && typeof v.day === 'string' && typeof v.count === 'number';
@@ -113,6 +113,32 @@ function isLimitEntry(v) {
     return isPlainObject(v) &&
         (v.rpm === undefined || typeof v.rpm === 'number') &&
         (v.rpd === undefined || typeof v.rpd === 'number');
+}
+function isPoolEntry(v) {
+    if (!isPlainObject(v))
+        return false;
+    const allowed = ['billing_type', 'pool_state', 'window', 'reset_at', 'remaining', 'remaining_unit', 'remaining_source', 'remaining_observed_at', 'max_concurrency'];
+    if (Object.keys(v).some((k) => !allowed.includes(k)))
+        return false;
+    if (v.billing_type !== undefined && v.billing_type !== 'api' && v.billing_type !== 'subscription')
+        return false;
+    if (v.pool_state !== undefined && v.pool_state !== 'declared' && v.pool_state !== 'verified' && v.pool_state !== 'unknown')
+        return false;
+    if (v.window !== undefined && typeof v.window !== 'string')
+        return false;
+    if (v.reset_at !== undefined && (typeof v.reset_at !== 'string' || Number.isNaN(Date.parse(v.reset_at))))
+        return false;
+    if (v.remaining !== undefined && (typeof v.remaining !== 'number' || !Number.isFinite(v.remaining) || v.remaining < 0))
+        return false;
+    if (v.remaining_unit !== undefined && typeof v.remaining_unit !== 'string')
+        return false;
+    if (v.remaining_source !== undefined && v.remaining_source !== 'manual' && v.remaining_source !== 'gateway' && v.remaining_source !== 'upstream' && v.remaining_source !== 'unknown')
+        return false;
+    if (v.remaining_observed_at !== undefined && (typeof v.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(v.remaining_observed_at))))
+        return false;
+    if (v.max_concurrency !== undefined && (typeof v.max_concurrency !== 'number' || !Number.isInteger(v.max_concurrency) || v.max_concurrency <= 0))
+        return false;
+    return true;
 }
 function isNumberRecord(v) {
     return isPlainObject(v) && Object.values(v).every((x) => typeof x === 'number');
@@ -129,15 +155,19 @@ export class FileQuotaStore {
         if (text === undefined)
             return undefined;
         const parsed = parseVersioned(text, 'quota.json');
+        // Old snapshots predate pools: absent means no observations, not corruption.
+        const pools = parsed.pools === undefined ? {} : parsed.pools;
         const snap = {
             schema_version: SCHEMA_VERSION,
             day_counts: parsed.day_counts,
             limits: parsed.limits,
+            pools: pools,
             last_call_at: parsed.last_call_at,
             cooldown_until: parsed.cooldown_until,
         };
         if (!isPlainObject(parsed.day_counts) || !Object.values(parsed.day_counts).every(isCountEntry) ||
             !isPlainObject(parsed.limits) || !Object.values(parsed.limits).every(isLimitEntry) ||
+            !isPlainObject(pools) || !Object.values(pools).every(isPoolEntry) ||
             !isNumberRecord(parsed.last_call_at) || !isNumberRecord(parsed.cooldown_until)) {
             throw new Error('quota.json: corrupt state file (snapshot fields have unexpected shapes); refusing to start from empty state');
         }
