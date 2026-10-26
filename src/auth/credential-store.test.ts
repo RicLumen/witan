@@ -51,6 +51,41 @@ describe('S3 credential store', () => {
     }
   });
 
+  it('mid-transaction commits are visible immediately and survive a later throw', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await expect(store.withExclusive(ref, async (tx) => {
+        tx.record.state = 'refreshing';
+        tx.record.refreshAttempt = { id: 'att-1', startedAt: '2026-10-26T20:00:00.000Z' };
+        await tx.commit();
+        // A lock-free read sees the committed intent even mid-transaction.
+        expect(store.load(ref)?.state).toBe('refreshing');
+        expect(store.load(ref)?.revision).toBe(2);
+        throw new Error('refresh failed after intent');
+      })).rejects.toThrow('refresh failed after intent');
+      expect(store.load(ref)?.state).toBe('refreshing');
+      expect(store.load(ref)?.revision).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('commit is a no-op when nothing changed', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await store.withExclusive(ref, async (tx) => {
+        await tx.commit();
+      });
+      expect(store.load(ref)?.revision).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('writes nothing when the transaction throws', async () => {
     const dir = tmpRoot();
     try {

@@ -31,7 +31,7 @@ function fail(msg) {
 export function validateCredentialRecord(v) {
     if (!isObj(v))
         fail('record must be an object');
-    const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'value'];
+    const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'reauthReason', 'value'];
     if (Object.keys(v).some((k) => !allowed.includes(k)))
         fail('unknown field');
     if (v.schemaVersion !== 1)
@@ -52,6 +52,9 @@ export function validateCredentialRecord(v) {
     }
     if (v.retryAfter !== undefined && (typeof v.retryAfter !== 'string' || Number.isNaN(Date.parse(v.retryAfter)))) {
         fail('retryAfter must be a parseable date string');
+    }
+    if (v.reauthReason !== undefined && (typeof v.reauthReason !== 'string' || !v.reauthReason)) {
+        fail('reauthReason must be a non-empty string');
     }
     const value = v.value;
     if (value === null) {
@@ -166,13 +169,16 @@ export class CredentialStore {
             hasRefreshToken: oauth?.refreshToken !== undefined,
             lastRefresh: oauth?.lastRefresh,
             retryAfter: record.retryAfter,
+            reauthReason: record.reauthReason,
         };
     }
     /**
      * Run `op` inside the credential's exclusive transaction: the record
      * is re-read under the lock, `op` mutates the copy, and a changed
      * record is validated, revision-bumped and atomically committed. An
-     * unchanged record is not rewritten; a throwing `op` writes nothing.
+     * unchanged record is not rewritten; a throwing `op` writes nothing
+     * except what `tx.commit()` already persisted (a refresh intent or a
+     * failure tombstone must survive even when `op` then throws).
      * `credentialVersion` is caller-managed: the store bumps only
      * `revision`, so a version change always means the caller changed the
      * secret itself.
@@ -182,15 +188,24 @@ export class CredentialStore {
             const current = this.readValidated(ref.id);
             if (current === undefined)
                 throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
-            const before = JSON.stringify(current);
-            const tx = { record: JSON.parse(before) };
-            const result = await op(tx);
-            const after = JSON.stringify(tx.record);
-            if (after !== before) {
+            let lastCommitted = JSON.stringify(current);
+            let committedRevision = current.revision;
+            const commitNow = () => {
+                const now = JSON.stringify(tx.record);
+                if (now === lastCommitted)
+                    return;
                 const next = validateCredentialRecord(tx.record);
-                next.revision = current.revision + 1;
+                next.revision = committedRevision + 1;
                 writeFileAtomicSync(this.pathFor(ref.id), JSON.stringify(next) + '\n');
-            }
+                committedRevision = next.revision;
+                lastCommitted = JSON.stringify(next);
+            };
+            const tx = {
+                record: JSON.parse(lastCommitted),
+                commit: async () => { commitNow(); },
+            };
+            const result = await op(tx);
+            commitNow();
             return result;
         });
     }

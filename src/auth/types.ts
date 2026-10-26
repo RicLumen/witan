@@ -41,6 +41,8 @@ export interface CredentialRecord {
   state: CredentialState;
   refreshAttempt?: { id: string; startedAt: string };
   retryAfter?: string;
+  /** Stable reason code for a reauth-required state (e.g. refresh_token_rejected, refresh_outcome_unknown). */
+  reauthReason?: string;
   value: CredentialValue;
 }
 
@@ -55,4 +57,23 @@ export interface CredentialMetadata {
   hasRefreshToken: boolean;
   lastRefresh?: string;
   retryAfter?: string;
+  reauthReason?: string;
+}
+
+/**
+ * One transaction over a credential record. The record copy is mutable;
+ * `commit()` persists the current copy immediately (revision-bumped) so
+ * a refresh intent can be durable before the network call is sent. The
+ * store also commits on transaction end if the copy changed since the
+ * last commit. `revision` is store-owned: commit() overrides it.
+ */
+export interface CredentialTransaction {
+  record: CredentialRecord;
+  commit(): Promise<void>;
+}
+
+/** Minimal store surface the token manager needs (real or test double). */
+export interface CredentialStorePort {
+  load(ref: CredentialRef): CredentialRecord | undefined;
+  withExclusive<T>(ref: CredentialRef, op: (tx: CredentialTransaction) => Promise<T>): Promise<T>;
 }

@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { ensureStateDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
 import { AuthError } from './errors.js';
-import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialValue } from './types.js';
+import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialTransaction, CredentialValue } from './types.js';
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
@@ -36,7 +36,7 @@ function fail(msg: string): never {
 /** Strict shape validation (allowlist). Unknown keys are rejected. */
 export function validateCredentialRecord(v: unknown): CredentialRecord {
   if (!isObj(v)) fail('record must be an object');
-  const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'value'];
+  const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'reauthReason', 'value'];
   if (Object.keys(v).some((k) => !allowed.includes(k))) fail('unknown field');
   if (v.schemaVersion !== 1) fail('schemaVersion must be 1');
   if (typeof v.revision !== 'number' || !Number.isInteger(v.revision) || v.revision < 1) fail('revision must be a positive integer');
@@ -51,6 +51,9 @@ export function validateCredentialRecord(v: unknown): CredentialRecord {
   }
   if (v.retryAfter !== undefined && (typeof v.retryAfter !== 'string' || Number.isNaN(Date.parse(v.retryAfter)))) {
     fail('retryAfter must be a parseable date string');
+  }
+  if (v.reauthReason !== undefined && (typeof v.reauthReason !== 'string' || !v.reauthReason)) {
+    fail('reauthReason must be a non-empty string');
   }
   const value = v.value as CredentialValue;
   if (value === null) {
@@ -164,6 +167,7 @@ export class CredentialStore {
       hasRefreshToken: oauth?.refreshToken !== undefined,
       lastRefresh: oauth?.lastRefresh,
       retryAfter: record.retryAfter,
+      reauthReason: record.reauthReason,
     };
   }
 
@@ -171,24 +175,34 @@ export class CredentialStore {
    * Run `op` inside the credential's exclusive transaction: the record
    * is re-read under the lock, `op` mutates the copy, and a changed
    * record is validated, revision-bumped and atomically committed. An
-   * unchanged record is not rewritten; a throwing `op` writes nothing.
+   * unchanged record is not rewritten; a throwing `op` writes nothing
+   * except what `tx.commit()` already persisted (a refresh intent or a
+   * failure tombstone must survive even when `op` then throws).
    * `credentialVersion` is caller-managed: the store bumps only
    * `revision`, so a version change always means the caller changed the
    * secret itself.
    */
-  async withExclusive<T>(ref: CredentialRef, op: (tx: { record: CredentialRecord }) => Promise<T>): Promise<T> {
+  async withExclusive<T>(ref: CredentialRef, op: (tx: CredentialTransaction) => Promise<T>): Promise<T> {
     return this.locks.withLock(ref.id, async () => {
       const current = this.readValidated(ref.id);
       if (current === undefined) throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
-      const before = JSON.stringify(current);
-      const tx = { record: JSON.parse(before) as CredentialRecord };
-      const result = await op(tx);
-      const after = JSON.stringify(tx.record);
-      if (after !== before) {
+      let lastCommitted = JSON.stringify(current);
+      let committedRevision = current.revision;
+      const commitNow = (): void => {
+        const now = JSON.stringify(tx.record);
+        if (now === lastCommitted) return;
         const next = validateCredentialRecord(tx.record);
-        next.revision = current.revision + 1;
+        next.revision = committedRevision + 1;
         writeFileAtomicSync(this.pathFor(ref.id), JSON.stringify(next) + '\n');
-      }
+        committedRevision = next.revision;
+        lastCommitted = JSON.stringify(next);
+      };
+      const tx: CredentialTransaction = {
+        record: JSON.parse(lastCommitted) as CredentialRecord,
+        commit: async () => { commitNow(); },
+      };
+      const result = await op(tx);
+      commitNow();
       return result;
     });
   }

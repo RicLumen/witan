@@ -1,4 +1,4 @@
-import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialValue } from './types.js';
+import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialTransaction, CredentialValue } from './types.js';
 /** Strict shape validation (allowlist). Unknown keys are rejected. */
 export declare function validateCredentialRecord(v: unknown): CredentialRecord;
 export interface CredentialStoreOptions {
@@ -28,12 +28,12 @@ export declare class CredentialStore {
      * Run `op` inside the credential's exclusive transaction: the record
      * is re-read under the lock, `op` mutates the copy, and a changed
      * record is validated, revision-bumped and atomically committed. An
-     * unchanged record is not rewritten; a throwing `op` writes nothing.
+     * unchanged record is not rewritten; a throwing `op` writes nothing
+     * except what `tx.commit()` already persisted (a refresh intent or a
+     * failure tombstone must survive even when `op` then throws).
      * `credentialVersion` is caller-managed: the store bumps only
      * `revision`, so a version change always means the caller changed the
      * secret itself.
      */
-    withExclusive<T>(ref: CredentialRef, op: (tx: {
-        record: CredentialRecord;
-    }) => Promise<T>): Promise<T>;
+    withExclusive<T>(ref: CredentialRef, op: (tx: CredentialTransaction) => Promise<T>): Promise<T>;
 }
