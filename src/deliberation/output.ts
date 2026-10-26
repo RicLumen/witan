@@ -126,8 +126,11 @@ export function formatReceipt(label: string, receipt?: ProviderReceipt): string 
   const reported = receipt.reportedModel ?? '回执未报';
   const mismatch = receipt.reportedModel !== null && receipt.reportedModel !== receipt.requestedModel ? '（不一致）' : '';
   const u = receipt.usage;
-  const usageText = u.basis === 'unknown' ? '用量未知' : `输入 ${u.input ?? '未知'} / 输出 ${u.output ?? '未知'}（${receiptUsageLabel(receipt)}）`;
-  return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；${usageText}`;
+  if (u.basis === 'unknown') return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；用量未知`;
+  const parts = [`输入 ${u.input ?? '未知'}`, `输出 ${u.output ?? '未知'}`];
+  if (u.cached !== undefined) parts.push(`缓存 ${u.cached}`);
+  if (u.reasoning !== undefined) parts.push(`推理 ${u.reasoning}`);
+  return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）`;
 }
 
 export interface V1ReceiptEntry {

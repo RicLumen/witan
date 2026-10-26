@@ -161,6 +161,8 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     assert.deepEqual(Object.keys(final).sort(), ['job_id', 'status', 'progress', 'started_at', 'finished_at',
       'protocol', 'topic', 'conclusion', 'confidence', 'dissent', 'action_items', 'participants',
       'stages', 'calls_made', 'parse_errors', 'verification_status', 'runtime_metadata',
+      // S1: v1 projection carries receipts (requested / reported per stage).
+      'receipts',
       'information_gaps', 'gaps_block_conclusion'].sort());
     // Runtime spec §5: the effort snapshot rides the OUTER layer,
     // populated from run preparation (mock participants included).

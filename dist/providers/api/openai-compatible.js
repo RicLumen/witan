@@ -22,9 +22,12 @@ export class OpenAICompatibleProvider {
     baseURL;
     effectiveReasoningEffort;
     /**
-     * Receipt provenance. 'direct' by default; S2 sets 'gateway' when the
-     * participant's connection routes through a gateway (e.g. magpie),
-     * so gateway-routed calls are never mislabeled as direct.
+     * Receipt provenance. Explicitly configured by the caller (S2 sets
+     * 'gateway' when the participant's connection routes through a
+     * gateway). Undeclared: 'direct' only for the SDK's default endpoint
+     * (no custom baseURL); a custom baseURL is 'unknown' — it may point
+     * at a vendor endpoint, a relay, or a gateway, and witan must not
+     * assert directness without a source declaration (S1 round-1 P1-2).
      */
     receiptSource;
     client = null;
@@ -34,7 +37,7 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-        this.receiptSource = opts.receiptSource ?? 'direct';
+        this.receiptSource = opts.receiptSource ?? (opts.baseURL ? 'unknown' : 'direct');
     }
     getClient() {
         if (!this.apiKey)

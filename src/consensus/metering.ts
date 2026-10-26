@@ -226,11 +226,16 @@ export class CallBudget {
 /** 每次实际尝试的 usage 记录（R-01 可观测；S0 §5 回执字段）。 */
 export interface AttemptUsage {
   /**
-   * 本次尝试的标识。Deterministic within a run: `${cls}:${provider}:${what}#${ordinal}`,
-   * where ordinal counts dispatches of that call identity (retries included).
-   * Determinism matters because checkpoint state is compared byte-identically
-   * across golden and resumed runs — a random ID would make resumed state
-   * uncomparable. Restored calls keep their checkpoint-recorded IDs.
+   * 本次尝试的标识。Deterministic within one MeteringCtx:
+   * `${cls}:${provider}:${what}#${ordinal}`, where ordinal counts
+   * dispatches of that call identity in this context. It is NOT stable
+   * across resume: attemptSeq lives only in memory, and the stage
+   * boundary ledger does not carry current-phase usage, so a
+   * re-dispatched call after resume restarts numbering. That cannot
+   * collide with a persisted record of the same call (the original
+   * record was never in the boundary ledger), but IDs must not be
+   * treated as globally stable across runs. Restored calls keep their
+   * checkpoint-recorded IDs.
    */
   attemptId: string;
   cls: CallClass;
@@ -251,11 +256,21 @@ export interface AttemptUsage {
   requestedModel?: string;
   /** 回执里报的模型名；null 表示回执未报（不得回填请求名）。 */
   reportedModel?: string | null;
-  /** 回执上报的输入 / 输出 token（仅 basis 为 reported 时有值）。 */
+  /** 回执上报的输入 / 输出 token（仅对应分项有效上报时有值）。 */
   reportedInputTokens?: number;
   reportedOutputTokens?: number;
-  /** usage 来源：reported（回执上报）/ estimated（witan 估算）/ unknown（失败且无回执）。 */
-  usageSource?: 'reported' | 'estimated' | 'unknown';
+  /** 回执上报的缓存 / 推理 token（仅有效上报时有值）。 */
+  reportedCachedTokens?: number;
+  reportedReasoningTokens?: number;
+  /** 回执的响应标识（仅回执提供时有值）。 */
+  responseId?: string;
+  /**
+   * usage 来源：reported（结算的输入与输出分项均来自回执）/
+   * mixed（仅一侧来自回执，另一侧为估算）/ estimated（两侧均为估算）/
+   * unknown（失败且无回执）。单一标签不掩盖混合口径：各分项是否
+   * 上报以 reported* 字段的有无为准。
+   */
+  usageSource?: 'reported' | 'mixed' | 'estimated' | 'unknown';
   /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
   gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
 }
@@ -347,15 +362,31 @@ export async function meteredCall(
         usage.requestedModel = r.requestedModel;
         usage.reportedModel = r.reportedModel;
         usage.gatewayVisibility = r.source;
-        if (r.usage.basis === 'reported') {
-          usage.usageSource = 'reported';
-          if (typeof r.usage.input === 'number') usage.reportedInputTokens = r.usage.input;
-          if (typeof r.usage.output === 'number') usage.reportedOutputTokens = r.usage.output;
-          usage.outputTokens = r.usage.output ?? estimateTokens(text);
-        } else {
-          usage.usageSource = 'estimated';
-          usage.outputTokens = estimateTokens(text);
+        if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
+        // S1 round-1 P2-3: external usage numbers enter the budget only
+        // when finite and non-negative; an invalid side falls back to
+        // the estimate and is audited, never silently clipped or charged.
+        const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+        const invalidSides: string[] = [];
+        const take = (side: 'input' | 'output' | 'cached' | 'reasoning', value: unknown): number | undefined => {
+          if (value === undefined) return undefined;
+          if (!valid(value)) { invalidSides.push(side); return undefined; }
+          return value;
+        };
+        const repInput = r.usage.basis === 'reported' ? take('input', r.usage.input) : undefined;
+        const repOutput = r.usage.basis === 'reported' ? take('output', r.usage.output) : undefined;
+        const repCached = r.usage.basis === 'reported' ? take('cached', r.usage.cached) : undefined;
+        const repReasoning = r.usage.basis === 'reported' ? take('reasoning', r.usage.reasoning) : undefined;
+        if (repInput !== undefined) usage.reportedInputTokens = repInput;
+        if (repOutput !== undefined) usage.reportedOutputTokens = repOutput;
+        if (repCached !== undefined) usage.reportedCachedTokens = repCached;
+        if (repReasoning !== undefined) usage.reportedReasoningTokens = repReasoning;
+        if (invalidSides.length > 0) {
+          mctx.audit.record('receipt_usage_invalid', { cls, provider: providerId, what, sides: invalidSides });
         }
+        usage.outputTokens = repOutput ?? estimateTokens(text);
+        usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
+          : repInput !== undefined || repOutput !== undefined ? 'mixed' : 'estimated';
       } catch (err) {
         // abortable() throws synchronously when the signal is already
         // aborted, before the observer's microtask ran. Drain microtasks

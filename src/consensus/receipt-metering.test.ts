@@ -149,3 +149,57 @@ describe('meteredCall receipt recording', () => {
     expect(c2.usage[0].attemptId).toBe('phase1:p1:phase1:p1#1');
   });
 });
+
+describe('meteredCall 回执分项与混合口径（S1 round-1 P2-2/P2-3）', () => {
+  class ReceiptProvider implements AIProvider {
+    readonly name = 'p1';
+    readonly transport = 'mock';
+    readonly model = 'req-model';
+    readonly toolPolicy = 'disabled' as const;
+    constructor(private readonly receipt: ProviderReply['receipt']) {}
+    async chat(): Promise<string> {
+      return 'r';
+    }
+    async chatWithReceipt(): Promise<ProviderReply> {
+      return { text: 'partial reply', receipt: this.receipt };
+    }
+    async checkAvailability(): Promise<ProviderStatus> {
+      return { available: true, detail: 'mock' };
+    }
+  }
+  it('仅一侧上报 → mixed，另一侧估算，且 reported* 只含有效分项', async () => {
+    const c = ctx();
+    await meteredCall(c, 'phase1', 'p1', new ReceiptProvider({
+      requestedModel: 'req-model', reportedModel: 'served-model',
+      usage: { input: 11, basis: 'reported' }, source: 'direct',
+    }), 'hello', 'phase1:p1');
+    const u = c.usage[0];
+    expect(u.usageSource).toBe('mixed');
+    expect(u.reportedInputTokens).toBe(11);
+    expect(u.reportedOutputTokens).toBeUndefined();
+    expect(u.outputTokens).toBe(estimateTokens('partial reply'));
+    expect(u.settled).toBe(11 + estimateTokens('partial reply'));
+  });
+  it('非法上报数值（负数 / NaN）不进预算，整笔回落估算并审计', async () => {
+    const c = ctx();
+    await meteredCall(c, 'phase1', 'p1', new ReceiptProvider({
+      requestedModel: 'req-model', reportedModel: 'served-model',
+      usage: { input: -5, output: Number.NaN, basis: 'reported' }, source: 'direct',
+    }), 'hello', 'phase1:p1');
+    const u = c.usage[0];
+    expect(u.usageSource).toBe('estimated');
+    expect(u.reportedInputTokens).toBeUndefined();
+    expect(u.reportedOutputTokens).toBeUndefined();
+    expect(u.settled).toBe(estimateTokens('hello') + estimateTokens('partial reply'));
+    const kinds = c.audit.snapshot().events.map((e) => e.kind);
+    expect(kinds).toContain('receipt_usage_invalid');
+  });
+  it('缓存 / 推理分项与响应标识透传到 AttemptUsage', async () => {
+    const c = ctx();
+    await meteredCall(c, 'phase1', 'p1', new ReportedProvider(), 'hello', 'phase1:p1');
+    const u = c.usage[0];
+    expect(u.reportedCachedTokens).toBe(2);
+    expect(u.reportedReasoningTokens).toBe(3);
+    expect(u.responseId).toBe('resp-1');
+  });
+});

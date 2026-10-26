@@ -9,9 +9,12 @@ export declare class OpenAICompatibleProvider implements AIProvider {
     private readonly baseURL?;
     private readonly effectiveReasoningEffort?;
     /**
-     * Receipt provenance. 'direct' by default; S2 sets 'gateway' when the
-     * participant's connection routes through a gateway (e.g. magpie),
-     * so gateway-routed calls are never mislabeled as direct.
+     * Receipt provenance. Explicitly configured by the caller (S2 sets
+     * 'gateway' when the participant's connection routes through a
+     * gateway). Undeclared: 'direct' only for the SDK's default endpoint
+     * (no custom baseURL); a custom baseURL is 'unknown' — it may point
+     * at a vendor endpoint, a relay, or a gateway, and witan must not
+     * assert directness without a source declaration (S1 round-1 P1-2).
      */
     private readonly receiptSource;
     private client;

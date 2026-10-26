@@ -64,3 +64,16 @@ it('labels gateway-routed calls with the configured receipt source', async () =>
   expect(reply.receipt.source).toBe('gateway');
   expect(reply.receipt.reportedModel).toBe('served-model');
 });
+
+it('receiptSource 默认规则：未声明 + 自定义 baseURL → unknown，不冒充 direct（S1 round-1 P1-2）', async () => {
+  stubChatCompletion({ id: 'r', model: 'm', choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1, completion_tokens: 2 } });
+  const p = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm', baseURL: 'https://proxy.example/v1' });
+  const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+  expect(reply.receipt.source).toBe('unknown');
+});
+it('receiptSource 默认规则：未声明 + 默认端点 → direct', async () => {
+  stubChatCompletion({ id: 'r', model: 'm', choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1, completion_tokens: 2 } });
+  const p = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm' });
+  const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+  expect(reply.receipt.source).toBe('direct');
+});

@@ -139,6 +139,8 @@ if (isVersion) {
         confidence: 'low', dissent: [], action_items: [], participants: [], stages: [], calls_made: 5,
         parse_errors: ['ordinary mock output'], verification_status: 'failed',
         information_gaps: [], gaps_block_conclusion: false,
+        // S1: v1 projection carries receipts (always present, possibly empty).
+        receipts: [],
         // Runtime spec §5: the effort snapshot rides the outer layer
         // of every deliberation_status result (one mock participant).
         runtime_metadata: [{ participant: 'a', transport: 'mock', model: 'mock', requested: null, effective: null, state: 'unset' }] };

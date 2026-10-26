@@ -163,4 +163,14 @@ describe('v1 receipt capture', () => {
     expect(unknown).not.toContain(' 0');
     expect(formatReceipt('x', undefined)).toBeNull();
   });
+
+  it('renders cached / reasoning breakdowns when the receipt reports them（S1 round-1 P2-2）', () => {
+    const line = formatReceipt('round 1 alice', {
+      requestedModel: 'alice-req',
+      reportedModel: 'alice-req',
+      usage: { input: 20, output: 10, cached: 3, reasoning: 2, basis: 'reported' },
+      source: 'direct',
+    })!;
+    expect(line).toContain('输入 20 / 输出 10 / 缓存 3 / 推理 2');
+  });
 });

@@ -230,18 +230,40 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
                 usage.requestedModel = r.requestedModel;
                 usage.reportedModel = r.reportedModel;
                 usage.gatewayVisibility = r.source;
-                if (r.usage.basis === 'reported') {
-                    usage.usageSource = 'reported';
-                    if (typeof r.usage.input === 'number')
-                        usage.reportedInputTokens = r.usage.input;
-                    if (typeof r.usage.output === 'number')
-                        usage.reportedOutputTokens = r.usage.output;
-                    usage.outputTokens = r.usage.output ?? estimateTokens(text);
+                if (typeof r.responseId === 'string' && r.responseId)
+                    usage.responseId = r.responseId;
+                // S1 round-1 P2-3: external usage numbers enter the budget only
+                // when finite and non-negative; an invalid side falls back to
+                // the estimate and is audited, never silently clipped or charged.
+                const valid = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+                const invalidSides = [];
+                const take = (side, value) => {
+                    if (value === undefined)
+                        return undefined;
+                    if (!valid(value)) {
+                        invalidSides.push(side);
+                        return undefined;
+                    }
+                    return value;
+                };
+                const repInput = r.usage.basis === 'reported' ? take('input', r.usage.input) : undefined;
+                const repOutput = r.usage.basis === 'reported' ? take('output', r.usage.output) : undefined;
+                const repCached = r.usage.basis === 'reported' ? take('cached', r.usage.cached) : undefined;
+                const repReasoning = r.usage.basis === 'reported' ? take('reasoning', r.usage.reasoning) : undefined;
+                if (repInput !== undefined)
+                    usage.reportedInputTokens = repInput;
+                if (repOutput !== undefined)
+                    usage.reportedOutputTokens = repOutput;
+                if (repCached !== undefined)
+                    usage.reportedCachedTokens = repCached;
+                if (repReasoning !== undefined)
+                    usage.reportedReasoningTokens = repReasoning;
+                if (invalidSides.length > 0) {
+                    mctx.audit.record('receipt_usage_invalid', { cls, provider: providerId, what, sides: invalidSides });
                 }
-                else {
-                    usage.usageSource = 'estimated';
-                    usage.outputTokens = estimateTokens(text);
-                }
+                usage.outputTokens = repOutput ?? estimateTokens(text);
+                usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
+                    : repInput !== undefined || repOutput !== undefined ? 'mixed' : 'estimated';
             }
             catch (err) {
                 // abortable() throws synchronously when the signal is already
