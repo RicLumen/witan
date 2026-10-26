@@ -19,6 +19,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { deliberateV2, type ConsensusOptions } from './protocol.js';
 import { MockProvider } from '../providers/mock.js';
+import { ResumeRefusedError, validateCheckpoint } from '../deliberation/checkpoint.js';
+import { createManifest, issueCallSnapshot } from '../admission/manifest.js';
 import type { ChatMessage } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 import type { ParticipantConfig } from '../config/types.js';
@@ -422,15 +424,16 @@ describe('v2 阶段边界续跑', () => {
     const mocks = makeMocks();
     const config = e2eConfig();
     delete (config.participants as Record<string, unknown>).bob;
-    // v2 外层 catch 把续跑拒绝转成 blocked 结果（v1 是 throw）；
-    // 拒绝本身仍发生在任何调用之前，结论里带原文。
-    const result = await deliberateV2(TOPIC, config, {
+    // Round-2 item 2: resume refusals now throw ResumeRefusedError
+    // through deliberateV2 (previously the outer catch converted them
+    // to a blocked result, which terminal-settled and DELETED the
+    // checkpoint — the very consumption the spec forbids). JobManager's
+    // resume catch turns the refusal into a kept checkpoint + retry.
+    await expect(deliberateV2(TOPIC, config, {
       createProvider: (id) => mocks[id],
       resumeFrom: goldenCps.get('phase3')!,
       checkpointJobId: 'golden',
-    });
-    expect(result.status).toBe('blocked');
-    expect(result.conclusion).toMatch(/no longer configured/);
+    })).rejects.toThrow(ResumeRefusedError);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
   }, 60000);
 
@@ -449,14 +452,330 @@ describe('v2 阶段边界续跑', () => {
     const mocks = makeMocks();
     const resumedConfig = e2eConfig();
     resumedConfig.participants.alice = { transport: 'mock', api_key: '' };
-    const result = await deliberateV2(TOPIC, resumedConfig, {
+    // Round-2 item 2: same refusal-throws contract as the
+    // participant-deleted case above (previously blocked + consumed).
+    await expect(deliberateV2(TOPIC, resumedConfig, {
       createProvider: (id) => mocks[id],
       resumeFrom: keyCp!,
       checkpointJobId: 'key-golden',
-    });
-    expect(result.status).toBe('blocked');
-    expect(result.conclusion).toMatch(/no longer resolves/);
+    })).rejects.toThrow(ResumeRefusedError);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 120000);
+
+  it('phase-start pre-gate refuses before ANY call of the phase is scheduled (round-2 item 2)', async () => {
+    // Resume from the phase1 boundary with a phase2 pending carrying
+    // frozen docs for two ballot calls: alice's supplier docs mismatch,
+    // bob's match. Ballots run concurrently, so per-call gates alone
+    // could dispatch bob's ballot before alice's mismatch is found;
+    // the phase-start pre-gate must refuse before either dispatches.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const manifestB = createManifest([{ name: 'b.md', content: 'world' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:alice': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+          'phase2:bob': { manifest: manifestB, snapshot: issueCallSnapshot(manifestB, 'bob', 'phase2', 1000, 1) },
+        },
+      },
+    };
+    const mocks = makeMocks();
+    // Give the mocks restricted-read bindings so the docs gate runs
+    // (plain mocks have toolPolicy 'disabled' and skip admission, but
+    // the gate keys on the binding, not on admission).
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice'
+        ? [{ name: 'a.md', content: 'DIFFERENT' }]
+        : id === 'bob' ? [{ name: 'b.md', content: 'world' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('refuses resume when the frozen base_url carried embedded auth (round-3 item 2)', async () => {
+    const mutated = roundTrip(goldenCps.get('phase3')!);
+    mutated.frozen_roster.participants[0] = {
+      ...mutated.frozen_roster.participants[0], base_url_auth_stripped: true,
+    };
+    const mocks = makeMocks();
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('pre-gate derives callers for ids containing colons (round-4 item 1)', async () => {
+    // The old regex [^:]+ could not parse 'phase2:org:bob' and fell
+    // back to snapshot self-comparison; roster matching must refuse
+    // the alice snapshot under org:bob's key before any ballot.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    base.frozen_roster.participants[1] = { ...base.frozen_roster.participants[1], id: 'org:bob' };
+    base.frozen_roster.deliberators[1] = 'org:bob';
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:org:bob': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+      },
+    };
+    const config = e2eConfig();
+    config.participants['org:bob'] = config.participants.bob;
+    delete config.participants.bob;
+    config.roles.deliberators[1] = 'org:bob';
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, config, {
+      createProvider: (id) => (id === 'org:bob' ? mocks.bob : mocks[id]),
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('pre-gate handles a deliberator literally named tiebreak (round-4 item 1)', async () => {
+    // 'phase2:tiebreak' used to be excluded as the role call's key,
+    // so a tiebreak-named deliberator's ballot bypassed identity
+    // pre-verification. The role call is renamed to
+    // 'phase2:tiebreak:decider', so the ballot key is unambiguous.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    base.frozen_roster.participants[1] = { ...base.frozen_roster.participants[1], id: 'tiebreak' };
+    base.frozen_roster.deliberators[1] = 'tiebreak';
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:tiebreak': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+      },
+    };
+    const config = e2eConfig();
+    config.participants.tiebreak = config.participants.bob;
+    delete config.participants.bob;
+    config.roles.deliberators[1] = 'tiebreak';
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, config, {
+      createProvider: (id) => (id === 'tiebreak' ? mocks.bob : mocks[id]),
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('validates that old-scheme role keys migrate in the consumed pending copy (round-5 item P1)', async () => {
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifest = createManifest([{ name: 'a.md', content: 'hello' }]);
+    base.pending = {
+      phase: 'phase2',
+      responses: {
+        'phase2:tiebreak': { ok: true, text: '{"ordered_ids":[]}' },
+        'phase3:gray': { ok: true, text: '{}' },
+      },
+      callDocs: {
+        'phase2:tiebreak': { manifest, snapshot: issueCallSnapshot(manifest, 'carol', 'phase2', 1000, 0) },
+        'phase4:d-01:advocate': { manifest, snapshot: issueCallSnapshot(manifest, 'alice', 'phase4', 1000, 1) },
+      },
+    };
+    const validated = validateCheckpoint(base);
+    expect(Object.keys(validated.pending!.responses!).sort()).toEqual(['role:phase2:tiebreak', 'role:phase3:gray']);
+    expect(Object.keys(validated.pending!.callDocs!).sort()).toEqual(['role:phase2:tiebreak', 'role:phase4:d-01:advocate']);
+    // New-scheme keys win over old ones when both are present.
+    const both = roundTrip(goldenCps.get('phase1')!);
+    both.pending = {
+      phase: 'phase2',
+      responses: {
+        'phase2:tiebreak': { ok: true, text: 'OLD' },
+        'role:phase2:tiebreak': { ok: true, text: 'NEW' },
+      },
+    };
+    expect(validateCheckpoint(both).pending!.responses!['role:phase2:tiebreak'].text).toBe('NEW');
+    expect(validateCheckpoint(both).pending!.responses!['phase2:tiebreak']).toBeUndefined();
+  });
+
+  it('a migrated old select callDocs entry constrains the re-issued select (round-5 item P1)', async () => {
+    // Phase-4 golden checkpoint, phase-5 pending with an OLD-scheme
+    // select entry. Mismatched supplier docs must refuse at the
+    // pre-gate (proving the migrated entry, not a fresh call, binds
+    // the re-issue); matching docs let the run complete.
+    const manifest = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const makeMutated = (): Checkpoint => {
+      const base = roundTrip(goldenCps.get('phase4')!);
+      base.pending = {
+        phase: 'phase5',
+        responses: {},
+        callDocs: {
+          'phase5:decider': { manifest, snapshot: issueCallSnapshot(manifest, 'carol', 'phase5', 1000, 0) },
+        },
+      };
+      return base;
+    };
+    const bind = (mocks: Record<string, MockProvider>): void => {
+      for (const m of Object.values(mocks)) {
+        (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+          () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+      }
+    };
+    const mismatched = makeMocks();
+    bind(mismatched);
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mismatched[id],
+      resumeFrom: makeMutated(),
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'carol' ? [{ name: 'b.md', content: 'different' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mismatched)) expect(m.calls.length).toBe(0);
+    const matched = makeMocks();
+    bind(matched);
+    const result = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => matched[id],
+      resumeFrom: makeMutated(),
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'carol' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    });
+    expect(result.status).toBe('completed');
+  }, 120000);
+
+  it('pre-gate checks a frozen entry against the what-key caller, not the snapshot itself (round-3 item 1a)', async () => {
+    // 'phase2:bob' carrying alice's VALID snapshot: the old pre-gate
+    // verified against alice (self-comparison) and passed, letting
+    // alice's concurrent ballot dispatch before bob's per-call gate
+    // caught the mismatch. The pre-gate must derive bob from the key.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:bob': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+      },
+    };
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it('pre-gate verifies suppressed-restored ballots like unsettled entries (round-3 item 1b)', async () => {
+    // A restored ballot whose frozen label map is invalid will be
+    // suppressed and re-issued fresh — but the pre-gate runs before
+    // the labelMaps loop, so it must pre-compute suppression instead
+    // of skipping the entry as settled. Without that, bob/carol's
+    // concurrent ballots dispatch before alice's per-call gate fires.
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: { 'phase2:alice': { ok: true, text: '{"rankings":[]}' } },
+        callDocs: {
+          'phase2:alice': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'phase2', 1000, 0) },
+        },
+        labelMaps: { alice: { A: 'p-99' } },
+      },
+    };
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'DIFFERENT' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
+  }, 60000);
+
+  it("'unknown' phase is a legacy wildcard only for empty manifests (round-3 item 5)", async () => {
+    // Non-empty manifest + phase rewritten to 'unknown' must refuse
+    // (otherwise the stage binding is bypassable by editing one field).
+    const base = roundTrip(goldenCps.get('phase1')!);
+    const manifestA = createManifest([{ name: 'a.md', content: 'hello' }]);
+    const mutated: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:alice': { manifest: manifestA, snapshot: issueCallSnapshot(manifestA, 'alice', 'unknown', 1000, 0) },
+        },
+      },
+    };
+    const mocks = makeMocks();
+    for (const m of Object.values(mocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    await expect(deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => mocks[id],
+      resumeFrom: mutated,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [{ name: 'a.md', content: 'hello' }] : undefined),
+    })).rejects.toThrow(ResumeRefusedError);
+    // Legacy positive control: empty manifest + 'unknown' still passes
+    // the phase check and the resumed run completes.
+    const emptyManifest = createManifest([]);
+    const legacy: Checkpoint = {
+      ...base,
+      pending: {
+        phase: 'phase2',
+        responses: {},
+        callDocs: {
+          'phase2:alice': { manifest: emptyManifest, snapshot: issueCallSnapshot(emptyManifest, 'alice', 'unknown', 1000, 0) },
+        },
+      },
+    };
+    const legacyMocks = makeMocks();
+    for (const m of Object.values(legacyMocks)) {
+      (m as unknown as { restrictedReadBinding: () => { implementation: string; configHash: string } }).restrictedReadBinding =
+        () => ({ implementation: 'mock-restricted', configHash: 'mock-hash' });
+    }
+    const result = await deliberateV2(TOPIC, e2eConfig(), {
+      createProvider: (id) => legacyMocks[id],
+      resumeFrom: legacy,
+      checkpointJobId: 'golden',
+      restrictedReadDocs: (id: string) => (id === 'alice' ? [] : undefined),
+    });
+    expect(result.status).toBe('completed');
   }, 120000);
 
   it('冻结配置胜过改后配置（model / quota_group / system_prompt）', async () => {

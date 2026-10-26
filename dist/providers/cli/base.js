@@ -1,4 +1,4 @@
-/** Managed CLI processes. Empty cwd is hygiene, not a zero-tool boundary. */
+/** Managed CLI processes. Empty cwd is hygiene, not a restricted-read boundary. */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -258,7 +258,7 @@ export class CliProviderBase {
             const result = await this.runProcess(['--version'], undefined, 10000, signal);
             return result.code === 0 ? {
                 available: true,
-                detail: `binary ok: ${result.output.trim().slice(0, 80)} (login/quota not verified by --version; not admitted for zero-tool deliberation)`,
+                detail: `binary ok: ${result.output.trim().slice(0, 80)} (login/quota not verified by --version; CLI transports need verified restricted-read evidence for deliberation)`,
             } : { available: false, reason: 'error', detail: `${this.binary} --version failed` };
         }
         catch (err) {

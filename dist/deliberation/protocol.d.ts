@@ -32,11 +32,31 @@ import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler } from './scheduler.js';
 import { type DeliberationResult } from './output.js';
 import { type Checkpoint, type PendingStage } from './checkpoint.js';
+import type { EvidenceCapability } from '../admission/evidence.js';
 export type { DeliberationResult };
 export interface DeliberationOptions {
     onEvent?: (event: string) => void;
     /** Override provider creation (testing, custom transports). */
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
+    /**
+     * Restricted-read evidence per participant id (spec §8), produced by the
+     * verification flow. Absent evidence fails CLI admission (fail-closed);
+     * tool-free transports do not need it.
+     */
+    evidenceByParticipant?: Record<string, EvidenceCapability>;
+    /**
+     * Per-call docs supplier for restricted-read providers (slice 1 engine
+     * integration): called with (participantId, phase) before each provider
+     * call; a non-empty return is passed as restrictedRead.docs on that
+     * call. Absent/empty leaves prompts unchanged (a configured provider
+     * still sandboxes, with an empty docs dir). Phases: 'deliberate',
+     * 'summarize', 'verify', 'decide'. Restored calls are never re-issued,
+     * so the supplier is only consulted for fresh calls.
+     */
+    restrictedReadDocs?: (participantId: string, phase: string) => {
+        name: string;
+        content: string;
+    }[] | undefined;
     /** Override quota scheduler (testing). */
     scheduler?: QuotaScheduler;
     signal?: AbortSignal;

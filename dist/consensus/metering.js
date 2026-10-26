@@ -1,4 +1,5 @@
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
+import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 /** token 估算：启发式，非账单口径（见文件头说明）。 */
 export const CHARS_PER_TOKEN = 4;
@@ -189,7 +190,41 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
         mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
         try {
             const messages = [{ role: 'user', content: prompt }];
-            const text = await abortable(provider.chat(messages, undefined, { signal }), signal);
+            // Round-3 item 4: abortable() settles with AbortError as soon as
+            // the signal fires, so a SecurityFailure that the provider
+            // already produced would be lost to the pause branch. Observe
+            // the provider promise BEFORE abortable subscribes (subscription
+            // order = microtask order), and let an already-produced security
+            // failure win over a concurrent abort. A security failure that
+            // arrives only after cancellation was already decided still
+            // loses — that race is inherent to prompt cancellation, and the
+            // withRetry bypass above covers the synchronous case.
+            let securityErr;
+            const attemptPromise = provider.chat(messages, undefined, {
+                signal,
+                // The phase ALWAYS travels with the docs (possibly empty), so a
+                // restricted provider binds every call's snapshot to participant ×
+                // phase — empty-docs calls no longer fall back to phase 'unknown'.
+                // Direct providers ignore these options.
+                ...(opts.docs !== undefined || opts.phase !== undefined ? { restrictedRead: { docs: opts.docs ?? [], ...(opts.phase ? { phase: opts.phase } : {}) } } : {}),
+                ...(opts.onCallSnapshot ? { onCallSnapshot: opts.onCallSnapshot } : {}),
+            });
+            attemptPromise.catch((err) => { if (err instanceof SecurityFailure)
+                securityErr = err; });
+            let text;
+            try {
+                text = await abortable(attemptPromise, signal);
+            }
+            catch (err) {
+                // abortable() throws synchronously when the signal is already
+                // aborted, before the observer's microtask ran. Yield one tick
+                // so an already-produced security failure is observed before
+                // deciding whether the abort or the security failure wins.
+                await Promise.resolve();
+                if (securityErr)
+                    throw securityErr;
+                throw err;
+            }
             usage.outputTokens = estimateTokens(text);
             if (usage.outputTokens > OUTPUT_CAPS[cls]) {
                 mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
@@ -221,6 +256,9 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
     }
     catch (err) {
         if (err instanceof BudgetExceeded)
+            throw err;
+        // Security failures are run-fatal: never absorbed as an absent vote.
+        if (err instanceof SecurityFailure)
             throw err;
         if (deadline.signal.aborted) {
             mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);

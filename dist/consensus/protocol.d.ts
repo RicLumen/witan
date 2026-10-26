@@ -16,9 +16,25 @@ import type { PendingStage } from '../deliberation/checkpoint.js';
 import { type ConsensusActionItem, type ConsensusResultV2, type RiskDecisionInput, type RiskRecord, type ValidBallot } from './types.js';
 import { EmbeddingProvider } from './embedding.js';
 import { type Checkpoint } from '../deliberation/checkpoint.js';
+import { type EvidenceCapability } from '../admission/evidence.js';
 export interface ConsensusOptions {
     onEvent?: (event: string) => void;
     createProvider?: (id: string, cfg: ParticipantConfig) => AIProvider;
+    /** Restricted-read evidence per participant id (spec §8); see DeliberationOptions. */
+    evidenceByParticipant?: Record<string, EvidenceCapability>;
+    /**
+     * Per-call docs supplier for restricted-read providers (slice 1 engine
+     * integration): called with (participantId, phase) before each model
+     * call, where phase is the engine's current phase key ('phase1'..'phase6');
+     * a non-empty return is passed as restrictedRead.docs on that call.
+     * Absent/empty leaves prompts unchanged (a configured provider still
+     * sandboxes, with an empty docs dir). Restored calls are never re-issued,
+     * so the supplier is only consulted for fresh calls.
+     */
+    restrictedReadDocs?: (participantId: string, phase: string) => {
+        name: string;
+        content: string;
+    }[] | undefined;
     embedding?: EmbeddingProvider;
     runId?: string;
     /** 共享配额账本（R-24）：MCP 注入 JobManager 的 ledger；未注入时由引擎自建。 */

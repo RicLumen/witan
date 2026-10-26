@@ -15,10 +15,22 @@
  */
 import type { ParticipantConfig } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
+import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
 import type { RankedCandidate } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
+/**
+ * Resume refusal: the checkpoint is valid but the resume attempt must not
+ * proceed (evidence re-verification failed, frozen call docs mismatched,
+ * sandbox config dropped). Unlike an ordinary failure, a refusal must
+ * NOT consume the checkpoint: JobManager deletes the job record and keeps
+ * the checkpoint so the operator can retry after fixing the cause.
+ */
+export declare class ResumeRefusedError extends Error {
+    name: "ResumeRefusedError";
+    constructor(message: string);
+}
 export interface FrozenParticipant {
     id: string;
     transport: string;
@@ -36,6 +48,19 @@ export interface FrozenParticipant {
     };
     quota_group?: string;
     free_tier?: boolean;
+    /**
+     * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
+     * resume time (ephemeral runtime addressing) — the rebuild takes it
+     * fresh from current config, and the frozen value is validated for
+     * shape only. All other fields govern the rebuilt provider.
+     */
+    restricted_read?: {
+        proxy_url: string;
+        proxy_env_var?: string;
+        home_dir?: string;
+        cover_dirs?: string[];
+        keep_dirs?: string[];
+    };
 }
 export interface FrozenRoster {
     deliberators: string[];
@@ -60,6 +85,20 @@ export interface PendingRoundResponse {
     ok: boolean;
     text?: string;
     error?: string;
+}
+/**
+ * Frozen call docs for one in-flight call (spec §6): the manifest +
+ * snapshot captured at publish time, before spawn. Keyed by participant
+ * id in v1 (one in-flight call per participant per phase) and by the
+ * call key (`what`) in v2. On resume, a re-issued call whose frozen
+ * entry exists must verify the supplier's fresh docs against it
+ * (verifyCallDocs); mismatch or a missing entry for a call that was
+ * in flight → refuse resume. No entry means the call was never issued
+ * (fresh next-phase call), which needs no gate.
+ */
+export interface PendingCallDocs {
+    manifest: DocumentManifest;
+    snapshot: CallSnapshot;
 }
 export interface PendingStage {
     /** Stage in progress: v1 'round:N' | 'summarize' | 'verify' | 'decide'; v2 a phase name. */
@@ -88,6 +127,8 @@ export interface PendingStage {
      * same problem). Absent = no phase-2 mapping frozen yet.
      */
     labelMaps?: Record<string, Record<string, string>>;
+    /** Frozen docs of calls in flight when the checkpoint was written. */
+    callDocs?: Record<string, PendingCallDocs>;
 }
 /** v1 engine state at a completed phase boundary. */
 export interface V1CheckpointState {
@@ -228,6 +269,14 @@ interface CheckpointBase {
     frozen_roster: FrozenRoster;
     runtime_metadata?: EffortDiagnostic[];
     updated_at: string;
+    /**
+     * Security-failure terminal marker (spec §6): a run that aborted on a
+     * security failure must never resume. Engines never write a checkpoint
+     * with this set (they abort instead); the field exists so a checkpoint
+     * that somehow carries it is refused at resume validation, and so the
+     * runner can persist the marker on the job record.
+     */
+    security_failed?: boolean;
 }
 /** v1 checkpoint: max_rounds + full roles are mandatory. */
 export interface CheckpointV1 extends CheckpointBase {
@@ -281,5 +330,14 @@ export declare const V2_CALL_CLASSES: string[];
 /** Validate the v2 engine state inside a checkpoint (shape + phase consistency + cross-references). */
 export declare function validateV2CheckpointState(v: unknown, phase: string): V2CheckpointState;
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
+/**
+ * Old-scheme role-call key → new-scheme `role:...` key (round-5 item P1).
+ * Participant keys (`phase1:<id>`, `phase2:<id>`, `phase6:<id>:r<n>`)
+ * are never renamed. Exception: `phase2:tiebreak` is a BALLOT key when
+ * a deliberator is literally named `tiebreak` (the ballot key never
+ * changed) — it migrates to the role key only when no such deliberator
+ * exists. Unknown keys pass through unchanged.
+ */
+export declare function migrateRoleKey(key: string, deliberators: readonly string[]): string;
 export declare function validateCheckpoint(v: unknown): Checkpoint;
 export {};

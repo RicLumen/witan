@@ -149,6 +149,33 @@ export function validateConfig(config: WitanConfig): void {
       throw new Error(`Participant "${id}": free_tier must be a boolean`);
     }
     if (p.quota_group !== undefined && !p.quota_group.trim()) throw new Error(`Participant "${id}": quota_group must be non-empty`);
+    if (p.restricted_read !== undefined) {
+      const r = p.restricted_read;
+      if (!isObject(r)) throw new Error(`Participant "${id}": restricted_read must be an object`);
+      if (typeof r.proxy_url !== 'string' || !r.proxy_url.trim()) {
+        throw new Error(`Participant "${id}": restricted_read.proxy_url must be a non-empty string`);
+      }
+      for (const field of ['proxy_env_var', 'home_dir'] as const) {
+        if (r[field] !== undefined && typeof r[field] !== 'string') {
+          throw new Error(`Participant "${id}": restricted_read.${field} must be a string`);
+        }
+      }
+      if (r.cover_dirs !== undefined) {
+        if (!Array.isArray(r.cover_dirs) || r.cover_dirs.some((d) => typeof d !== 'string' || !d.trim())) {
+          throw new Error(`Participant "${id}": restricted_read.cover_dirs must be an array of non-empty strings`);
+        }
+      }
+      if (r.keep_dirs !== undefined) {
+        if (!Array.isArray(r.keep_dirs) || r.keep_dirs.some((d) => typeof d !== 'string' || !d.trim())) {
+          throw new Error(`Participant "${id}": restricted_read.keep_dirs must be an array of non-empty strings`);
+        }
+      }
+      // Only claude-code reads this field. Warn rather than silently ignoring:
+      // a user who sets it on another transport must not believe they are sandboxed.
+      if (p.transport !== 'claude-code') {
+        console.error(`[witan] participant "${id}": restricted_read only takes effect for the claude-code transport, ignored here`);
+      }
+    }
   }
 }
 

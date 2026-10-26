@@ -8,6 +8,7 @@ import type { ParticipantConfig } from '../config/types.js';
 import { originalReasoningEffort } from '../config/loader.js';
 import { diagnoseReasoningEffort, type EffortDiagnostic } from '../models/catalog.js';
 import type { AIProvider, ProviderStatus } from './types.js';
+import { isAdmissibleProvider, type EvidenceCapability } from '../admission/evidence.js';
 import { CodexCliProvider } from './cli/codex.js';
 import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
@@ -72,7 +73,16 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
       provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective });
       break;
     case 'claude-code':
-      provider = new ClaudeCodeProvider({ name: id, binary: 'claude', model: cfg.model });
+      provider = new ClaudeCodeProvider({
+        name: id, binary: 'claude', model: cfg.model,
+        restrictedRead: cfg.restricted_read ? {
+          proxyUrl: cfg.restricted_read.proxy_url,
+          proxyEnvVar: cfg.restricted_read.proxy_env_var,
+          homeDir: cfg.restricted_read.home_dir,
+          coverDirs: cfg.restricted_read.cover_dirs,
+          keepDirs: cfg.restricted_read.keep_dirs,
+        } : undefined,
+      });
       break;
     case 'gemini-api':
       provider = new GeminiApiProvider({
@@ -134,7 +144,20 @@ export async function resolveParticipants(
   ids: string[],
   participants: Record<string, ParticipantConfig>,
   create: (id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider = createProvider,
-  options: { signal?: AbortSignal; requireZeroTools?: boolean; onProvider?: (provider: AIProvider) => void } = {}
+  options: {
+    signal?: AbortSignal;
+    /**
+     * Restricted-read evidence admission (spec §8): when set, CLI transports
+     * pass only with verified evidence for this implementation + config
+     * (evidenceByParticipant); tool-free transports pass by construction.
+     * v1 maps failures to degraded-excluded; v2 checks separately and blocks
+     * the whole session, so it must NOT pass this flag (failures would be
+     * swallowed as degraded instead of blocking).
+     */
+    requireRestrictedRead?: boolean;
+    evidenceByParticipant?: Record<string, EvidenceCapability>;
+    onProvider?: (provider: AIProvider) => void;
+  } = {}
 ): Promise<ResolvedParticipant[]> {
   const signal = currentSignal(options.signal);
   const results: ResolvedParticipant[] = [];
@@ -160,12 +183,11 @@ export async function resolveParticipants(
             `configured reasoning_effort "${diag.requested}" for model "${diag.model ?? '(default)'}" (catalog state: unverified). ` +
             `Witan cannot send the value and will not silently drop it; remove reasoning_effort or use a transport with an encoding channel.`,
         };
-      } else if (options.requireZeroTools && provider.toolPolicy !== 'disabled') {
-        status = {
-          available: false,
-          reason: 'tool_policy',
-          detail: `${provider.transport}: deliberation requires verified zero tools and session isolation; toolPolicy=${provider.toolPolicy ?? 'unknown'}. Use a tool-free API transport.`,
-        };
+      } else if (options.requireRestrictedRead) {
+        const verdict = isAdmissibleProvider(provider, options.evidenceByParticipant?.[id]);
+        status = verdict.verified
+          ? await provider.checkAvailability({ signal })
+          : { available: false, reason: verdict.reason ?? 'evidence', detail: verdict.detail };
       } else {
         status = await provider.checkAvailability({ signal });
       }

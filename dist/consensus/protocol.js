@@ -2,14 +2,17 @@ import { createProvider, getEffortDiagnostic, resolveParticipants } from '../pro
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
-import { abortError, currentSignal } from '../utils/cancellation.js';
+import { verifyCallDocs } from '../admission/manifest.js';
+import { abortError, currentSignal, withAbortSignal } from '../utils/cancellation.js';
 import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
 import { NullEmbeddingProvider } from './embedding.js';
 import { AuditLedger } from './audit.js';
 import { BudgetExceeded, CallBudget, TokenBudget, estimateTokens, meteredCall, } from './metering.js';
-import { projectFrozenParticipant, validateCheckpoint, validateV2CheckpointState, V2_PHASE_ORDER, } from '../deliberation/checkpoint.js';
+import { projectFrozenParticipant, ResumeRefusedError, validateCheckpoint, validateV2CheckpointState, V2_PHASE_ORDER, } from '../deliberation/checkpoint.js';
+import { isAdmissibleProvider } from '../admission/evidence.js';
+import { SecurityFailure } from '../admission/security.js';
 function parseJsonBlock(text, ctx, what) {
     if (text === null)
         return null;
@@ -577,7 +580,18 @@ function estimateAdmissionInputs(topic, N0, K, kTop, revoteMax, batchGray, maxPa
     return specs;
 }
 export async function deliberateV2(topic, config, opts = {}) {
-    return withConsensusProviders(async () => {
+    // Run-level cancel scope (round-2 item 4): same contract as v1 — a
+    // security failure aborts the whole run (see the top-level catch),
+    // cancelling in-flight sibling calls instead of letting them complete
+    // after the run died. The outer signal (the job's, via ALS) is
+    // forwarded into the controller so shutdown pauses still propagate.
+    // NOTE: the body below keeps its original indentation (one level less
+    // than the new nesting) to keep this diff minimal.
+    const outer = currentSignal();
+    const runController = new AbortController();
+    if (outer)
+        outer.addEventListener('abort', () => runController.abort(outer.reason), { once: true });
+    return withAbortSignal(runController.signal, () => withConsensusProviders(async () => {
         const emit = opts.onEvent ?? (() => { });
         // ---- 0. Resume validation (item 4 slice 2) ----
         // The checkpoint is the run's identity on resume: topic, frozen
@@ -592,6 +606,9 @@ export async function deliberateV2(topic, config, opts = {}) {
         }
         if (resume && topic !== resume.topic) {
             throw new Error('checkpoint: topic does not match resumeFrom.topic');
+        }
+        if (resume?.security_failed) {
+            throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
         }
         const restored = resume ? validateV2CheckpointState(resume.state, resume.phase) : undefined;
         const resumePhaseIdx = restored ? V2_PHASE_ORDER.indexOf(resume.phase) : -1;
@@ -697,22 +714,158 @@ export async function deliberateV2(topic, config, opts = {}) {
          * would silently re-target them; suppressing re-issues fresh.
          */
         const suppressedRestores = new Set();
+        // A frozen label map is usable only if it covers exactly the current
+        // proposal set, bijectively. Shared by the phase-2 suppression
+        // pre-computation (before the pre-gate) and the phase-2 loop below —
+        // the two MUST agree, or a ballot suppressed by one and restored by
+        // the other would desynchronize the pre-gate's re-issue set.
+        const isValidLabelMap = (reused, pids) => {
+            if (reused === undefined)
+                return false;
+            const vals = Object.values(reused);
+            return vals.length === pids.size && vals.every((v) => pids.has(v)) && new Set(vals).size === vals.length;
+        };
         let pendingPhase = '';
+        // Provider lookup for the phase-start frozen-docs pre-gate, declared
+        // ahead of setPhasePending (which closes over it) and assigned at
+        // provider resolution below (fresh) or roster rebuild (resume).
+        let available;
         const setPhasePending = (phase) => {
             // Tracked unconditionally: restore gating is engine state (which
             // phase is executing), not holder state — a holder-less caller
             // (direct deliberateV2) must still restore, it just cannot pause.
             pendingPhase = phase;
-            if (!opts.pendingHolder)
-                return;
+            // A phase boundary settles every in-flight call of the previous
+            // phase: clear the maps so a stale entry can never pollute the
+            // next phase's pending record or let a later phase reuse an earlier
+            // phase's gate-verified docs (round-2 item 6).
+            inFlightCallDocs.clear();
+            resumeVerifiedDocs.clear();
             const restored = resumePending?.phase === phase ? resumePending : undefined;
-            opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+            if (opts.pendingHolder) {
+                opts.pendingHolder.current = { phase, responses: { ...(restored?.responses ?? {}) } };
+            }
+            // Round-4 item 1: exact roster matching, NOT regex parsing.
+            // Config ids may contain ':' (e.g. 'org:bob'), which [^:]+
+            // cannot parse, and a deliberator literally named 'tiebreak'
+            // collided with the role call's key. The role call is renamed
+            // below to 'role:phase2:tiebreak' (a disjoint role namespace,
+            // so no participant id can collide with it). Callers are the frozen
+            // deliberators (ballots, phase-1 statements, phase-6 confirms
+            // are all issued by deliberators); a what matching no
+            // deliberator is a role call — those are sequential, so their
+            // per-call gates (which know the real caller) run before
+            // dispatch and the pre-gate defers identity to them (docs are
+            // still verified here).
+            const expectedCallerForWhat = (what) => {
+                const deliberators = frozenRoster?.deliberators ?? [];
+                for (const id of deliberators) {
+                    if (what === `phase1:${id}` || what === `phase2:${id}`)
+                        return id;
+                    const prefix = `phase6:${id}:r`;
+                    if (what.startsWith(prefix) && /^\d+$/.test(what.slice(prefix.length)))
+                        return id;
+                }
+                return undefined;
+            };
+            // Round-2 item 2 phase-start pre-gate + item 3 carry-over: verify
+            // EVERY unsettled frozen entry of this phase BEFORE any of its calls
+            // is scheduled (per-call gates alone let an earlier call dispatch
+            // before a later entry's mismatch is found), and carry the unsettled
+            // entries into the in-flight map so a second pause before re-issue
+            // still flushes them. Settled entries are skipped: their outputs
+            // stand and their docs are never re-issued — EXCEPT phase-2
+            // entries the labelMaps check will suppress (round-3 item 1b):
+            // suppression is pre-computed before the phase-2 pre-gate, so
+            // suppressed entries are verified like any unsettled entry. Runs
+            // with or without a holder: the gate must refuse before scheduling
+            // either way.
+            if (restored?.callDocs) {
+                for (const [what, entry] of Object.entries(restored.callDocs)) {
+                    if (restored.responses?.[what] !== undefined && !suppressedRestores.has(what))
+                        continue;
+                    const expected = expectedCallerForWhat(what);
+                    const callerId = expected ?? entry.snapshot.participantId;
+                    if (expected !== undefined && entry.snapshot.participantId !== expected) {
+                        throw new ResumeRefusedError(`checkpoint: frozen call docs for "${what}" belong to "${entry.snapshot.participantId}" but the call is issued by "${expected}"; refusing resume`);
+                    }
+                    const provider = available.get(callerId);
+                    if (!provider) {
+                        throw new ResumeRefusedError(`checkpoint: frozen call docs for unknown participant "${callerId}"; refusing resume`);
+                    }
+                    verifyResumeCallDocs(callerId, provider, what, entry);
+                    inFlightCallDocs.set(what, entry);
+                }
+                syncCallDocs();
+            }
+        };
+        // In-flight restricted-read call docs (spec §6), keyed by the call
+        // key (`what`): captured at publish time via onCallSnapshot, frozen
+        // into pendingHolder.current for the pause flush, verified on resume
+        // for re-issued calls. Gate-verified docs for resumed re-issues are
+        // reused exactly (single supplier invocation per re-issued call).
+        const inFlightCallDocs = new Map();
+        const resumeVerifiedDocs = new Map();
+        const syncCallDocs = () => {
+            const cur = opts.pendingHolder?.current;
+            if (!cur)
+                return;
+            const docs = Object.fromEntries(inFlightCallDocs);
+            if (Object.keys(docs).length > 0)
+                cur.callDocs = docs;
+            else
+                delete cur.callDocs;
+        };
+        // Spec §6 resume gate, run before the call is scheduled: a re-issued
+        // call with frozen docs verifies the supplier's docs against them.
+        // Throws ResumeRefusedError refusing resume; the checkpoint is
+        // untouched. No frozen entry means the call was never issued (fresh
+        // call) — no gate. The snapshot's participant × phase must match this
+        // call ('unknown' is the pre-fix legacy value and skips the phase
+        // check, but the docs check still applies). Cache-aware: a phase-start
+        // pre-gate that already verified this call's docs populates the cache,
+        // and the per-call gate re-verifies against the cached docs instead of
+        // calling the supplier a second time.
+        const verifyResumeCallDocs = (providerId, provider, what, frozen) => {
+            if (!frozen)
+                return;
+            const binding = provider.restrictedReadBinding?.();
+            if (!binding)
+                return;
+            if (frozen.snapshot.participantId !== providerId) {
+                throw new ResumeRefusedError(`checkpoint: frozen call docs for participant "${frozen.snapshot.participantId}" do not belong to "${providerId}"; refusing resume`);
+            }
+            // Round-3 item 5: 'unknown' is a legacy wildcard ONLY for
+            // pre-fix empty-docs snapshots (empty manifest + unknown phase).
+            const isLegacyUnknown = frozen.snapshot.phase === 'unknown' && frozen.manifest.entries.length === 0;
+            if (!isLegacyUnknown && frozen.snapshot.phase !== pendingPhase) {
+                throw new ResumeRefusedError(`checkpoint: frozen call docs phase "${frozen.snapshot.phase}" does not match current phase "${pendingPhase}"; refusing resume`);
+            }
+            const cached = resumeVerifiedDocs.get(what);
+            if (cached) {
+                const cachedCheck = verifyCallDocs(frozen.snapshot, frozen.manifest, cached);
+                if (!cachedCheck.ok) {
+                    throw new ResumeRefusedError(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${cachedCheck.reason}); refusing resume`);
+                }
+                return;
+            }
+            const fresh = opts.restrictedReadDocs?.(providerId, pendingPhase) ?? [];
+            const check = verifyCallDocs(frozen.snapshot, frozen.manifest, fresh);
+            if (!check.ok) {
+                throw new ResumeRefusedError(`checkpoint: frozen call docs mismatch for participant "${providerId}" on resume (${check.reason}); refusing resume`);
+            }
+            resumeVerifiedDocs.set(what, fresh);
         };
         const recordPending = (what, resp) => {
             const cur = opts.pendingHolder?.current;
             if (cur && cur.phase === pendingPhase) {
                 cur.responses = { ...(cur.responses ?? {}), [what]: resp };
             }
+            // Settled: drop the in-flight entry so it cannot leak into a
+            // later phase's pending record. (Abort-cancelled calls skip
+            // recordPending, so their entries survive for the pause flush.)
+            inFlightCallDocs.delete(what);
+            syncCallDocs();
         };
         const call = async (cls, providerId, provider, prompt, what, extra = {}) => {
             const restored = resumePending?.phase === pendingPhase && !suppressedRestores.has(what)
@@ -721,8 +874,20 @@ export async function deliberateV2(topic, config, opts = {}) {
             if (restored) {
                 return restored.ok ? (restored.text ?? null) : null;
             }
+            // Spec §6 resume gate (see verifyResumeCallDocs above): re-issued
+            // calls with frozen docs verify before scheduling.
+            verifyResumeCallDocs(providerId, provider, what, resumePending?.phase === pendingPhase ? resumePending.callDocs?.[what] : undefined);
+            const verifiedDocs = resumeVerifiedDocs.get(what);
             const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
                 scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
+                // Per-call docs bound to participant × current phase (spec §6):
+                // pendingPhase is set by setPhasePending at each phase's start, so
+                // every fresh call carries its own phase key. Restored calls return
+                // above and never reach the supplier. A gate-verified re-issue
+                // reuses exactly the verified docs.
+                docs: verifiedDocs ?? opts.restrictedReadDocs?.(providerId, pendingPhase),
+                phase: pendingPhase,
+                onCallSnapshot: (snap) => { inFlightCallDocs.set(what, snap); syncCallDocs(); },
             });
             // Caller abort stops the run (v1 rule): meteredCall absorbs an
             // abort as a per-call null, but a cancelled run must NOT degrade
@@ -1014,7 +1179,6 @@ export async function deliberateV2(topic, config, opts = {}) {
         };
         try {
             // ---- 1. Admission (fresh) or frozen-roster rebuild (resume) ----
-            let available;
             let deliberators;
             // Narrowed to AIProvider by the unavailable-decider guard below (fresh) / getP (resume).
             let deciderProvider;
@@ -1022,7 +1186,7 @@ export async function deliberateV2(topic, config, opts = {}) {
             if (resume) {
                 frozenRoster = resume.frozen_roster;
                 if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
-                    throw new Error('checkpoint: frozen base_url carried embedded auth; refusing resume');
+                    throw new ResumeRefusedError('checkpoint: frozen base_url carried embedded auth; refusing resume');
                 }
                 // Pre-scheduling credential boundary (mirrors v1): a frozen
                 // participant whose credential no longer resolves refuses the
@@ -1035,10 +1199,13 @@ export async function deliberateV2(topic, config, opts = {}) {
                 for (const p of frozenRoster.participants) {
                     const current = config.participants[p.id];
                     if (!current) {
-                        throw new Error(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
+                        throw new ResumeRefusedError(`checkpoint: participant "${p.id}" is no longer configured; refusing resume`);
                     }
                     if (p.had_credential && (current.api_key === undefined || current.api_key === '')) {
-                        throw new Error(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
+                        throw new ResumeRefusedError(`checkpoint: credential for participant "${p.id}" no longer resolves; refusing resume`);
+                    }
+                    if (p.restricted_read && !current.restricted_read) {
+                        throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
                     }
                     const cfg = {
                         transport: p.transport,
@@ -1049,9 +1216,24 @@ export async function deliberateV2(topic, config, opts = {}) {
                         quota: p.quota,
                         quota_group: p.quota_group,
                         free_tier: p.free_tier,
+                        // Frozen sandbox shape governs; only the proxy URL is fresh
+                        // (ephemeral runtime addressing, like credentials).
+                        restricted_read: p.restricted_read ? {
+                            ...p.restricted_read,
+                            proxy_url: current.restricted_read.proxy_url,
+                        } : undefined,
                         api_key: current.api_key,
                     };
                     providers.set(p.id, create(p.id, cfg, p.reasoning_effort));
+                }
+                // Spec §6 resume gate: re-verify evidence for every frozen-roster
+                // participant against the rebuilt provider BEFORE any scheduling.
+                for (const p of frozenRoster.participants) {
+                    const provider = providers.get(p.id);
+                    const verdict = isAdmissibleProvider(provider, opts.evidenceByParticipant?.[p.id]);
+                    if (!verdict.verified) {
+                        throw new ResumeRefusedError(`checkpoint: restricted-read evidence re-verification failed for participant "${p.id}" on resume; refusing resume (${verdict.detail ?? verdict.reason ?? 'evidence'})`);
+                    }
                 }
                 const getP = (id) => {
                     const pr = providers.get(id);
@@ -1091,21 +1273,23 @@ export async function deliberateV2(topic, config, opts = {}) {
                     degraded.push({ id: r.id, reason: r.status.reason, detail: r.status.detail });
                     emit(`participant ${r.id} unavailable (${r.status.reason}), excluded`);
                 }
-                // ---- R-02 zero-tool 准入（§2 P5）：只有可验证无工具的 transport 能进 v2 ----
-                const toolOffenders = [];
+                // ---- restricted-read evidence admission (spec §8): tool-free transports
+                // pass by construction; CLI transports need verified evidence for this
+                // implementation + config. Failure blocks the whole session (v1 differs:
+                // it excludes-and-continues) ----
+                const evidenceOffenders = [];
                 for (const r of resolved) {
                     if (!needed.includes(r.id) || !r.status.available)
                         continue;
-                    const policy = r.provider.toolPolicy ?? 'unknown';
-                    audit.record('toolfree_check', { participant: r.id, transport: r.provider.transport, toolPolicy: policy });
-                    if (policy !== 'disabled')
-                        toolOffenders.push(`${r.id} (transport=${r.provider.transport}, toolPolicy=${policy})`);
+                    const verdict = isAdmissibleProvider(r.provider, opts.evidenceByParticipant?.[r.id]);
+                    audit.record('evidence_check', { participant: r.id, transport: r.provider.transport, toolPolicy: r.provider.toolPolicy ?? 'unknown', verified: verdict.verified });
+                    if (!verdict.verified)
+                        evidenceOffenders.push(`${r.id} (transport=${r.provider.transport}, ${verdict.detail ?? verdict.reason ?? 'evidence'})`);
                 }
-                if (toolOffenders.length > 0) {
-                    phases.push({ phase: 'admission', status: 'failed', detail: 'zero-tool' });
-                    return blocked('provider_failure', `zero-tool admission failed (§2 P5): ${toolOffenders.join('; ')}. ` +
-                        `v2 requires providers with verifiably disabled tools (API transports); ` +
-                        `CLI transports keep native tool capability inside their sandbox and cannot be used for v2 deliberation.`, 'quorum_failed');
+                if (evidenceOffenders.length > 0) {
+                    phases.push({ phase: 'admission', status: 'failed', detail: 'evidence' });
+                    return blocked('provider_failure', `restricted-read evidence admission failed: ${evidenceOffenders.join('; ')}. ` +
+                        `v2 requires tool-free transports or CLI transports with verified restricted-read evidence for this implementation + config.`, 'quorum_failed');
                 }
                 deliberators = config.roles.deliberators
                     .map((id) => ({ id, provider: available.get(id) }))
@@ -1254,6 +1438,23 @@ export async function deliberateV2(topic, config, opts = {}) {
             }
             // ---- Phase 2：摘要盲投 ----
             if (!completed('phase2')) {
+                // Round-3 item 1b: the pre-gate runs before the labelMaps loop,
+                // but suppression (a restored ballot re-issued fresh under a new
+                // shuffle) is decided by that loop. Pre-compute suppression with
+                // the SAME validity formula, so the pre-gate verifies suppressed
+                // entries like any unsettled entry; the loop later re-adds the
+                // same keys (Set.add is idempotent) and drops the seeded holder
+                // copies.
+                if (resumePending?.phase === 'phase2') {
+                    const pids = new Set(proposals.map((x) => x.proposal_id));
+                    for (const p of proposals) {
+                        const key = `phase2:${p.author}`;
+                        if (resumePending.responses?.[key] !== undefined
+                            && !isValidLabelMap(resumePending.labelMaps?.[p.author], pids)) {
+                            suppressedRestores.add(key);
+                        }
+                    }
+                }
                 setPhasePending('phase2');
                 emit('phase 2/6: blind ballot on summaries');
                 // Item 4 slice 3: the anonymized label mapping is per-voter
@@ -1280,11 +1481,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     // (Proposals are restored from the checkpoint, so the current
                     // set IS the paused run's set; the check is exact, not fuzzy.)
                     const pids = new Set(proposals.map((x) => x.proposal_id));
-                    const vals = reused ? Object.values(reused) : [];
-                    const validMap = reused !== undefined
-                        && vals.length === pids.size
-                        && vals.every((v) => pids.has(v))
-                        && new Set(vals).size === vals.length;
+                    const validMap = isValidLabelMap(reused, pids);
                     if (validMap) {
                         for (const [label, pid] of Object.entries(reused))
                             mapping.set(label, pid);
@@ -1381,7 +1578,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     if (straddles) {
                         const tied = ranked.filter((c) => c.top1 === lastIn.top1 && c.score === lastIn.score).map((c) => c.proposalId);
                         emit(`tie at selection boundary (${tied.join(',')}), decider tie-break`);
-                        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'phase2:tiebreak');
+                        const text = await call('tiebreak', deciderId, deciderProvider, TIEBREAK_PROMPT(topic, tied), 'role:phase2:tiebreak');
                         const raw = parseJsonBlock(text, ctx, 'phase2:tiebreak');
                         const ordered = raw?.ordered_ids;
                         const isPermutation = Array.isArray(ordered) && ordered.length === tied.length &&
@@ -1553,7 +1750,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             return { pairId: `pair-${i + 1}`, a: side(envA), b: side(envB) };
                         });
                         const sentIds = new Set(mats.map((m) => m.pairId));
-                        const text = await call('gray', deciderId, deciderProvider, GRAY_ZONE_PROMPT(mats), 'phase3:gray');
+                        const text = await call('gray', deciderId, deciderProvider, GRAY_ZONE_PROMPT(mats), 'role:phase3:gray');
                         const raw = parseJsonBlock(text, ctx, 'phase3:gray');
                         const verdicts = raw?.verdicts ?? {};
                         const diffs = raw?.diff_fields ?? {};
@@ -1743,7 +1940,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     let previousActions;
                     for (let round = 1; round <= R; round++) {
                         // 主张者草案（统一 risk_handling schema，R-08）
-                        const draftText = await call('advocate', advocateId, advocateProvider, ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal + (previousActions ? `\n当前行动草案：\n${JSON.stringify(previousActions)}` : ''), riskText(dirRisks(d))), `phase4:${d.direction_id}:advocate`);
+                        const draftText = await call('advocate', advocateId, advocateProvider, ADVOCATE_PROMPT(topic, repEnv.data.direction, repEnv.data.proposal + (previousActions ? `\n当前行动草案：\n${JSON.stringify(previousActions)}` : ''), riskText(dirRisks(d))), `role:phase4:${d.direction_id}:advocate`);
                         const draftRaw = parseJsonBlock(draftText, ctx, `phase4:${d.direction_id}:advocate`);
                         const draftActions = draftRaw ? validateActionItems(draftRaw.action_items, riskIds(), `phase4:${d.direction_id}:advocate`, ctx) : null;
                         if (!draftRaw || !draftActions) {
@@ -1774,7 +1971,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                                     continue;
                                 const cls = attempt === 0 ? 'critic' : 'substitute';
                                 attempt++;
-                                const reviewText = await call(cls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'), riskTextFull(reviewScope, draftActions, draftHash), cid !== criticId || independent), `phase4:${d.direction_id}:critic`);
+                                const reviewText = await call(cls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'), riskTextFull(reviewScope, draftActions, draftHash), cid !== criticId || independent), `role:phase4:${d.direction_id}:critic`);
                                 const parsed = parseJsonBlock(reviewText, ctx, `phase4:${d.direction_id}:critic`);
                                 // R-10：严格校验（verdict 必填；{"new_risks":[]} 这类不完整 JSON 不算完成审查）
                                 const valid = validateCriticOutput(parsed, reviewScope, `phase4:${d.direction_id}:critic`, ctx);
@@ -1831,7 +2028,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                         // 至多一次修正（R-08/R-09：修正与复核同一 risk schema；复核解析 new_risks）
                         if (blocking.size > 0) {
                             emit(`direction ${d.direction_id}: ${blocking.size} blocking risk(s), one fix round`);
-                            const fixText = await call('fix4', advocateId, advocateProvider, FIX_PROMPT(topic, repEnv.data.direction, riskText(dirRisks(d).filter((r) => blocking.has(r.source_risk_id))), `${repEnv.data.proposal}\n${JSON.stringify(draftActions)}`), `phase4:${d.direction_id}:fix`);
+                            const fixText = await call('fix4', advocateId, advocateProvider, FIX_PROMPT(topic, repEnv.data.direction, riskText(dirRisks(d).filter((r) => blocking.has(r.source_risk_id))), `${repEnv.data.proposal}\n${JSON.stringify(draftActions)}`), `role:phase4:${d.direction_id}:fix`);
                             const fixRaw = parseJsonBlock(fixText, ctx, `phase4:${d.direction_id}:fix`);
                             const fixActions = fixRaw ? validateActionItems(fixRaw.action_items, riskIds(), `phase4:${d.direction_id}:fix`, ctx) : null;
                             if (!fixRaw || !fixActions) {
@@ -1860,7 +2057,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                                     continue;
                                 const reCls = reAttempt === 0 ? 'fixReview4' : 'substitute';
                                 reAttempt++;
-                                const reText = await call(reCls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent), `phase4:${d.direction_id}:fixReview`);
+                                const reText = await call(reCls, cid, cp, CRITIC_PROMPT(topic, repEnv.data.direction, draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent), `role:phase4:${d.direction_id}:fixReview`);
                                 const parsed = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`);
                                 // R-10：复核同样严格校验，不完整 JSON 不算完成
                                 const valid = validateCriticOutput(parsed, fixReviewScope, `phase4:${d.direction_id}:fixReview`, ctx);
@@ -1901,7 +2098,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             for (const id of reNewBlockers)
                                 still.add(id);
                             if (still.size > 0) {
-                                await disposeOpenBlockers(d, draftActions, dirRisks(d), new Set(), `phase4:${d.direction_id}:riskDisposition`);
+                                await disposeOpenBlockers(d, draftActions, dirRisks(d), new Set(), `role:phase4:${d.direction_id}:riskDisposition`);
                                 for (const id of still) {
                                     if (risks.find((r) => r.source_risk_id === id)?.status !== 'open')
                                         still.delete(id);
@@ -2016,7 +2213,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             top1: d.top1,
                             score: d.score,
                         };
-                    }), dissentEvidence, filteredSuperset), 'phase5:decider');
+                    }), dissentEvidence, filteredSuperset), 'role:phase5:decider');
                     const raw = parseJsonBlock(text, ctx, 'phase5:decider');
                     if (!raw) {
                         phases.push({ phase: 'phase5', status: 'failed', detail: 'decider output unparseable' });
@@ -2159,7 +2356,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     mayReject.add(r.source_risk_id); // 仅允许基于完整材料提交明确的不适用证据，默认仍 open。
                 }
                 applyRiskDecisions(selectedRiskDecisions, risks.filter((r) => selectionRiskScope.has(r.source_risk_id)), finalPkg.actions, deciderId, c2.risk_accept_authority === 'decider', mayReject, 'phase5:decider', ctx);
-                await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'phase5:riskDisposition');
+                await disposeOpenBlockers(selectedDir0, finalPkg.actions, risks, mayReject, 'role:phase5:riskDisposition');
                 // ---- 最终包快照（R-14）：不可变、规范化；哈希对快照计算 ----
                 // repProposal / buildSnapshot are hoisted (Phase 6 revisions rebuild
                 // the snapshot too); here they just run against Phase 5's values.
@@ -2306,7 +2503,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     }
                     const draftText = renderPackageText();
                     const blockerText = blockerRisks.map((r) => `- ${r.source_risk_id}: ${r.text}`).join('\n');
-                    const revText = await call('revise6', advocateId, advProvider, FIX_PROMPT(topic, selectedDirectionId, `确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`, `${repProposal().data.proposal}\n${draftText}`), 'phase6:revise');
+                    const revText = await call('revise6', advocateId, advProvider, FIX_PROMPT(topic, selectedDirectionId, `确认轮中新发现的阻断风险（必须处理）：\n${blockerText}`, `${repProposal().data.proposal}\n${draftText}`), 'role:phase6:revise');
                     const revRaw = parseJsonBlock(revText, ctx, 'phase6:revise');
                     if (!revRaw)
                         return false;
@@ -2321,7 +2518,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     // R-08：修订复核的批评者同样看到完整 handling 证据（绑定修订草案版本）
                     const revDraftHash = actionDraftHash(revisedActions);
                     const revisionScope = [...risks];
-                    const critText = await call('revise6Review', criticId, criProvider, CRITIC_PROMPT(topic, selectedDirectionId, revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(revisionScope, revisedActions, revDraftHash), true), 'phase6:review');
+                    const critText = await call('revise6Review', criticId, criProvider, CRITIC_PROMPT(topic, selectedDirectionId, revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'), riskTextFull(revisionScope, revisedActions, revDraftHash), true), 'role:phase6:review');
                     const critRaw = parseJsonBlock(critText, ctx, 'phase6:review');
                     // R-10：修订复核同样严格校验
                     const critValid = validateCriticOutput(critRaw, revisionScope, 'phase6:review', ctx);
@@ -2406,7 +2603,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                 // 低于阈值 → decider 授权调用（整场 ≤1 次）；refuse/undecidable → deadlock；调用失败 → blocked
                 authorized = null;
                 if (level === null) {
-                    const text = await call('authorize', deciderId, deciderProvider, AUTHORIZE_PROMPT(topic, material_hash, `A=${finalA}, W_E=${W_E}, respondents=${respondents}`, dissentItems.map((d) => `- ${d.direction_id}: ${d.rejected_because}`).join('\n') || '(无)', renderPackageText(), snapshot.risks.filter((r) => r.status === 'open').map((r) => `- ${r.source_risk_id} [${r.severity}]: ${r.text}`).join('\n') || '(无)'), 'phase6:authorize');
+                    const text = await call('authorize', deciderId, deciderProvider, AUTHORIZE_PROMPT(topic, material_hash, `A=${finalA}, W_E=${W_E}, respondents=${respondents}`, dissentItems.map((d) => `- ${d.direction_id}: ${d.rejected_because}`).join('\n') || '(无)', renderPackageText(), snapshot.risks.filter((r) => r.status === 'open').map((r) => `- ${r.source_risk_id} [${r.severity}]: ${r.text}`).join('\n') || '(无)'), 'role:phase6:authorize');
                     const raw = parseJsonBlock(text, ctx, 'phase6:authorize');
                     const v = raw?.verdict;
                     authorized = v === 'authorize' || v === 'refuse' || v === 'undecidable' ? v : null;
@@ -2523,8 +2720,18 @@ export async function deliberateV2(topic, config, opts = {}) {
             // A cancelled run is not a result: rethrow so the caller sees the
             // abort (JobManager pause-marks) instead of a blocked settlement
             // that would delete the pause checkpoint. No terminal audit event:
-            // the run is paused, not terminal.
+            // the run is paused, not terminal. Security failures likewise
+            // rethrow: they are run-fatal, never a blocked result.
             if (currentSignal()?.aborted)
+                throw err;
+            if (err instanceof SecurityFailure) {
+                // Run-level cancel (round-2 item 4): abort the run controller so
+                // in-flight sibling calls are cancelled before this rethrow
+                // settles the run's promise.
+                runController.abort();
+                throw err;
+            }
+            if (err instanceof ResumeRefusedError)
                 throw err;
             if (err instanceof BudgetExceeded) {
                 audit.record('terminal', { status: 'blocked', block_reason: 'budget_exhausted', detail: err.detail ?? err.message });
@@ -2540,5 +2747,5 @@ export async function deliberateV2(topic, config, opts = {}) {
                 block_reason: 'provider_failure',
             });
         }
-    });
+    }));
 }

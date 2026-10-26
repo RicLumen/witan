@@ -1,0 +1,93 @@
+/**
+ * Host-side auth proxy (spec §5 auth zone).
+ *
+ * The proxy lives OUTSIDE the sandbox and holds credentials. The sandboxed
+ * CLI only ever sees the proxy URL (via env); no credential travels into
+ * the sandbox env or files, so even a /proc or env leak inside cannot
+ * expose one. The proxy is therefore inside the trusted computing base:
+ * it must be minimal, forward-only, and must never log request or
+ * response bodies (it touches deliberation content).
+ *
+ * Rules, all fail-closed:
+ * - binds 127.0.0.1 only (loopback; the sandbox reaches it via share-net);
+ * - forwards only to the single configured target base URL, only for
+ *   allowlisted (method, exact path) pairs (default: POST /v1/messages
+ *   only — a prefix allowlist would also admit sibling endpoints and
+ *   any method, e.g. GET /v1/models or POST /v1/admin);
+ * - overwrites any incoming Authorization with the configured credential
+ *   (the CLI is configured without credentials, so none should arrive);
+ * - overwrites any incoming x-api-key with the same credential (Anthropic
+ *   authenticates on x-api-key, not Authorization: overwriting only
+ *   Authorization would let a CLI-supplied x-api-key reach the backend
+ *   unpinned, defeating the proxy as the single credential holder);
+ * - strips set-cookie / authorization from responses (defense in depth);
+ * - streams bodies (no buffering, no size cap beyond what the endpoints
+ *   themselves enforce); any transport error fails the request, never
+ *   falls back to a direct connection.
+ */
+import { createServer, request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
+export function isEndpointAllowed(method, path, endpoints) {
+    const clean = path.split('?')[0];
+    const m = (method ?? '').toUpperCase();
+    return endpoints.some((e) => e.method.toUpperCase() === m && e.path === clean);
+}
+export async function startAuthProxy(options) {
+    const target = new URL(options.targetBaseUrl);
+    const endpoints = options.allowedEndpoints ?? [{ method: 'POST', path: '/v1/messages' }];
+    if (!options.apiKey)
+        throw new Error('auth proxy requires a credential (held host-side only)');
+    const requestFn = target.protocol === 'https:' ? httpsRequest : target.protocol === 'http:' ? httpRequest : null;
+    if (!requestFn)
+        throw new Error(`unsupported target protocol: ${target.protocol}`);
+    const server = createServer((req, res) => {
+        const path = req.url ?? '/';
+        if (!isEndpointAllowed(req.method, path, endpoints)) {
+            res.writeHead(404, { 'content-type': 'text/plain' });
+            res.end('endpoint not allowed by auth proxy');
+            return;
+        }
+        const headers = {};
+        for (const [key, value] of Object.entries(req.headers)) {
+            if (value === undefined || HOP_HEADERS.has(key.toLowerCase()))
+                continue;
+            headers[key] = value;
+        }
+        headers.authorization = `Bearer ${options.apiKey}`;
+        headers['x-api-key'] = options.apiKey;
+        const upstream = requestFn({
+            protocol: target.protocol,
+            hostname: target.hostname,
+            port: target.port ? Number(target.port) : undefined,
+            path: `${target.pathname.replace(/\/$/, '')}${path}`,
+            method: req.method,
+            headers,
+        }, (upstreamRes) => {
+            const outHeaders = {};
+            for (const [key, value] of Object.entries(upstreamRes.headers)) {
+                if (value === undefined || HOP_HEADERS.has(key.toLowerCase()))
+                    continue;
+                if (key.toLowerCase() === 'set-cookie' || key.toLowerCase() === 'authorization')
+                    continue;
+                outHeaders[key] = value;
+            }
+            res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
+            upstreamRes.pipe(res);
+        });
+        upstream.on('error', (err) => {
+            if (!res.headersSent)
+                res.writeHead(502, { 'content-type': 'text/plain' });
+            res.end(`auth proxy upstream error: ${err.message}`);
+        });
+        req.pipe(upstream);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string')
+        throw new Error('auth proxy failed to bind loopback');
+    return {
+        url: `http://127.0.0.1:${address.port}`,
+        close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    };
+}

@@ -7,6 +7,7 @@
 import type { ParticipantConfig } from '../config/types.js';
 import { type EffortDiagnostic } from '../models/catalog.js';
 import type { AIProvider, ProviderStatus } from './types.js';
+import { type EvidenceCapability } from '../admission/evidence.js';
 /** Own resources across every exit. A nonthrowing cleanup reporter preserves the run's outcome. */
 export declare function withProviderScope<T>(fn: () => Promise<T>, onDisposeError?: (error: AggregateError) => void): Promise<T>;
 export declare function getEffortDiagnostic(provider: AIProvider): EffortDiagnostic | undefined;
@@ -37,6 +38,15 @@ export declare const EFFORT_ENCODING_CHANNELS: Set<string>;
 /** Build providers for the given ids and check each one's availability. */
 export declare function resolveParticipants(ids: string[], participants: Record<string, ParticipantConfig>, create?: (id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider, options?: {
     signal?: AbortSignal;
-    requireZeroTools?: boolean;
+    /**
+     * Restricted-read evidence admission (spec §8): when set, CLI transports
+     * pass only with verified evidence for this implementation + config
+     * (evidenceByParticipant); tool-free transports pass by construction.
+     * v1 maps failures to degraded-excluded; v2 checks separately and blocks
+     * the whole session, so it must NOT pass this flag (failures would be
+     * swallowed as degraded instead of blocking).
+     */
+    requireRestrictedRead?: boolean;
+    evidenceByParticipant?: Record<string, EvidenceCapability>;
     onProvider?: (provider: AIProvider) => void;
 }): Promise<ResolvedParticipant[]>;

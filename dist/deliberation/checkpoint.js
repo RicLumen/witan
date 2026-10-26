@@ -1,7 +1,21 @@
+import { manifestIdForEntries } from '../admission/manifest.js';
 // Runtime imports from host.js are cycle-free (host imports only
 // node:crypto and type-only modules); the validator recomputes the
 // material hash and the consensus level instead of trusting them.
 import { canonicalize, computeConsensusLevel, materialHash, requiredDissentIds, sha256Hex, } from '../consensus/host.js';
+/**
+ * Resume refusal: the checkpoint is valid but the resume attempt must not
+ * proceed (evidence re-verification failed, frozen call docs mismatched,
+ * sandbox config dropped). Unlike an ordinary failure, a refusal must
+ * NOT consume the checkpoint: JobManager deletes the job record and keeps
+ * the checkpoint so the operator can retry after fixing the cause.
+ */
+export class ResumeRefusedError extends Error {
+    name = 'ResumeRefusedError';
+    constructor(message) {
+        super(message);
+    }
+}
 // ------------------------------------------------------- frozen projection
 const USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/;
 /**
@@ -65,6 +79,19 @@ export function projectFrozenParticipant(id, cfg) {
         out.quota_group = cfg.quota_group;
     if (cfg.free_tier !== undefined)
         out.free_tier = cfg.free_tier;
+    // Field-by-field, same rule as quota: never spread the whole object.
+    if (cfg.restricted_read !== undefined) {
+        const rr = { proxy_url: cfg.restricted_read.proxy_url };
+        if (cfg.restricted_read.proxy_env_var !== undefined)
+            rr.proxy_env_var = cfg.restricted_read.proxy_env_var;
+        if (cfg.restricted_read.home_dir !== undefined)
+            rr.home_dir = cfg.restricted_read.home_dir;
+        if (cfg.restricted_read.cover_dirs !== undefined)
+            rr.cover_dirs = [...cfg.restricted_read.cover_dirs];
+        if (cfg.restricted_read.keep_dirs !== undefined)
+            rr.keep_dirs = [...cfg.restricted_read.keep_dirs];
+        out.restricted_read = rr;
+    }
     out.had_credential = cfg.api_key !== undefined && cfg.api_key !== '';
     return out;
 }
@@ -138,6 +165,31 @@ function validatePending(v) {
         }
         pending.labelMaps = labelMaps;
     }
+    if (v.callDocs !== undefined) {
+        if (!isObj(v.callDocs))
+            fail('pending.callDocs must be an object');
+        const callDocs = {};
+        for (const [k, entry] of Object.entries(v.callDocs)) {
+            if (!isObj(entry) || !isObj(entry.manifest) || !isObj(entry.snapshot))
+                fail(`pending.callDocs[${k}] must be { manifest, snapshot }`);
+            const m = entry.manifest;
+            if (typeof m.id !== 'string' || !m.id || !Array.isArray(m.entries) ||
+                m.entries.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.bytes !== 'number' || typeof e.sha256 !== 'string')) {
+                fail(`pending.callDocs[${k}].manifest must be { id, entries: [{ name, bytes, sha256 }] }`);
+            }
+            const s = entry.snapshot;
+            if (typeof s.snapshotId !== 'string' || !s.snapshotId || typeof s.manifestId !== 'string' ||
+                typeof s.participantId !== 'string' || typeof s.phase !== 'string' || typeof s.issuedAt !== 'number') {
+                fail(`pending.callDocs[${k}].snapshot must be { snapshotId, manifestId, participantId, phase, issuedAt }`);
+            }
+            if (s.manifestId !== m.id)
+                fail(`pending.callDocs[${k}].snapshot.manifestId must equal manifest.id`);
+            if (manifestIdForEntries(m.entries) !== m.id)
+                fail(`pending.callDocs[${k}].manifest entries inconsistent with manifest.id`);
+            callDocs[k] = entry;
+        }
+        pending.callDocs = callDocs;
+    }
     if (v.result !== undefined) {
         if (!isObj(v.result) || typeof v.result.ok !== 'boolean')
             fail('pending.result.ok must be a boolean');
@@ -199,6 +251,18 @@ function validateFrozenRoster(v, protocol) {
             (p.quota.rpm !== undefined && typeof p.quota.rpm !== 'number') ||
             (p.quota.rpd !== undefined && typeof p.quota.rpd !== 'number')) {
             fail('frozen_roster.participants[].quota must contain only numeric rpm/rpd');
+        }
+    }
+    for (const p of v.participants) {
+        if (!isObj(p) || p.restricted_read === undefined)
+            continue;
+        const rr = p.restricted_read;
+        if (!isObj(rr) || typeof rr.proxy_url !== 'string' || !rr.proxy_url ||
+            (rr.proxy_env_var !== undefined && typeof rr.proxy_env_var !== 'string') ||
+            (rr.home_dir !== undefined && typeof rr.home_dir !== 'string') ||
+            (rr.cover_dirs !== undefined && (!Array.isArray(rr.cover_dirs) || rr.cover_dirs.some((d) => typeof d !== 'string'))) ||
+            (rr.keep_dirs !== undefined && (!Array.isArray(rr.keep_dirs) || rr.keep_dirs.some((d) => typeof d !== 'string')))) {
+            fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
         }
     }
     return v;
@@ -913,6 +977,68 @@ export function validateV2CheckpointState(v, phase) {
     return v;
 }
 /** Validate an unknown value as a Checkpoint; throws with a precise reason. Never accepts secrets. */
+/**
+ * Old-scheme role-call key → new-scheme `role:...` key (round-5 item P1).
+ * Participant keys (`phase1:<id>`, `phase2:<id>`, `phase6:<id>:r<n>`)
+ * are never renamed. Exception: `phase2:tiebreak` is a BALLOT key when
+ * a deliberator is literally named `tiebreak` (the ballot key never
+ * changed) — it migrates to the role key only when no such deliberator
+ * exists. Unknown keys pass through unchanged.
+ */
+export function migrateRoleKey(key, deliberators) {
+    if (key === 'phase2:tiebreak')
+        return deliberators.includes('tiebreak') ? key : 'role:phase2:tiebreak';
+    // Round-6 item P1: the round-5 build used 'phase2:tiebreak:decider'
+    // as the role key — checkpoints written by that build carry it.
+    // Same ballot exception: a deliberator literally named
+    // 'tiebreak:decider' keeps its ballot key.
+    if (key === 'phase2:tiebreak:decider')
+        return deliberators.includes('tiebreak:decider') ? key : 'role:phase2:tiebreak';
+    if (key === 'phase3:gray' || key === 'phase5:decider' || key === 'phase5:riskDisposition'
+        || key === 'phase6:revise' || key === 'phase6:review' || key === 'phase6:authorize')
+        return `role:${key}`;
+    if (key.startsWith('phase4:') && /:(advocate|critic|fix|fixReview|riskDisposition)$/.test(key))
+        return `role:${key}`;
+    return key;
+}
+function migrateRoleKeys(pending, deliberators) {
+    // New-scheme keys win regardless of insertion order: copy them first,
+    // then migrate old keys only into vacant slots.
+    if (pending.responses !== undefined) {
+        const migrated = {};
+        for (const [k, r] of Object.entries(pending.responses)) {
+            if (k.startsWith('role:'))
+                migrated[k] = r;
+        }
+        for (const [k, r] of Object.entries(pending.responses)) {
+            if (k.startsWith('role:'))
+                continue;
+            const nk = migrateRoleKey(k, deliberators);
+            if (nk === k)
+                migrated[k] = r;
+            else if (!(nk in migrated))
+                migrated[nk] = r;
+        }
+        pending.responses = migrated;
+    }
+    if (pending.callDocs !== undefined) {
+        const migrated = {};
+        for (const [k, e] of Object.entries(pending.callDocs)) {
+            if (k.startsWith('role:'))
+                migrated[k] = e;
+        }
+        for (const [k, e] of Object.entries(pending.callDocs)) {
+            if (k.startsWith('role:'))
+                continue;
+            const nk = migrateRoleKey(k, deliberators);
+            if (nk === k)
+                migrated[k] = e;
+            else if (!(nk in migrated))
+                migrated[nk] = e;
+        }
+        pending.callDocs = migrated;
+    }
+}
 export function validateCheckpoint(v) {
     if (!isObj(v))
         fail('top level must be an object');
@@ -933,6 +1059,9 @@ export function validateCheckpoint(v) {
         topic: reqString(v.topic, 'topic'),
         frozen_roster: validateFrozenRoster(v.frozen_roster, protocol),
         updated_at: reqString(v.updated_at, 'updated_at'),
+        security_failed: v.security_failed === undefined
+            ? undefined
+            : (typeof v.security_failed === 'boolean' ? v.security_failed : fail('security_failed must be a boolean')),
     };
     if (!isObj(v.roles))
         fail('roles must be an object');
@@ -971,6 +1100,15 @@ export function validateCheckpoint(v) {
     // phase-gated (only the in-flight phase's calls restore), so a stale
     // pending (e.g. a pause during the phase6 assembly tail) is safely
     // ignored rather than rejected.
+    // Role-key migration (round-5 item P1): role calls moved from
+    // `phase<N>:...` keys to the disjoint `role:...` namespace, so no
+    // participant id can ever collide with a role key. Checkpoints
+    // written by older code carry the old keys; translate them here —
+    // this pending copy is what the v2 engine consumes (v1 returns
+    // before this point and uses participant-id keys, so it needs no
+    // migration). New-scheme keys win if both are present.
+    if (pending !== undefined)
+        migrateRoleKeys(pending, base.frozen_roster.deliberators);
     if (!isObj(v.audit_digest))
         fail('v2 audit_digest is required');
     if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {

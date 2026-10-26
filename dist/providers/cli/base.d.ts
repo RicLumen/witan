@@ -1,4 +1,4 @@
-/** Managed CLI processes. Empty cwd is hygiene, not a zero-tool boundary. */
+/** Managed CLI processes. Empty cwd is hygiene, not a restricted-read boundary. */
 import { type ChildProcess } from 'node:child_process';
 import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions } from '../types.js';
 export interface CliProviderOptions {
