@@ -355,6 +355,17 @@ applies_to: main
 - 保底 D（CLI 模型只在 witan 外当 host 侧顾问，如现有 astra 评审循环）
   维持现状，不作为 CLI 准入的交付。
 
+### 7.1 与统一 API 接入 spec 的关系
+
+- 本 spec 的沙箱与隔离要求**仅适用于本地 CLI 参与者**。
+  API transport 参与者（含 magpie 网关与原生 API）适用
+  `docs/protocols/unified-api-access.md` 的隔离规则（隔离消息、
+  输入快照、会话标识、调用状态；凭据与连接池可按契约共享）
+  与 receipt / quota 语义。
+- 三处表述以统一 spec 为准：回执模型字段为“回执所报”，
+  不是服务身份认证；同前缀模型不等于同订阅池（仅固定同一账号
+  路由时成立）；代理路由不等于网络隔离。本 spec 其他条款不变。
+
 ### 8. v1/v2 准入集成
 
 - 两条审议路径同一证据判定标准（该实现 + 配置是否 verified，证据能力
