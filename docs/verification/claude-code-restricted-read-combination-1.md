@@ -182,7 +182,7 @@ host 处理）。凭据仅瞬时使用、未留存。
   不在仓库代码内。
 - 同日稍早一轮（`scratch/probe-evidence-deepseek.mjs`，--debug 探针）：
   模型自报与此前一致（仅 Read；目录外读取被设置拒绝；Bash 不可用、
-  未执行），现均为佐证；会话复用行为通过（新沙箱答 NONE、
-  `claude-0` 为空）；/tmp 残留目录为探针绕过 provider 直接调 wrapper
+  未执行），现均为佐证；会话复用本次未观察到跨调用泄漏，仅为部分行为证据，
+  服务端会话语义仍待核查（新沙箱答 NONE、`claude-0` 为空）；/tmp 残留目录为探针绕过 provider 直接调 wrapper
   所致（provider 本身会清理临时目录），该批探针残留非产品问题；空 `claude-0`
   不扩展为不存在其他会话材料或服务端状态的证明。
