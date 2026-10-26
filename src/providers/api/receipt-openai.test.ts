@@ -97,3 +97,31 @@ it('receiptSource 默认规则：OPENAI_BASE_URL 环境变量端点 → unknown�
     if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
   }
 });
+it('receiptSource 时序：构造后、首次调用前 env 变化，来源与实际端点同步判定（S1 round-3 P1）', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  const body = { id: 'r', model: 'm', choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1, completion_tokens: 2 } };
+  try {
+    // 构造时无 env，首次调用前设网关：SDK 走网关，来源必须同步为 unknown（不再是旧的 direct）。
+    delete process.env.OPENAI_BASE_URL;
+    const p = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm' });
+    process.env.OPENAI_BASE_URL = 'https://gateway.example/v1';
+    let seenUrl = '';
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
+      seenUrl = String(url);
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+    expect(seenUrl).toContain('gateway.example');
+    expect(reply.receipt.source).toBe('unknown');
+    // 反向：构造时有 env，首次调用前删 env：SDK 走默认端点，来源同步为 direct。
+    process.env.OPENAI_BASE_URL = 'https://gateway.example/v1';
+    const p2 = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm' });
+    delete process.env.OPENAI_BASE_URL;
+    seenUrl = '';
+    const reply2 = await p2.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+    expect(seenUrl).not.toContain('gateway.example');
+    expect(reply2.receipt.source).toBe('direct');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
+});

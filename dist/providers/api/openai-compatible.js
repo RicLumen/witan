@@ -28,10 +28,16 @@ export class OpenAICompatibleProvider {
      * (no custom baseURL); a custom baseURL is 'unknown' — it may point
      * at a vendor endpoint, a relay, or a gateway, and witan must not
      * assert directness without a source declaration (S1 round-1 P1-2).
-     * The effective endpoint includes the SDK's environment fallback:
-     * when baseURL is unset the SDK reads OPENAI_BASE_URL, so an env-set
-     * endpoint is likewise 'unknown' unless explicitly declared
-     * (S1 round-2 P1).
+     *
+     * The default is NOT snapshotted in the constructor: the SDK reads
+     * OPENAI_BASE_URL lazily at first client creation, so a
+     * construction-time snapshot could disagree with the endpoint the
+     * SDK actually uses (S1 round-3 P1). Instead the default is resolved
+     * in getClient(), at the same instant the SDK resolves its endpoint,
+     * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
+     * An explicit declaration always wins; if the source is somehow still
+     * unresolved when a receipt is built, it falls back to 'unknown',
+     * never 'direct'.
      */
     receiptSource;
     client = null;
@@ -41,14 +47,18 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey ?? '';
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-        const effectiveBaseURL = opts.baseURL ?? process.env.OPENAI_BASE_URL;
-        this.receiptSource = opts.receiptSource ?? (effectiveBaseURL ? 'unknown' : 'direct');
+        this.receiptSource = opts.receiptSource;
     }
     getClient() {
         if (!this.apiKey)
             throw new Error(`API key missing for participant "${this.name}"`);
-        if (!this.client)
+        if (!this.client) {
+            if (this.receiptSource === undefined) {
+                const effectiveBaseURL = this.baseURL ?? process.env.OPENAI_BASE_URL;
+                this.receiptSource = effectiveBaseURL ? 'unknown' : 'direct';
+            }
             this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL, maxRetries: 0 });
+        }
         return this.client;
     }
     async chat(messages, systemPrompt, options) {
@@ -107,7 +117,7 @@ export class OpenAICompatibleProvider {
                     basis: usage ? 'reported' : 'unknown',
                 },
                 responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
-                source: this.receiptSource,
+                source: this.receiptSource ?? 'unknown',
             },
         };
     }
