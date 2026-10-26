@@ -1,3 +1,5 @@
+import { connectionTokens } from '../gateway/headers.js';
+export { connectionTokens };
 export interface AllowedEndpoint {
     method: string;
     path: string;
@@ -20,12 +22,5 @@ export interface AuthProxy {
     url: string;
     close(): Promise<void>;
 }
-/**
- * Header names declared by a Connection header value (RFC 9110 §7.6.1).
- * Node lowercases incoming header names, so tokens are lowercased here too.
- * The Connection header itself is already dropped by the HOP_HEADERS filter;
- * the headers it NAMES must be dropped as well, or they leak hop-by-hop.
- */
-export declare function connectionTokens(value: string | string[] | undefined): string[];
 export declare function isEndpointAllowed(method: string | undefined, path: string, endpoints: AllowedEndpoint[]): boolean;
 export declare function startAuthProxy(options: AuthProxyOptions): Promise<AuthProxy>;

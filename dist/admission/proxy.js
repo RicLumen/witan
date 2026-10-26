@@ -1,43 +1,24 @@
 /**
- * Host-side auth proxy (spec §5 auth zone).
+ * Host-side auth proxy — thin compatibility layer over the gateway
+ * forwarding core (S3 consult verdict, Q1).
  *
- * The proxy lives OUTSIDE the sandbox and holds credentials. The sandboxed
- * CLI only ever sees the proxy URL (via env); no credential travels into
- * the sandbox env or files, so even a /proc or env leak inside cannot
- * expose one. The proxy is therefore inside the trusted computing base:
- * it must be minimal, forward-only, and must never log request or
- * response bodies (it touches deliberation content).
+ * The forwarding loop now lives in src/gateway/; this module only adapts
+ * the old options shape (fixed target + static credential) to a route
+ * table with a static injector. The legacy injector explicitly selects
+ * `bearer-and-x-api-key` ("legacy-both"); it is NOT a default for new
+ * connections, which declare one scheme per profile. No production code
+ * calls this module — only its tests — but the interface stays intact.
  *
- * Rules, all fail-closed:
- * - binds 127.0.0.1 only (loopback; the sandbox reaches it via share-net);
- * - forwards only to the single configured target base URL, only for
- *   allowlisted (method, exact path) pairs (default: POST /v1/messages
- *   only — a prefix allowlist would also admit sibling endpoints and
- *   any method, e.g. GET /v1/models or POST /v1/admin);
- * - overwrites any incoming Authorization with the configured credential
- *   (the CLI is configured without credentials, so none should arrive);
- * - overwrites any incoming x-api-key with the same credential (Anthropic
- *   authenticates on x-api-key, not Authorization: overwriting only
- *   Authorization would let a CLI-supplied x-api-key reach the backend
- *   unpinned, defeating the proxy as the single credential holder);
- * - strips set-cookie / authorization from responses (defense in depth);
- * - streams bodies (no buffering, no size cap beyond what the endpoints
- *   themselves enforce); any transport error fails the request, never
- *   falls back to a direct connection.
+ * Two behaviors are preserved from the old implementation: query strings
+ * are tolerated on allowlisted paths (queryKeys null passthrough), and a
+ * path-ful target base URL keeps its base path prepended upstream.
+ * Error text is fixed per code; upstream messages are never echoed.
  */
-import { createServer, request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
-const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
-/**
- * Header names declared by a Connection header value (RFC 9110 §7.6.1).
- * Node lowercases incoming header names, so tokens are lowercased here too.
- * The Connection header itself is already dropped by the HOP_HEADERS filter;
- * the headers it NAMES must be dropped as well, or they leak hop-by-hop.
- */
-export function connectionTokens(value) {
-    const raw = Array.isArray(value) ? value.join(',') : value ?? '';
-    return raw.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
-}
+import { AuthError } from '../auth/errors.js';
+import { compileRoutes } from '../gateway/routes.js';
+import { startGatewayProxy } from '../gateway/proxy.js';
+import { connectionTokens } from '../gateway/headers.js';
+export { connectionTokens };
 export function isEndpointAllowed(method, path, endpoints) {
     const clean = path.split('?')[0];
     const m = (method ?? '').toUpperCase();
@@ -45,78 +26,38 @@ export function isEndpointAllowed(method, path, endpoints) {
 }
 export async function startAuthProxy(options) {
     const target = new URL(options.targetBaseUrl);
-    const endpoints = options.allowedEndpoints ?? [{ method: 'POST', path: '/v1/messages' }];
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+        throw new Error(`unsupported target protocol: ${target.protocol}`);
+    }
     if (!options.apiKey)
         throw new Error('auth proxy requires a credential (held host-side only)');
-    const requestFn = target.protocol === 'https:' ? httpsRequest : target.protocol === 'http:' ? httpRequest : null;
-    if (!requestFn)
-        throw new Error(`unsupported target protocol: ${target.protocol}`);
-    const server = createServer((req, res) => {
-        const path = req.url ?? '/';
-        if (!isEndpointAllowed(req.method, path, endpoints)) {
-            res.writeHead(404, { 'content-type': 'text/plain' });
-            res.end('endpoint not allowed by auth proxy');
-            return;
-        }
-        const headers = {};
-        for (const [key, value] of Object.entries(req.headers)) {
-            if (value === undefined || HOP_HEADERS.has(key.toLowerCase()))
-                continue;
-            headers[key] = value;
-        }
-        // Never forward the downstream Host header: the sandboxed CLI talks to
-        // the proxy's loopback address, and real backends behind Host-validating
-        // front doors (e.g. CloudFront) reject a foreign Host with a TLS alert
-        // or HTTP 403. The local stub masked this because it ignores Host.
-        // Deleting it lets node set Host from the target hostname instead.
-        delete headers.host;
-        // Hop-by-hop headers named by the downstream Connection header, plus
-        // proxy credentials, must not reach the backend either (RFC 9110
-        // §7.6.1, §11.7.2). Connection itself is already dropped above, so its
-        // tokens are read from the original request headers.
-        delete headers['proxy-authorization'];
-        for (const token of connectionTokens(req.headers.connection))
-            delete headers[token];
-        headers.authorization = `Bearer ${options.apiKey}`;
-        headers['x-api-key'] = options.apiKey;
-        const upstream = requestFn({
-            protocol: target.protocol,
-            hostname: target.hostname,
-            port: target.port ? Number(target.port) : undefined,
-            path: `${target.pathname.replace(/\/$/, '')}${path}`,
-            method: req.method,
-            headers,
-        }, (upstreamRes) => {
-            const outHeaders = {};
-            for (const [key, value] of Object.entries(upstreamRes.headers)) {
-                if (value === undefined || HOP_HEADERS.has(key.toLowerCase()))
-                    continue;
-                if (key.toLowerCase() === 'set-cookie' || key.toLowerCase() === 'authorization')
-                    continue;
-                outHeaders[key] = value;
-            }
-            // Mirror of the request direction: drop hop-by-hop headers named by
-            // the upstream Connection header, and the proxy-auth challenge
-            // header (RFC 9110 §7.6.1, §11.7.2).
-            delete outHeaders['proxy-authenticate'];
-            for (const token of connectionTokens(upstreamRes.headers.connection))
-                delete outHeaders[token];
-            res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
-            upstreamRes.pipe(res);
-        });
-        upstream.on('error', (err) => {
-            if (!res.headersSent)
-                res.writeHead(502, { 'content-type': 'text/plain' });
-            res.end(`auth proxy upstream error: ${err.message}`);
-        });
-        req.pipe(upstream);
-    });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    if (!address || typeof address === 'string')
-        throw new Error('auth proxy failed to bind loopback');
-    return {
-        url: `http://127.0.0.1:${address.port}`,
-        close: () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    const endpoints = options.allowedEndpoints ?? [{ method: 'POST', path: '/v1/messages' }];
+    const basePath = target.pathname.replace(/\/$/, '');
+    const profile = {
+        id: 'legacy',
+        wireProtocol: 'anthropic',
+        authSchemes: ['bearer-and-x-api-key'],
+        routes: endpoints.map((e, i) => ({
+            id: `legacy-${i}`,
+            wireProtocol: 'anthropic',
+            incoming: { method: e.method, path: e.path },
+            upstream: { method: e.method, path: `${basePath}${e.path}` },
+            queryKeys: null,
+            retryOnAuth401: false,
+        })),
     };
+    const table = compileRoutes(`${target.protocol}//${target.host}`, profile);
+    const auth = {
+        acquire: async () => ({
+            credentialVersion: 'legacy-static',
+            apply: (headers) => {
+                headers.authorization = `Bearer ${options.apiKey}`;
+                headers['x-api-key'] = options.apiKey;
+            },
+        }),
+        afterUnauthorized: async () => {
+            throw new AuthError('UPSTREAM_AUTH_REJECTED', 'legacy proxy does not refresh');
+        },
+    };
+    return startGatewayProxy({ table, auth });
 }

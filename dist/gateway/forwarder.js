@@ -1,0 +1,116 @@
+/**
+ * The single forwarding core (S3 consult verdict, Q1/Q6).
+ *
+ * One loop serves both entries: the loopback HTTP proxy and the
+ * in-process native API client. It fixes the target origin, matches the
+ * exact route table, filters headers both ways, streams bodies, never
+ * follows redirects, and applies the 401 rule: at most one conditional
+ * replay, only when the route allows it and the body can be regenerated
+ * (bodyFactory). Without a replayable body the original 401 is returned
+ * — the refresh still runs so later requests benefit, but the current
+ * request is not silently retried on a stream that cannot be rewound.
+ * Error text is fixed per code; upstream messages are never echoed
+ * (they may carry backend internals).
+ */
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { AuthError } from '../auth/errors.js';
+import { filterRequestHeaders, filterResponseHeaders } from './headers.js';
+export class GatewayError extends Error {
+    code;
+    status;
+    constructor(code, options) {
+        super(`gateway error: ${code}`);
+        this.name = 'GatewayError';
+        this.code = code;
+        this.status = code === 'upstream_error' ? 502 : 404;
+        if (options?.cause !== undefined)
+            this.cause = options.cause;
+    }
+}
+async function drain(stream) {
+    await new Promise((resolve) => {
+        stream.resume();
+        stream.on('end', resolve);
+        stream.on('error', resolve);
+    });
+}
+export function createForwarder(options) {
+    const { table, auth, stripHeaders = [] } = options;
+    const target = new URL(table.targetOrigin);
+    const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
+    const send = (req, lease, matchedUpstreamPath, upstreamMethod, body) => {
+        const headers = filterRequestHeaders(req.headers, stripHeaders);
+        lease.apply(headers);
+        return new Promise((resolve, reject) => {
+            let upstreamReq;
+            try {
+                upstreamReq = requestFn({
+                    protocol: target.protocol,
+                    hostname: target.hostname,
+                    port: target.port ? Number(target.port) : undefined,
+                    path: matchedUpstreamPath,
+                    method: upstreamMethod,
+                    headers: headers,
+                    signal: req.signal,
+                }, (upstreamRes) => {
+                    resolve({
+                        status: upstreamRes.statusCode ?? 502,
+                        headers: filterResponseHeaders(upstreamRes.headers),
+                        body: upstreamRes,
+                    });
+                });
+            }
+            catch (err) {
+                reject(new GatewayError('upstream_error', { cause: err }));
+                return;
+            }
+            upstreamReq.on('error', (err) => {
+                if (req.signal?.aborted) {
+                    reject(new AuthError('REQUEST_CANCELLED', 'request cancelled'));
+                    return;
+                }
+                reject(new GatewayError('upstream_error', { cause: err }));
+            });
+            if (body === undefined || body === null) {
+                upstreamReq.end();
+            }
+            else if (Buffer.isBuffer(body)) {
+                upstreamReq.end(body);
+            }
+            else {
+                body.on('error', () => { upstreamReq.destroy(); });
+                body.pipe(upstreamReq);
+            }
+        });
+    };
+    return async (req) => {
+        if (!table.isPathValid(req.path))
+            throw new GatewayError('route_rejected');
+        const matched = table.match(req.method, req.path);
+        if (matched === null)
+            throw new GatewayError('route_not_found');
+        // A missing caller signal means "no cancellation": auth gets a
+        // never-aborting signal, and the upstream request runs unbounded.
+        const authSignal = req.signal ?? new AbortController().signal;
+        const lease = await auth.acquire(authSignal);
+        const first = await send(req, lease, matched.upstreamPath, matched.route.upstream.method, req.body);
+        if (first.status !== 401)
+            return first;
+        let refreshed = null;
+        try {
+            refreshed = await auth.afterUnauthorized(lease, authSignal);
+        }
+        catch {
+            // The refresh failed (possibly tombstoning the credential for later
+            // calls), but this request's honest answer is still the 401.
+            return first;
+        }
+        if (refreshed !== null && matched.route.retryOnAuth401 && req.bodyFactory) {
+            await drain(first.body);
+            const replayBody = req.bodyFactory();
+            return send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody);
+        }
+        return first;
+    };
+}
