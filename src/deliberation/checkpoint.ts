@@ -13,7 +13,7 @@
  *    { ok: false, error }; absence means "not executed, re-issue".
  *    A cancelled call is never recorded (cancelled != failed).
  */
-import type { ParticipantConfig } from '../config/types.js';
+import type { ParticipantConfig, SubscriptionQuota } from '../config/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import { manifestIdForEntries } from '../admission/manifest.js';
@@ -68,7 +68,7 @@ export interface FrozenParticipant {
   had_credential?: boolean;
   reasoning_effort?: string;
   system_prompt?: string;
-  quota?: { rpm?: number; rpd?: number };
+  quota?: SubscriptionQuota;
   quota_group?: string;
   free_tier?: boolean;
   /**
@@ -357,10 +357,20 @@ export function projectFrozenParticipant(id: string, cfg: ParticipantConfig): Fr
   if (cfg.system_prompt !== undefined) out.system_prompt = cfg.system_prompt;
   // Field-by-field: a spread would copy any extra key a caller smuggled
   // into quota (e.g. a nested credential) straight into the checkpoint.
+  // The subscription fields are allowlisted the same way.
   if (cfg.quota !== undefined) {
-    const quota: { rpm?: number; rpd?: number } = {};
+    const quota: SubscriptionQuota = {};
     if (cfg.quota.rpm !== undefined) quota.rpm = cfg.quota.rpm;
     if (cfg.quota.rpd !== undefined) quota.rpd = cfg.quota.rpd;
+    if (cfg.quota.billing_type !== undefined) quota.billing_type = cfg.quota.billing_type;
+    if (cfg.quota.pool_state !== undefined) quota.pool_state = cfg.quota.pool_state;
+    if (cfg.quota.window !== undefined) quota.window = cfg.quota.window;
+    if (cfg.quota.reset_at !== undefined) quota.reset_at = cfg.quota.reset_at;
+    if (cfg.quota.remaining !== undefined) quota.remaining = cfg.quota.remaining;
+    if (cfg.quota.remaining_unit !== undefined) quota.remaining_unit = cfg.quota.remaining_unit;
+    if (cfg.quota.remaining_source !== undefined) quota.remaining_source = cfg.quota.remaining_source;
+    if (cfg.quota.remaining_observed_at !== undefined) quota.remaining_observed_at = cfg.quota.remaining_observed_at;
+    if (cfg.quota.max_concurrency !== undefined) quota.max_concurrency = cfg.quota.max_concurrency;
     out.quota = quota;
   }
   if (cfg.quota_group !== undefined) out.quota_group = cfg.quota_group;
@@ -553,10 +563,21 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
   }
   for (const p of v.participants as unknown[]) {
     if (!isObj(p) || p.quota === undefined) continue;
-    if (!isObj(p.quota) || Object.keys(p.quota).some((k) => k !== 'rpm' && k !== 'rpd') ||
-        (p.quota.rpm !== undefined && typeof p.quota.rpm !== 'number') ||
-        (p.quota.rpd !== undefined && typeof p.quota.rpd !== 'number')) {
-      fail('frozen_roster.participants[].quota must contain only numeric rpm/rpd');
+    const q = p.quota as Record<string, unknown>;
+    const allowed = ['rpm', 'rpd', 'billing_type', 'pool_state', 'window', 'reset_at', 'remaining', 'remaining_unit', 'remaining_source', 'remaining_observed_at', 'max_concurrency'];
+    if (!isObj(p.quota) || Object.keys(q).some((k) => !allowed.includes(k)) ||
+        (q.rpm !== undefined && typeof q.rpm !== 'number') ||
+        (q.rpd !== undefined && typeof q.rpd !== 'number') ||
+        (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') ||
+        (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') ||
+        (q.window !== undefined && (typeof q.window !== 'string' || !q.window.trim())) ||
+        (q.reset_at !== undefined && (typeof q.reset_at !== 'string' || Number.isNaN(Date.parse(q.reset_at)))) ||
+        (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || (q.remaining as number) < 0)) ||
+        (q.remaining_unit !== undefined && (typeof q.remaining_unit !== 'string' || !q.remaining_unit.trim())) ||
+        (q.remaining_source !== undefined && q.remaining_source !== 'manual' && q.remaining_source !== 'gateway' && q.remaining_source !== 'upstream' && q.remaining_source !== 'unknown') ||
+        (q.remaining_observed_at !== undefined && (typeof q.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(q.remaining_observed_at)))) ||
+        (q.max_concurrency !== undefined && (typeof q.max_concurrency !== 'number' || !Number.isInteger(q.max_concurrency) || (q.max_concurrency as number) <= 0))) {
+      fail('frozen_roster.participants[].quota must contain only known subscription-quota fields with valid values');
     }
   }
   for (const p of v.participants as unknown[]) {

@@ -6,6 +6,42 @@
  * user's subscriptions; it is not a product constraint.
  */
 import type { ConsensusV2Config } from '../consensus/types.js';
+/** How a participant's usage is billed (S0 §Quota). */
+export type QuotaBillingType = 'api' | 'subscription';
+/** Verification state of a declared subscription pool identity. */
+export type QuotaPoolState = 'declared' | 'verified' | 'unknown';
+/** Where an observed remaining allowance came from. */
+export type QuotaObservationSource = 'manual' | 'gateway' | 'upstream' | 'unknown';
+/**
+ * Per-participant quota declaration (S0 §Quota, S4).
+ * rpm/rpd are scheduling hints (unchanged). The subscription fields describe
+ * the pool the participant draws from; participants sharing a quota_group
+ * share one pool, so the pool-descriptive fields must agree across them
+ * (enforced by the loader). `remaining` is an observation snapshot, not a
+ * budget: absent remaining means unknown, never unlimited, and it never
+ * gates admission (TokenBudget stays the run constraint).
+ */
+export interface SubscriptionQuota {
+    rpm?: number;
+    rpd?: number;
+    billing_type?: QuotaBillingType;
+    pool_state?: QuotaPoolState;
+    /** Pool window label, e.g. '5h' or 'weekly'. */
+    window?: string;
+    /** Next reset instant (ISO 8601). */
+    reset_at?: string;
+    /** Observed remaining allowance, in pool units (0 is meaningful). Absent = unknown. */
+    remaining?: number;
+    /** Unit label for `remaining`, e.g. 'requests' or 'tokens'. */
+    remaining_unit?: string;
+    remaining_source?: QuotaObservationSource;
+    /** When `remaining` was observed (ISO 8601). Absent = time unknown. */
+    remaining_observed_at?: string;
+    /** Max concurrent calls against the pool. */
+    max_concurrency?: number;
+}
+/** Subscription-pool state learned per ledger key (S4): quota minus scheduling hints. */
+export type PoolObservation = Omit<SubscriptionQuota, 'rpm' | 'rpd'>;
 export interface ParticipantConfig {
     /** Transport: 'codex-cli' | 'claude-code' | 'gemini-cli' | 'openai-compatible' | 'anthropic-api' | 'gemini-api' | 'mock' */
     transport: string;
@@ -16,10 +52,7 @@ export interface ParticipantConfig {
     /** API key (supports ${ENV_VAR} substitution). Omit for subscription transports. */
     api_key?: string;
     /** Quota hints for scheduling, e.g. free tiers. */
-    quota?: {
-        rpm?: number;
-        rpd?: number;
-    };
+    quota?: SubscriptionQuota;
     /** Shared account quota ledger key. Give aliases of one account the same group. */
     quota_group?: string;
     /** User-declared: this source is a free-tier account (drives discovery labels). */

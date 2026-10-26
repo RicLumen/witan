@@ -3,6 +3,7 @@ import { abortable, currentSignal, delay, throwIfAborted, withAbortSignal } from
 import { retryAfterMs, withRetry, type RetryOptions } from '../utils/retry.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import { SCHEMA_VERSION, type QuotaSnapshot } from '../persistence/stores.js';
+import type { PoolObservation, SubscriptionQuota } from '../config/types.js';
 
 /** Durable quota backing (spec: docs/architecture/persistence.md). */
 export interface QuotaPersistence {
@@ -17,9 +18,7 @@ export interface QuotaLedgerOptions {
   now?: () => Date;
 }
 
-export interface QuotaConfig {
-  rpm?: number;
-  rpd?: number;
+export interface QuotaConfig extends SubscriptionQuota {
   /** Explicit shared account group, independent of participant IDs. */
   group?: string;
 }
@@ -31,12 +30,21 @@ export class QuotaExceededError extends Error {
   }
 }
 
+/** Parse an observed-at timestamp; missing/unparseable counts as oldest. */
+function toMs(value: string | undefined): number {
+  if (value === undefined) return -Infinity;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? -Infinity : ms;
+}
+
 export class QuotaLedger {
   private lastCallAt = new Map<string, number>();
   private dayCount = new Map<string, { day: string; count: number }>();
   private queues = new Map<string, Promise<void>>();
   private cooldownUntil = new Map<string, number>();
   private limits = new Map<string, QuotaConfig>();
+  /** Subscription-pool state learned per ledger key (S4). */
+  private pools = new Map<string, PoolObservation>();
   private writesDisabled = false;
   private readonly persistence?: QuotaPersistence;
   private readonly health?: PersistenceHealth;
@@ -56,6 +64,7 @@ export class QuotaLedger {
           if (entry.day === today) this.dayCount.set(key, { ...entry });
         }
         for (const [key, limit] of Object.entries(snap.limits)) this.limits.set(key, { ...limit });
+        for (const [key, pool] of Object.entries(snap.pools ?? {})) this.pools.set(key, { ...pool });
         for (const [key, at] of Object.entries(snap.last_call_at)) this.lastCallAt.set(key, at);
         for (const [key, at] of Object.entries(snap.cooldown_until)) this.cooldownUntil.set(key, at);
       }
@@ -79,6 +88,7 @@ export class QuotaLedger {
       schema_version: SCHEMA_VERSION,
       day_counts: Object.fromEntries([...this.dayCount.entries()].map(([k, v]) => [k, { ...v }])),
       limits: Object.fromEntries([...this.limits.entries()].map(([k, v]) => [k, { ...v }])),
+      pools: Object.fromEntries([...this.pools.entries()].map(([k, v]) => [k, { ...v }])),
       last_call_at: Object.fromEntries(this.lastCallAt.entries()),
       cooldown_until: Object.fromEntries(this.cooldownUntil.entries()),
     };
@@ -100,6 +110,12 @@ export class QuotaLedger {
     this.writesDisabled = true;
   }
 
+  /** Current pool observation for a ledger key, if any (copy; S4 output reads this). */
+  poolObservation(key: string): PoolObservation | undefined {
+    const pool = this.pools.get(key);
+    return pool === undefined ? undefined : { ...pool };
+  }
+
   cooldown(key: string, ms: number): void {
     this.cooldownUntil.set(key, Math.max(this.cooldownUntil.get(key) ?? 0, this.nowMs() + ms));
     if (this.persistence) {
@@ -117,16 +133,92 @@ export class QuotaLedger {
   async acquire(key: string, quota: QuotaConfig | undefined, signal = currentSignal(), dispatch?: () => void): Promise<void> {
     throwIfAborted(signal);
     this.health?.assertWritable('quota acquire');
+    // Every pool field acquire accepts is validated before any state
+    // changes, with the loader's rules: an invalid value must fail the
+    // acquire, never lodge an unpersistable entry in the pool map
+    // (round-1 P2-2, round-2 P2). Restore relies on the store's own
+    // validation (FileQuotaStore.load validates; FileQuotaStore.save does
+    // not re-validate, so acquire is the production write boundary).
+    if (quota !== undefined) {
+      if (quota.billing_type !== undefined && quota.billing_type !== 'api' && quota.billing_type !== 'subscription') {
+        throw new Error(`quota.billing_type must be 'api' or 'subscription', got ${String(quota.billing_type)}`);
+      }
+      if (quota.pool_state !== undefined && quota.pool_state !== 'declared' && quota.pool_state !== 'verified' && quota.pool_state !== 'unknown') {
+        throw new Error(`quota.pool_state must be 'declared', 'verified' or 'unknown', got ${String(quota.pool_state)}`);
+      }
+      for (const k of ['window', 'remaining_unit'] as const) {
+        if (quota[k] !== undefined && (typeof quota[k] !== 'string' || !(quota[k] as string).trim())) {
+          throw new Error(`quota.${k} must be a non-empty string`);
+        }
+      }
+      if (quota.reset_at !== undefined && (typeof quota.reset_at !== 'string' || Number.isNaN(Date.parse(quota.reset_at)))) {
+        throw new Error(`quota.reset_at must be an ISO 8601 date string, got ${String(quota.reset_at)}`);
+      }
+      if (quota.max_concurrency !== undefined && (!Number.isInteger(quota.max_concurrency) || quota.max_concurrency <= 0)) {
+        throw new Error(`quota.max_concurrency must be a positive integer, got ${String(quota.max_concurrency)}`);
+      }
+      if (quota.remaining !== undefined) {
+        if (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0) {
+          throw new Error(`quota.remaining must be a finite number >= 0, got ${String(quota.remaining)}`);
+        }
+        if (quota.remaining_source !== undefined && quota.remaining_source !== 'manual' && quota.remaining_source !== 'gateway' && quota.remaining_source !== 'upstream' && quota.remaining_source !== 'unknown') {
+          throw new Error(`quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(quota.remaining_source)}`);
+        }
+        if (quota.remaining_observed_at !== undefined && (typeof quota.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(quota.remaining_observed_at)))) {
+          throw new Error(`quota.remaining_observed_at must be an ISO 8601 date string, got ${String(quota.remaining_observed_at)}`);
+        }
+      }
+    }
     // An alias with looser/missing hints cannot erase a known account limit.
     const known = this.limits.get(key);
     const min = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
     const merged: QuotaConfig = { rpm: min(known?.rpm, quota?.rpm), rpd: min(known?.rpd, quota?.rpd) };
     this.limits.set(key, merged);
-    if (this.persistence && (merged.rpm !== known?.rpm || merged.rpd !== known?.rpd)) {
-      // A tightened limit is an account fact: persist it the moment it
-      // is learned, before any dispatch. If this write fails the
-      // acquire fails — a looser alias must never get in first after
-      // a restart and spend against a limit we already knew.
+    const limitsTightened = merged.rpm !== known?.rpm || merged.rpd !== known?.rpd;
+    // Subscription-pool state (S4): descriptive fields track the latest
+    // config declaration — a present field overwrites the stored value, so
+    // a new config's reset/verified supersedes a stale persisted fact
+    // (round-1 P1-1). Absent fields never clobber: a quota-less alias must
+    // not erase another participant's declaration. Within one config the
+    // loader requires same-group participants to agree, so in-run
+    // conflicts cannot arise from loader-validated configs; direct
+    // acquire calls resolve last-writer-wins per call order. Retained
+    // fields are last-known values from previous runs: a displayed
+    // description may combine the current run's declarations with
+    // retained values that predate the current config (round-2 P2).
+    // The remaining observation is newest-wins by observed time
+    // regardless of source (a newer manual observation overwrites an
+    // older upstream one — that is the rule, stated plainly, not a
+    // convergence guarantee); untimestamped counts as oldest, so an
+    // untimestamped config seed never overwrites a timestamped
+    // observation.
+    const knownPool = this.pools.get(key);
+    const mergedPool: PoolObservation = { ...knownPool };
+    let poolChanged = false;
+    for (const k of ['billing_type', 'pool_state', 'window', 'reset_at', 'max_concurrency'] as const) {
+      if (quota?.[k] !== undefined && mergedPool[k] !== quota[k]) {
+        (mergedPool as Record<string, unknown>)[k] = quota[k];
+        poolChanged = true;
+      }
+    }
+    if (quota?.remaining !== undefined) {
+      const storedMs = toMs(mergedPool.remaining_observed_at);
+      const incomingMs = toMs(quota.remaining_observed_at);
+      if (mergedPool.remaining === undefined || incomingMs > storedMs) {
+        mergedPool.remaining = quota.remaining;
+        mergedPool.remaining_unit = quota.remaining_unit;
+        mergedPool.remaining_source = quota.remaining_source;
+        mergedPool.remaining_observed_at = quota.remaining_observed_at;
+        poolChanged = true;
+      }
+    }
+    if (Object.keys(mergedPool).length > 0) this.pools.set(key, mergedPool);
+    if (this.persistence && (limitsTightened || poolChanged)) {
+      // A tightened limit or a learned pool fact is an account fact:
+      // persist it the moment it is learned, before any dispatch. If
+      // this write fails the acquire fails — a looser alias must never
+      // get in first after a restart and spend against a limit we
+      // already knew.
       this.persist();
     }
     const previous = this.queues.get(key) ?? Promise.resolve();

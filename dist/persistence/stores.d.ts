@@ -9,6 +9,7 @@
  */
 import type { Job } from '../mcp/jobs.js';
 import type { PersistenceHealth } from './health.js';
+import type { PoolObservation } from '../config/types.js';
 import { type Checkpoint } from '../deliberation/checkpoint.js';
 export declare const SCHEMA_VERSION = 1;
 export declare class FileJobStore {
@@ -41,6 +42,8 @@ export interface QuotaSnapshot {
         rpm?: number;
         rpd?: number;
     }>;
+    /** Subscription-pool observations per ledger key (S4; absent in old snapshots = none). */
+    pools: Record<string, PoolObservation>;
     last_call_at: Record<string, number>;
     cooldown_until: Record<string, number>;
 }

@@ -59,6 +59,49 @@ export function collectV1Receipts(result) {
     push('decide', result.decision.decidedBy, result.decision.receipt);
     return entries;
 }
+/** Observation-source label for display (S0 §Quota). */
+export function poolSourceLabel(source) {
+    switch (source) {
+        case 'manual': return '手动登记';
+        case 'gateway': return '网关报告';
+        case 'upstream': return '上游报告';
+        default: return '来源未知';
+    }
+}
+/**
+ * One-line human rendering of a pool observation, or null when there is no
+ * observation at all. Unknown remaining renders as 剩余未知, never zero and
+ * never unlimited; a present remaining always carries its source and time
+ * (unknown parts rendered as such, never omitted silently). A verified
+ * pool_state renders as config-declared only (attribution unverified —
+ * S4 has no evidence binding); max_concurrency renders as declared, not
+ * enforced.
+ */
+export function formatPoolObservation(label, obs) {
+    if (!obs)
+        return null;
+    const parts = [];
+    if (obs.billing_type !== undefined)
+        parts.push(obs.billing_type === 'subscription' ? '订阅' : '按量');
+    if (obs.pool_state !== undefined)
+        parts.push(obs.pool_state === 'verified' ? '池已证实（配置声明，归属未核验）' : obs.pool_state === 'declared' ? '池已声明' : '池未知');
+    if (obs.window !== undefined)
+        parts.push(`窗口 ${obs.window}`);
+    if (obs.reset_at !== undefined)
+        parts.push(`重置 ${obs.reset_at}`);
+    if (obs.remaining !== undefined) {
+        parts.push(`剩余 ${obs.remaining}${obs.remaining_unit ? ` ${obs.remaining_unit}` : ''}`);
+    }
+    else {
+        parts.push('剩余未知');
+    }
+    if (obs.max_concurrency !== undefined)
+        parts.push(`声明并发上限 ${obs.max_concurrency}（未强制）`);
+    const provenance = obs.remaining !== undefined
+        ? `（${poolSourceLabel(obs.remaining_source)}${obs.remaining_observed_at ? `，观测于 ${obs.remaining_observed_at}` : '，观测时间未知'}）`
+        : '';
+    return `${label}: ${parts.join(' / ')}${provenance}`;
+}
 /** Extract the first ```json fenced block; null when absent. */
 export function extractJsonBlock(text) {
     const match = text.match(/```json\s*([\s\S]*?)```/);
