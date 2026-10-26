@@ -9,6 +9,7 @@
  * - Parse failures are explicit states, never silent defaults.
  */
 import type { ProviderReceipt } from '../providers/types.js';
+import type { PoolObservation, QuotaObservationSource } from '../config/types.js';
 export type StageState = 'ok' | 'partial' | 'skipped' | 'failed' | 'unknown';
 export interface ActionItem {
     id: string;
@@ -122,6 +123,15 @@ export interface V1ReceiptEntry {
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export declare function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[];
+/** Observation-source label for display (S0 §Quota). */
+export declare function poolSourceLabel(source: QuotaObservationSource | undefined): string;
+/**
+ * One-line human rendering of a pool observation, or null when there is no
+ * observation at all. Unknown remaining renders as 剩余未知, never zero and
+ * never unlimited; a present remaining always carries its source and time
+ * (unknown parts rendered as such, never omitted silently).
+ */
+export declare function formatPoolObservation(label: string, obs?: PoolObservation): string | null;
 /** Extract the first ```json fenced block; null when absent. */
 export declare function extractJsonBlock(text: string): unknown | null;
 /**

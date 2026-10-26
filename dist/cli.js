@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
 import { deliberate } from './deliberation/protocol.js';
-import { formatReceipt } from './deliberation/output.js';
+import { formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic } from './models/catalog.js';
 import { stringify } from 'yaml';
 import { version } from './version.js';
@@ -66,6 +66,7 @@ program
     const { QuotaLedger, QuotaScheduler } = await import('./deliberation/scheduler.js');
     let lock;
     let scheduler;
+    let ledger;
     // P2-3: lock acquisition and quota setup live INSIDE the
     // try/finally — a failure between acquire() and the old try block
     // (e.g. a corrupt quota.json) used to leak the lock.
@@ -75,7 +76,7 @@ program
             ensureStateDir(dir);
             lock = StateLock.acquire(dir);
             const health = new PersistenceHealth('durable');
-            const ledger = new QuotaLedger({
+            ledger = new QuotaLedger({
                 persistence: new FileQuotaStore(join(dir, 'quota.json'), health),
                 health,
             });
@@ -149,6 +150,24 @@ program
             console.log('\nReceipts (requested / reported; mismatch flagged, unknown never zero):');
             for (const line of receiptLines)
                 console.log(`  ${line}`);
+        }
+        if (ledger) {
+            const seen = new Set();
+            const quotaLines = [];
+            for (const [id, participant] of Object.entries(config.participants)) {
+                const key = participant.quota_group !== undefined ? `group:${participant.quota_group}` : `participant:${id}`;
+                if (seen.has(key))
+                    continue;
+                seen.add(key);
+                const line = formatPoolObservation(key, ledger.poolObservation(key));
+                if (line)
+                    quotaLines.push(line);
+            }
+            if (quotaLines.length > 0) {
+                console.log('\nQuota pools (remaining unknown is never zero or unlimited):');
+                for (const line of quotaLines)
+                    console.log(`  ${line}`);
+            }
         }
         if (opts.output) {
             writeFileSync(opts.output, JSON.stringify(result, null, 2));

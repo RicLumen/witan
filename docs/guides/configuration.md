@@ -79,6 +79,8 @@ participants:
 
 `quota.rpm/rpd` 是正数配额提示；相同账户别名应设置相同 `quota_group`，已知多个限额按较严格值合并。
 
+`quota` 还可声明订阅池语义（S4）：`billing_type`（`api` 按量 / `subscription` 订阅权益）、`pool_state`（`declared` 已声明 / `verified` 已证实 / `unknown` 未知）、`window`（窗口标签，如 `weekly`）、`reset_at`（下次重置，ISO 8601）、`remaining`（观测到的剩余额度，0 有意义、缺失为未知）、`remaining_unit` / `remaining_source`（`manual` 手动登记 / `gateway` 网关报告 / `upstream` 上游报告 / `unknown` 未知）/ `remaining_observed_at`（观测时间）、`max_concurrency`（并发上限，仅声明、不强制）。相同 `quota_group` 的参与者共享一个池，池描述字段必须一致；观测到的剩余额度只带来源与时间展示，未知不写成 0、也不视作无限；预算（T_upper）仍是运行约束，不等于订阅余额。
+
 | 入口 | 当前调度路径 |
 | --- | --- |
 | 直接 CLI v1 | 新建 scheduler，配额组传给调度器；本次进程内有效 |
