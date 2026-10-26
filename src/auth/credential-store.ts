@@ -1,0 +1,195 @@
+/**
+ * Credential store (S3 consult verdict, Q2).
+ *
+ * One file per credential under `<root>/credentials/<opaque-id>.json`,
+ * locks under `<root>/locks/<opaque-id>.lock`. Directories are 0700,
+ * records 0600; reads refuse symlinks, non-regular files, wrong owners
+ * and wrong modes instead of silently continuing — a loosely-permissioned
+ * credential file means the secret may already have leaked, so failing
+ * closed is the only honest behavior. Writes go through the durable
+ * atomic primitive (temp → fsync → rename → dir fsync).
+ *
+ * Only the auth module reads full records (`load`). Config, admission
+ * and checkpoint layers use `inspect` (metadata, no secrets) and pass
+ * `CredentialRef` around; they never see a value.
+ */
+import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ensureStateDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
+import { CredentialLockManager } from './credential-lock.js';
+import { AuthError } from './errors.js';
+import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialValue } from './types.js';
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+const STATES = ['ready', 'refreshing', 'reauth-required', 'signed-out'];
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function fail(msg: string): never {
+  throw new AuthError('AUTH_CONFIG_INVALID', `invalid credential record: ${msg}`);
+}
+
+/** Strict shape validation (allowlist). Unknown keys are rejected. */
+export function validateCredentialRecord(v: unknown): CredentialRecord {
+  if (!isObj(v)) fail('record must be an object');
+  const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'value'];
+  if (Object.keys(v).some((k) => !allowed.includes(k))) fail('unknown field');
+  if (v.schemaVersion !== 1) fail('schemaVersion must be 1');
+  if (typeof v.revision !== 'number' || !Number.isInteger(v.revision) || v.revision < 1) fail('revision must be a positive integer');
+  if (typeof v.credentialVersion !== 'string' || !v.credentialVersion) fail('credentialVersion must be a non-empty string');
+  if (typeof v.providerProfile !== 'string' || !v.providerProfile) fail('providerProfile must be a non-empty string');
+  if (typeof v.state !== 'string' || !STATES.includes(v.state)) fail('unknown state');
+  if (v.refreshAttempt !== undefined) {
+    if (!isObj(v.refreshAttempt) || typeof v.refreshAttempt.id !== 'string' || !v.refreshAttempt.id ||
+        typeof v.refreshAttempt.startedAt !== 'string' || Number.isNaN(Date.parse(v.refreshAttempt.startedAt))) {
+      fail('refreshAttempt must be { id, startedAt } with a parseable date');
+    }
+  }
+  if (v.retryAfter !== undefined && (typeof v.retryAfter !== 'string' || Number.isNaN(Date.parse(v.retryAfter)))) {
+    fail('retryAfter must be a parseable date string');
+  }
+  const value = v.value as CredentialValue;
+  if (value === null) {
+    // Signed-out tombstone or uninitialized record: no secret.
+  } else if (isObj(value) && value.kind === 'api-key') {
+    if (typeof value.apiKey !== 'string' || !value.apiKey) fail('api-key value must carry a non-empty apiKey');
+    if (Object.keys(value).some((k) => k !== 'kind' && k !== 'apiKey')) fail('unknown api-key field');
+  } else if (isObj(value) && value.kind === 'oauth') {
+    if (typeof value.accessToken !== 'string' || !value.accessToken) fail('oauth value must carry a non-empty accessToken');
+    for (const k of ['refreshToken', 'idToken', 'accountId'] as const) {
+      if (value[k] !== undefined && typeof value[k] !== 'string') fail(`oauth ${k} must be a string`);
+    }
+    for (const k of ['expiresAt', 'lastRefresh'] as const) {
+      if (value[k] !== undefined && (typeof value[k] !== 'string' || Number.isNaN(Date.parse(value[k])))) {
+        fail(`oauth ${k} must be a parseable date string`);
+      }
+    }
+    if (Object.keys(value).some((k) => !['kind', 'accessToken', 'refreshToken', 'idToken', 'accountId', 'expiresAt', 'lastRefresh'].includes(k))) {
+      fail('unknown oauth field');
+    }
+  } else {
+    fail('value must be null, an api-key record, or an oauth record');
+  }
+  return v as unknown as CredentialRecord;
+}
+
+export interface CredentialStoreOptions {
+  /** File-lock wait before AUTH_BUSY. Default 10000ms. */
+  lockTimeoutMs?: number;
+}
+
+export class CredentialStore {
+  private readonly credentialsDir: string;
+  private readonly locks: CredentialLockManager;
+
+  /**
+   * @param rootDir Host-configured absolute auth root (e.g.
+   *   ~/.witan/auth). Never derived from participant or model input.
+   */
+  constructor(rootDir: string, options: CredentialStoreOptions = {}) {
+    this.credentialsDir = join(rootDir, 'credentials');
+    const locksDir = join(rootDir, 'locks');
+    ensureStateDir(rootDir);
+    ensureStateDir(this.credentialsDir);
+    ensureStateDir(locksDir);
+    this.locks = new CredentialLockManager(locksDir, options);
+  }
+
+  private pathFor(id: string): string {
+    if (!ID_RE.test(id)) throw new AuthError('AUTH_CONFIG_INVALID', 'credential id has an unsafe shape');
+    return join(this.credentialsDir, `${id}.json`);
+  }
+
+  private readValidated(id: string): CredentialRecord | undefined {
+    const path = this.pathFor(id);
+    if (!existsSync(path)) return undefined;
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must not be a symlink');
+    if (!st.isFile()) throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must be a regular file');
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must be owned by the current user');
+    }
+    if ((st.mode & 0o777) !== 0o600) {
+      throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must have mode 0600');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(path, 'utf8'));
+    } catch {
+      throw new AuthError('AUTH_CONFIG_INVALID', 'credential file is not valid JSON');
+    }
+    return validateCredentialRecord(parsed);
+  }
+
+  /** Create a new credential. Returns its ref and stored record. */
+  create(providerProfile: string, value: Exclude<CredentialValue, null>): { ref: CredentialRef; record: CredentialRecord } {
+    if (typeof providerProfile !== 'string' || !providerProfile) {
+      throw new AuthError('AUTH_CONFIG_INVALID', 'providerProfile must be a non-empty string');
+    }
+    const id = randomUUID();
+    const record: CredentialRecord = {
+      schemaVersion: 1,
+      revision: 1,
+      credentialVersion: randomUUID(),
+      providerProfile,
+      state: 'ready',
+      value,
+    };
+    validateCredentialRecord(record);
+    writeFileAtomicSync(this.pathFor(id), JSON.stringify(record) + '\n');
+    return { ref: { store: 'witan', id }, record };
+  }
+
+  /** Auth-module-internal full read. Returns undefined when absent. */
+  load(ref: CredentialRef): CredentialRecord | undefined {
+    return this.readValidated(ref.id);
+  }
+
+  /** Non-secret metadata for config/admission layers. Throws when absent. */
+  inspect(ref: CredentialRef): CredentialMetadata {
+    const record = this.readValidated(ref.id);
+    if (record === undefined) throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
+    const oauth = record.value !== null && record.value.kind === 'oauth' ? record.value : undefined;
+    return {
+      id: ref.id,
+      providerProfile: record.providerProfile,
+      state: record.state,
+      credentialVersion: record.credentialVersion,
+      revision: record.revision,
+      expiresAt: oauth?.expiresAt,
+      hasRefreshToken: oauth?.refreshToken !== undefined,
+      lastRefresh: oauth?.lastRefresh,
+      retryAfter: record.retryAfter,
+    };
+  }
+
+  /**
+   * Run `op` inside the credential's exclusive transaction: the record
+   * is re-read under the lock, `op` mutates the copy, and a changed
+   * record is validated, revision-bumped and atomically committed. An
+   * unchanged record is not rewritten; a throwing `op` writes nothing.
+   * `credentialVersion` is caller-managed: the store bumps only
+   * `revision`, so a version change always means the caller changed the
+   * secret itself.
+   */
+  async withExclusive<T>(ref: CredentialRef, op: (tx: { record: CredentialRecord }) => Promise<T>): Promise<T> {
+    return this.locks.withLock(ref.id, async () => {
+      const current = this.readValidated(ref.id);
+      if (current === undefined) throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
+      const before = JSON.stringify(current);
+      const tx = { record: JSON.parse(before) as CredentialRecord };
+      const result = await op(tx);
+      const after = JSON.stringify(tx.record);
+      if (after !== before) {
+        const next = validateCredentialRecord(tx.record);
+        next.revision = current.revision + 1;
+        writeFileAtomicSync(this.pathFor(ref.id), JSON.stringify(next) + '\n');
+      }
+      return result;
+    });
+  }
+}
