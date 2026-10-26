@@ -207,19 +207,23 @@ export function validateConfig(config: WitanConfig): void {
   // Same quota_group = one pool: pool-descriptive fields must agree across
   // its participants. Observed remaining is excluded: observations arrive at
   // different times and are reconciled by the ledger, not the config.
+  // Comparison is per group + field against the FIRST declared value:
+  // comparing only against the first participant misses conflicts between
+  // later declarers (round-2 P1), while a participant with quota {} (or
+  // no pool fields) must not conflict with a declaring alias, just as a
+  // participant with no quota at all does not.
   const poolFields = ['billing_type', 'pool_state', 'window', 'reset_at', 'max_concurrency'] as const;
-  const poolFirst = new Map<string, { id: string; quota: Record<string, unknown> }>();
+  const poolFirst = new Map<string, Map<string, { id: string; value: unknown }>>();
   for (const [id, p] of Object.entries(participants)) {
     if (p.quota_group === undefined || p.quota === undefined || !isObject(p.quota)) continue;
     const quota = p.quota as unknown as Record<string, unknown>;
-    const prev = poolFirst.get(p.quota_group);
-    if (prev === undefined) { poolFirst.set(p.quota_group, { id, quota }); continue; }
+    let fields = poolFirst.get(p.quota_group);
+    if (fields === undefined) { fields = new Map(); poolFirst.set(p.quota_group, fields); }
     for (const k of poolFields) {
-      // Only fields declared on both sides are compared: a participant
-      // with quota {} (or no pool fields) must not conflict with a
-      // declaring alias, just as a participant with no quota at all
-      // does not.
-      if (prev.quota[k] !== undefined && quota[k] !== undefined && prev.quota[k] !== quota[k]) {
+      if (quota[k] === undefined) continue;
+      const prev = fields.get(k);
+      if (prev === undefined) { fields.set(k, { id, value: quota[k] }); continue; }
+      if (prev.value !== quota[k]) {
         throw new Error(`Participants "${prev.id}" and "${id}" share quota_group "${p.quota_group}" but disagree on quota.${k}`);
       }
     }

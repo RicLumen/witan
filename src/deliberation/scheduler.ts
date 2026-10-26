@@ -133,18 +133,40 @@ export class QuotaLedger {
   async acquire(key: string, quota: QuotaConfig | undefined, signal = currentSignal(), dispatch?: () => void): Promise<void> {
     throwIfAborted(signal);
     this.health?.assertWritable('quota acquire');
-    // Pool observations are validated before any state changes: an invalid
-    // observation must fail the acquire, never lodge an unpersistable
-    // entry in the pool map (round-1 P2-2).
-    if (quota?.remaining !== undefined) {
-      if (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0) {
-        throw new Error(`quota.remaining must be a finite number >= 0, got ${String(quota.remaining)}`);
+    // Every pool field acquire accepts is validated before any state
+    // changes, with the loader's rules: an invalid value must fail the
+    // acquire, never lodge an unpersistable entry in the pool map
+    // (round-1 P2-2, round-2 P2). Restore relies on the store's own
+    // validation (FileQuotaStore.load validates; FileQuotaStore.save does
+    // not re-validate, so acquire is the production write boundary).
+    if (quota !== undefined) {
+      if (quota.billing_type !== undefined && quota.billing_type !== 'api' && quota.billing_type !== 'subscription') {
+        throw new Error(`quota.billing_type must be 'api' or 'subscription', got ${String(quota.billing_type)}`);
       }
-      if (quota.remaining_source !== undefined && quota.remaining_source !== 'manual' && quota.remaining_source !== 'gateway' && quota.remaining_source !== 'upstream' && quota.remaining_source !== 'unknown') {
-        throw new Error(`quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(quota.remaining_source)}`);
+      if (quota.pool_state !== undefined && quota.pool_state !== 'declared' && quota.pool_state !== 'verified' && quota.pool_state !== 'unknown') {
+        throw new Error(`quota.pool_state must be 'declared', 'verified' or 'unknown', got ${String(quota.pool_state)}`);
       }
-      if (quota.remaining_observed_at !== undefined && (typeof quota.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(quota.remaining_observed_at)))) {
-        throw new Error(`quota.remaining_observed_at must be an ISO 8601 date string, got ${String(quota.remaining_observed_at)}`);
+      for (const k of ['window', 'remaining_unit'] as const) {
+        if (quota[k] !== undefined && (typeof quota[k] !== 'string' || !(quota[k] as string).trim())) {
+          throw new Error(`quota.${k} must be a non-empty string`);
+        }
+      }
+      if (quota.reset_at !== undefined && (typeof quota.reset_at !== 'string' || Number.isNaN(Date.parse(quota.reset_at)))) {
+        throw new Error(`quota.reset_at must be an ISO 8601 date string, got ${String(quota.reset_at)}`);
+      }
+      if (quota.max_concurrency !== undefined && (!Number.isInteger(quota.max_concurrency) || quota.max_concurrency <= 0)) {
+        throw new Error(`quota.max_concurrency must be a positive integer, got ${String(quota.max_concurrency)}`);
+      }
+      if (quota.remaining !== undefined) {
+        if (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0) {
+          throw new Error(`quota.remaining must be a finite number >= 0, got ${String(quota.remaining)}`);
+        }
+        if (quota.remaining_source !== undefined && quota.remaining_source !== 'manual' && quota.remaining_source !== 'gateway' && quota.remaining_source !== 'upstream' && quota.remaining_source !== 'unknown') {
+          throw new Error(`quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(quota.remaining_source)}`);
+        }
+        if (quota.remaining_observed_at !== undefined && (typeof quota.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(quota.remaining_observed_at)))) {
+          throw new Error(`quota.remaining_observed_at must be an ISO 8601 date string, got ${String(quota.remaining_observed_at)}`);
+        }
       }
     }
     // An alias with looser/missing hints cannot erase a known account limit.
@@ -160,12 +182,16 @@ export class QuotaLedger {
     // not erase another participant's declaration. Within one config the
     // loader requires same-group participants to agree, so in-run
     // conflicts cannot arise from loader-validated configs; direct
-    // acquire calls resolve last-writer-wins per call order. The
-    // remaining observation is newest-wins by observed time regardless of
-    // source (a newer manual observation overwrites an older upstream
-    // one — that is the rule, stated plainly, not a convergence
-    // guarantee); untimestamped counts as oldest, so a config seed never
-    // overwrites a timestamped observation.
+    // acquire calls resolve last-writer-wins per call order. Retained
+    // fields are last-known values from previous runs: a displayed
+    // description may combine the current run's declarations with
+    // retained values that predate the current config (round-2 P2).
+    // The remaining observation is newest-wins by observed time
+    // regardless of source (a newer manual observation overwrites an
+    // older upstream one — that is the rule, stated plainly, not a
+    // convergence guarantee); untimestamped counts as oldest, so an
+    // untimestamped config seed never overwrites a timestamped
+    // observation.
     const knownPool = this.pools.get(key);
     const mergedPool: PoolObservation = { ...knownPool };
     let poolChanged = false;

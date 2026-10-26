@@ -162,7 +162,7 @@ program
         if (line) quotaLines.push(line);
       }
       if (quotaLines.length > 0) {
-        console.log('\nQuota pools (remaining unknown is never zero or unlimited):');
+        console.log('\nQuota pools (remaining unknown is never zero or unlimited; descriptions merge current declarations with retained last-known values):');
         for (const line of quotaLines) console.log(`  ${line}`);
       }
     }

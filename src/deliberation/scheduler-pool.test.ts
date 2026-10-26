@@ -33,13 +33,24 @@ describe('S4 ledger pool observations', () => {
   });
 
   it('rejects invalid observations before mutating the pool', async () => {
-    const { persistence } = memoryStore();
+    const { persistence, saved } = memoryStore();
     const ledger = new QuotaLedger({ persistence });
     await ledger.acquire('group:g', { remaining: 8, remaining_source: 'gateway', remaining_observed_at: '2026-10-26T19:00:00.000Z' });
     await expect(ledger.acquire('group:g', { remaining: 3, remaining_observed_at: 'not-a-date' })).rejects.toThrow(/remaining_observed_at/);
     await expect(ledger.acquire('group:g', { remaining: 3, remaining_source: 'bogus' } as never)).rejects.toThrow(/remaining_source/);
     await expect(ledger.acquire('group:g', { remaining: -1 })).rejects.toThrow(/remaining/);
+    // Round-2 P2: every accepted pool field is validated, not just the
+    // observation triple — a blank unit used to save poison that the next
+    // load rejected as corrupt.
+    await expect(ledger.acquire('group:g', { remaining: 3, remaining_unit: '   ' })).rejects.toThrow(/remaining_unit/);
+    await expect(ledger.acquire('group:g', { window: '   ' })).rejects.toThrow(/window/);
+    await expect(ledger.acquire('group:g', { billing_type: 'bogus' } as never)).rejects.toThrow(/billing_type/);
+    await expect(ledger.acquire('group:g', { pool_state: 'bogus' } as never)).rejects.toThrow(/pool_state/);
+    await expect(ledger.acquire('group:g', { reset_at: 'junk' })).rejects.toThrow(/reset_at/);
+    await expect(ledger.acquire('group:g', { max_concurrency: 0 })).rejects.toThrow(/max_concurrency/);
     expect(ledger.poolObservation('group:g')).toMatchObject({ remaining: 8, remaining_source: 'gateway' });
+    expect(ledger.poolObservation('group:g')?.window).toBeUndefined();
+    expect(saved()?.pools['group:g']).toMatchObject({ remaining: 8 });
   });
 
   it('lets a newer manual observation overwrite an older upstream one (newest-wins by time, regardless of source)', async () => {

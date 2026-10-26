@@ -70,6 +70,32 @@ describe('S4 subscription quota config', () => {
     }))).not.toThrow();
   });
 
+  it('catches conflicts between later declarers even when the first participant declares nothing (round-2 P1)', () => {
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota: {} },
+      b: { transport: 'mock', quota_group: 'g', quota: { window: 'weekly' } },
+      c: { transport: 'mock', quota_group: 'g', quota: { window: 'daily' } },
+    }))).toThrow(/quota\.window/);
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota: { billing_type: 'api' } },
+      b: { transport: 'mock', quota_group: 'g', quota: { pool_state: 'declared' } },
+      c: { transport: 'mock', quota_group: 'g', quota: { pool_state: 'verified' } },
+    }))).toThrow(/quota\.pool_state/);
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota: { billing_type: 'api' } },
+      b: { transport: 'mock', quota_group: 'g', quota: { window: 'weekly' } },
+      c: { transport: 'mock', quota_group: 'g', quota: { window: 'daily' } },
+    }))).toThrow(/quota\.window/);
+  });
+
+  it('passes when later declarers agree with the first declared value', () => {
+    expect(() => validateConfig(base({
+      a: { transport: 'mock', quota_group: 'g', quota: {} },
+      b: { transport: 'mock', quota_group: 'g', quota: { window: 'weekly' } },
+      c: { transport: 'mock', quota_group: 'g', quota: { window: 'weekly' } },
+    }))).not.toThrow();
+  });
+
   it('does not compare pool fields across different groups', () => {
     expect(() => validateConfig(base({
       a: { transport: 'mock', quota_group: 'g1', quota: { billing_type: 'api' } },
