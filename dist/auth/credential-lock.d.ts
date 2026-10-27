@@ -1,6 +1,8 @@
 export interface CredentialLockOptions {
     /** Milliseconds to wait for the lock before AUTH_BUSY. Default 10000. */
     lockTimeoutMs?: number;
+    /** Milliseconds to wait for a commit ack before the holder is killed. Default 10000. */
+    commitTimeoutMs?: number;
 }
 /**
  * Handle handed to the guarded transaction: the lock-loss signal fires
@@ -21,6 +23,7 @@ export declare class CredentialLockManager {
     private readonly locksDir;
     private readonly tails;
     private readonly timeoutMs;
+    private readonly commitTimeoutMs;
     constructor(locksDir: string, options?: CredentialLockOptions);
     withLock<T>(id: string, fn: (lock: LockHandle) => Promise<T>): Promise<T>;
 }

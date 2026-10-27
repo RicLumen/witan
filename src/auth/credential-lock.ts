@@ -49,10 +49,13 @@
  * commit-helper.mjs): the parent never writes the credential file
  * directly. Once the holder is dead there is no write path left, so
  * a stale transaction's commit fails with AUTH_LOCK_LOST instead of
- * landing — the commit is inseparable from lock ownership. The only
- * residual window is a refresh already SENT before the loss, which
- * the provider's rotation serializes; the loser's failure tombstone
- * cannot persist because its commit goes through the dead holder.
+ * landing — the commit is inseparable from lock ownership.
+ * Precise scope (round-5 K8 correction): the guarantee is LOCAL
+ * commit safety, not that a refresher cannot START during the delay
+ * window — it can, and its result commit is then refused, so the new
+ * holder's commit stands. A refresh already sent before the loss is
+ * unrecallable by any design; the loser's failure tombstone cannot
+ * persist because its commit goes through the dead holder.
  * Release kills the whole holder process group, not just the flock
  * wrapper: the lock fd is inherited by the helper, so killing flock
  * alone leaves a stopped helper holding the lock.
@@ -71,6 +74,8 @@ const helperPath = fileURLToPath(new URL('./commit-helper.mjs', import.meta.url)
 export interface CredentialLockOptions {
   /** Milliseconds to wait for the lock before AUTH_BUSY. Default 10000. */
   lockTimeoutMs?: number;
+  /** Milliseconds to wait for a commit ack before the holder is killed. Default 10000. */
+  commitTimeoutMs?: number;
 }
 
 /**
@@ -88,6 +93,7 @@ export interface LockHandle {
 class FlockLock implements LockHandle {
   private released = false;
   private lost = false;
+  private stdoutClosed = false;
   private readonly abort = new AbortController();
   private lostPromiseField: Promise<never> | undefined;
   private lostReject: ((err: AuthError) => void) | undefined;
@@ -96,28 +102,46 @@ class FlockLock implements LockHandle {
   private readyResolve: ((lock: FlockLock) => void) | undefined;
   private readonly pendingAcks: Array<{ resolve: () => void; reject: (err: AuthError) => void }> = [];
 
-  private constructor(private readonly child: ChildProcess) {
+  private constructor(
+    private readonly child: ChildProcess,
+    private readonly commitTimeoutMs: number
+  ) {
     // Loss listeners arm at construction, which happens synchronously
     // inside the READY line handler (see acquire): no gap between
     // grant and arming. The loss promise itself is created lazily
     // (see lostPromise): discarded attempts never own one, so no
     // unobserved rejection can surface in test runners.
-    const onLost = (): void => {
-      if (this.lost) return;
-      this.lost = true;
-      this.abort.abort();
-      this.lostReject?.(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during transaction'));
-      const pending = this.pendingAcks.splice(0);
-      for (const p of pending) p.reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during commit'));
-    };
-    child.once('exit', onLost);
-    child.once('error', onLost);
+    child.once('exit', () => this.markLost());
+    child.once('error', () => this.markLost());
     child.stdout!.on('data', (d: Buffer) => this.onStdout(d));
-    child.stdout!.on('close', onLost);
+    child.stdout!.on('close', () => {
+      // The write end closes only once BOTH flock and the helper are
+      // gone (flock holds its copy open while alive), so this is the
+      // helper-death signal release() waits for — not flock's exit.
+      this.stdoutClosed = true;
+      this.markLost();
+    });
     // A write to a dead holder's stdin raises EPIPE; the write
     // callback in commit() reports it, but the stream still needs an
     // error listener or Node throws.
     child.stdin!.on('error', () => {});
+  }
+
+  private markLost(): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.abort.abort();
+    this.lostReject?.(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during transaction'));
+    const pending = this.pendingAcks.splice(0);
+    for (const p of pending) p.reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during commit'));
+  }
+
+  /** Terminate the whole holder group (flock + helper). */
+  private killGroup(): void {
+    try {
+      if (this.child.pid !== undefined) process.kill(-this.child.pid, 'SIGKILL');
+      else this.child.kill('SIGKILL');
+    } catch { /* already gone */ }
   }
 
   get signal(): AbortSignal {
@@ -146,7 +170,9 @@ class FlockLock implements LockHandle {
       const line = this.lineBuf.slice(0, idx);
       this.lineBuf = this.lineBuf.slice(idx + 1);
       if (!this.ready) {
-        if (line.includes('READY')) {
+        // Exact match: a substring test would accept NOT_READY and
+        // similar text (round-5 non-blocking note, fixed anyway).
+        if (line === 'READY') {
           this.ready = true;
           this.readyResolve?.(this);
         }
@@ -165,30 +191,53 @@ class FlockLock implements LockHandle {
    * and only its ack confirms the write. A dead holder cannot ack, so
    * a stale transaction's commit fails here instead of overwriting a
    * new holder's commit.
+   *
+   * Bounded (round-5 fix): without a deadline, a live-but-silent
+   * helper would hang the transaction forever — and release, which
+   * runs only after the transaction ends, would never get to kill
+   * it, stalling the manager's in-process queue too. On timeout the
+   * holder group is killed (a wedged helper cannot be trusted to
+   * write later) and the commit fails as lock-lost.
    */
   commit(path: string, content: string): Promise<void> {
     if (this.lost || this.released) {
       return Promise.reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist'));
     }
     return new Promise<void>((resolve, reject) => {
-      this.pendingAcks.push({ resolve, reject });
+      let timer: NodeJS.Timeout | undefined;
+      const settle = (fn: () => void): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        fn();
+      };
+      const entry = {
+        resolve: () => settle(resolve),
+        reject: (err: AuthError) => settle(() => reject(err)),
+      };
+      this.pendingAcks.push(entry);
+      const failWrite = (): void => {
+        const i = this.pendingAcks.indexOf(entry);
+        if (i !== -1) this.pendingAcks.splice(i, 1);
+        settle(() => reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during commit')));
+      };
+      timer = setTimeout(() => {
+        const i = this.pendingAcks.indexOf(entry);
+        if (i !== -1) this.pendingAcks.splice(i, 1);
+        this.killGroup();
+        this.markLost();
+        reject(new AuthError('AUTH_LOCK_LOST', 'credential commit timed out; holder terminated'));
+      }, this.commitTimeoutMs);
+      timer.unref?.();
       try {
         this.child.stdin!.write(`${JSON.stringify({ path, content })}\n`, (err) => {
-          if (err !== undefined && err !== null) {
-            const i = this.pendingAcks.findIndex((p) => p.resolve === resolve);
-            if (i !== -1) this.pendingAcks.splice(i, 1);
-            reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during commit'));
-          }
+          if (err !== undefined && err !== null) failWrite();
         });
       } catch {
-        const i = this.pendingAcks.findIndex((p) => p.resolve === resolve);
-        if (i !== -1) this.pendingAcks.splice(i, 1);
-        reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during commit'));
+        failWrite();
       }
     });
   }
 
-  static async acquire(lockPath: string, lockId: string, timeoutMs: number): Promise<FlockLock> {
+  static async acquire(lockPath: string, lockId: string, timeoutMs: number, commitTimeoutMs: number): Promise<FlockLock> {
     // flock creates the anchor if missing; create it explicitly so a
     // missing file is never confused with a spawn failure.
     try {
@@ -211,7 +260,7 @@ class FlockLock implements LockHandle {
         ['--exclusive', '--nonblock', lockPath, process.execPath, helperPath, '--lock-id', lockId],
         { stdio: ['pipe', 'pipe', 'ignore'], detached: true }
       );
-      const lock = new FlockLock(child);
+      const lock = new FlockLock(child, commitTimeoutMs);
       const result = await new Promise<FlockLock | 'exited' | 'timeout' | 'noflock'>((resolve) => {
         let done = false;
         let timer: NodeJS.Timeout | undefined;
@@ -236,10 +285,7 @@ class FlockLock implements LockHandle {
       if (result instanceof FlockLock) return result;
       // Group kill: a wedged helper would otherwise survive as an
       // orphan holding the lock and block every retry.
-      try {
-        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch { /* already gone */ }
+      lock.killGroup();
       if (result === 'noflock') {
         throw new AuthError('AUTH_CONFIG_INVALID', 'flock is required for credential locking but is not installed');
       }
@@ -251,42 +297,41 @@ class FlockLock implements LockHandle {
   }
 
   /**
-   * Release the lock and wait until it is actually free: EOF on stdin
-   * ends the helper, and the promise resolves on the holder's exit
-   * (or right after the group-kill backup). Resolving earlier would
-   * let the next acquirer — even one with a short timeout — hit a
-   * still-held lock and fail spuriously.
+   * Release the lock and wait until it is actually free. The signal
+   * is the helper's stdout closing (both flock and the helper gone):
+   * flock's exit alone must NOT resolve — the helper can outlive
+   * flock while still holding the lock fd, and resolving on flock's
+   * exit would cancel the group-kill backup and leave the helper
+   * holding the lock forever (round-5 P1). After 500ms without a
+   * close, the whole group is killed; a 5000ms hard fallback only
+   * guards against a pathological unkillable holder.
    */
   release(): Promise<void> {
     if (this.released) return Promise.resolve();
     this.released = true;
     try { this.child.stdin!.end(); } catch { /* already gone */ }
+    if (this.stdoutClosed) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      let done = false;
       let timer: NodeJS.Timeout | undefined;
+      let hardTimer: NodeJS.Timeout | undefined;
+      let done = false;
       const finish = (): void => {
         if (done) return;
         done = true;
         if (timer !== undefined) clearTimeout(timer);
+        if (hardTimer !== undefined) clearTimeout(hardTimer);
         resolve();
       };
-      this.child.once('exit', finish);
-      this.child.once('error', finish);
-      // Already dead (e.g. the loss case): 'exit' will not refire.
-      if (this.child.exitCode !== null || this.child.signalCode !== null) {
-        finish();
-        return;
-      }
+      this.child.stdout!.once('close', finish);
       timer = setTimeout(() => {
         // Group kill: the lock fd is inherited by the helper, so
         // killing the flock wrapper alone leaves a stopped helper
-        // holding the lock. The exit event after the kill resolves.
-        try {
-          if (this.child.pid !== undefined) process.kill(-this.child.pid, 'SIGKILL');
-          else this.child.kill('SIGKILL');
-        } catch { /* already gone */ }
+        // holding the lock. The close event after the kill resolves.
+        this.killGroup();
       }, 500);
       timer.unref?.();
+      hardTimer = setTimeout(finish, 5000);
+      hardTimer.unref?.();
     });
   }
 }
@@ -298,12 +343,14 @@ class FlockLock implements LockHandle {
 export class CredentialLockManager {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly timeoutMs: number;
+  private readonly commitTimeoutMs: number;
 
   constructor(
     private readonly locksDir: string,
     options: CredentialLockOptions = {}
   ) {
     this.timeoutMs = options.lockTimeoutMs ?? 10000;
+    this.commitTimeoutMs = options.commitTimeoutMs ?? 10000;
     mkdirSync(locksDir, { recursive: true, mode: 0o700 });
   }
 
@@ -315,7 +362,7 @@ export class CredentialLockManager {
     this.tails.set(id, chained);
     await prev.catch(() => {});
     try {
-      const flockLock = await FlockLock.acquire(join(this.locksDir, `${id}.lock`), id, this.timeoutMs);
+      const flockLock = await FlockLock.acquire(join(this.locksDir, `${id}.lock`), id, this.timeoutMs, this.commitTimeoutMs);
       try {
         // Race the transaction against lock loss: the caller fails
         // fast with AUTH_LOCK_LOST. The commit itself goes through

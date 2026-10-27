@@ -87,6 +87,8 @@ export function validateCredentialRecord(v: unknown): CredentialRecord {
 export interface CredentialStoreOptions {
   /** File-lock wait before AUTH_BUSY. Default 10000ms. */
   lockTimeoutMs?: number;
+  /** Commit-ack wait before the holder is killed. Default 10000ms. */
+  commitTimeoutMs?: number;
 }
 
 /**
@@ -264,22 +266,43 @@ export class CredentialStore {
       if (current === undefined) throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
       let lastCommitted = JSON.stringify(current);
       let committedRevision = current.revision;
-      const commitNow = async (): Promise<void> => {
-        const now = JSON.stringify(tx.record);
-        if (now === lastCommitted) return;
-        // Fast path: a known-lost lock refuses without an IPC round
-        // trip. The guarantee itself does not depend on this check:
-        // lock.commit() routes the write through the holder process,
-        // so a stale transaction whose holder is dead cannot write
-        // at all, even if this check raced the holder's death.
-        if (lock.isLost()) {
-          throw new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist');
-        }
-        const next = validateCredentialRecord(tx.record);
-        next.revision = committedRevision + 1;
-        await lock.commit(this.pathFor(ref.id), JSON.stringify(next) + '\n');
-        committedRevision = next.revision;
-        lastCommitted = JSON.stringify(next);
+      // Commits within one transaction serialize through this chain:
+      // concurrent commit() calls must not share one revision bump
+      // (round-5 P2: two concurrent commits from revision 2 both
+      // wrote revision 3). A failed commit does not break the chain.
+      let commitQueue: Promise<void> = Promise.resolve();
+      const commitNow = (): Promise<void> => {
+        const run = commitQueue.then(async () => {
+          const now = JSON.stringify(tx.record);
+          if (now === lastCommitted) return;
+          // Fast path: a known-lost lock refuses without an IPC round
+          // trip. The guarantee itself does not depend on this check:
+          // lock.commit() routes the write through the holder process,
+          // so a stale transaction whose holder is dead cannot write
+          // at all, even if this check raced the holder's death.
+          if (lock.isLost()) {
+            throw new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist');
+          }
+          // Deep snapshot BEFORE the await (round-5 P2): tx.record
+          // is mutable and the caller may mutate it while the helper
+          // write is in flight. lastCommitted must record the bytes
+          // actually sent, not a re-serialization after the ack —
+          // otherwise the final auto-commit would see "no change"
+          // and silently drop the mutation.
+          const frozen = validateCredentialRecord(JSON.parse(JSON.stringify(tx.record)) as CredentialRecord);
+          frozen.revision = committedRevision + 1;
+          const text = JSON.stringify(frozen);
+          await lock.commit(this.pathFor(ref.id), text + '\n');
+          committedRevision = frozen.revision;
+          lastCommitted = text;
+          // The working copy tracks the persisted revision, so the
+          // final auto-commit compares like with like: without this,
+          // tx.record's stale revision would force a redundant write
+          // after every explicit commit.
+          tx.record.revision = frozen.revision;
+        });
+        commitQueue = run.catch(() => {});
+        return run;
       };
       const tx: CredentialTransaction = {
         record: JSON.parse(lastCommitted) as CredentialRecord,

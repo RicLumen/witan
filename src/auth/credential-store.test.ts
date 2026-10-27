@@ -220,6 +220,143 @@ describe('S3 credential store', () => {
     }
   });
 
+  it('release cleans up a surviving helper when flock dies first', async () => {
+    const dir = tmpRoot();
+    const scanHolders = (): { flock: number[]; helper: number[] } => {
+      const out = { flock: [] as number[], helper: [] as number[] };
+      for (const name of readdirSync('/proc')) {
+        if (!/^\d+$/.test(name)) continue;
+        try {
+          const cmd = readFileSync(`/proc/${name}/cmdline`, 'utf8');
+          if (cmd.includes(join(dir, 'locks', `${refId}.lock`))) out.flock.push(Number(name));
+          if (cmd.includes(`--lock-id${String.fromCharCode(0)}${refId}`)) out.helper.push(Number(name));
+        } catch { /* exited between readdir and read */ }
+      }
+      return out;
+    };
+    let refId = '';
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      refId = ref.id;
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => { releaseGate = r; });
+      let entered!: () => void;
+      const enteredP = new Promise<void>((r) => { entered = r; });
+      const txPromise = store.withExclusive(ref, async () => {
+        entered();
+        await gate;
+      });
+      await enteredP;
+      const holders = scanHolders();
+      expect(holders.helper.length).toBeGreaterThan(0);
+      expect(holders.flock.length).toBeGreaterThan(0);
+      // Stop the helper, then kill ONLY flock: the old release
+      // resolved on flock's exit and left the stopped helper holding
+      // the lock forever. The fixed release waits for the helper's
+      // stdout to close and group-kills after 500ms.
+      for (const pid of holders.helper) process.kill(pid, 'SIGSTOP');
+      for (const pid of holders.flock) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      await expect(txPromise).rejects.toMatchObject({ code: 'AUTH_LOCK_LOST' });
+      releaseGate();
+      await new Promise((r) => setTimeout(r, 900));
+      await expect(store.withExclusive(ref, async () => {})).resolves.toBeUndefined();
+    } finally {
+      // Best effort: never leave a stopped helper behind on failure.
+      try {
+        const holders = scanHolders();
+        for (const pid of [...holders.flock, ...holders.helper]) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        }
+      } catch { /* /proc unavailable */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a commit that mutates during the helper round trip still persists the mutation', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'first';
+        const pending = tx.commit();
+        // One microtask yield lets the queued commit send 'first'
+        // before the mutation below: this is the reviewer's probe
+        // shape (mutation during the helper round trip), not a
+        // mutation that lands before the commit even executes.
+        await Promise.resolve();
+        (tx.record.value as { apiKey: string }).apiKey = 'second';
+        await pending;
+      });
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'second' });
+      expect(store.load(ref)?.revision).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('concurrent commits in one transaction get distinct revisions', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'a';
+        const p1 = tx.commit();
+        await Promise.resolve(); // let the first commit send 'a'
+        (tx.record.value as { apiKey: string }).apiKey = 'b';
+        const p2 = tx.commit();
+        await Promise.all([p1, p2]);
+      });
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'b' });
+      expect(store.load(ref)?.revision).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a commit to a stopped helper times out and frees the lock', async () => {
+    const dir = tmpRoot();
+    let refId = '';
+    try {
+      const store = new CredentialStore(dir, { commitTimeoutMs: 300 });
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      refId = ref.id;
+      await expect(store.withExclusive(ref, async (tx) => {
+        const helpers: number[] = [];
+        for (const name of readdirSync('/proc')) {
+          if (!/^\d+$/.test(name)) continue;
+          try {
+            if (readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(`--lock-id${String.fromCharCode(0)}${ref.id}`)) helpers.push(Number(name));
+          } catch { /* exited */ }
+        }
+        expect(helpers.length).toBeGreaterThan(0);
+        for (const pid of helpers) process.kill(pid, 'SIGSTOP');
+        (tx.record.value as { apiKey: string }).apiKey = 'k2';
+        await tx.commit();
+      })).rejects.toMatchObject({ code: 'AUTH_LOCK_LOST' });
+      // The timeout killed the holder group, so the lock is free and
+      // the failed commit persisted nothing.
+      await expect(store.withExclusive(ref, async () => {})).resolves.toBeUndefined();
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'k1' });
+    } finally {
+      try {
+        for (const name of readdirSync('/proc')) {
+          if (!/^\d+$/.test(name)) continue;
+          try {
+            if (readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(`--lock-id${String.fromCharCode(0)}${refId}`)) {
+              try { process.kill(Number(name), 'SIGKILL'); } catch { /* gone */ }
+            }
+          } catch { /* exited */ }
+        }
+      } catch { /* /proc unavailable */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('a lock file left by a dead holder does not block (flock anchor is never stale)', async () => {
     const dir = tmpRoot();
     try {
