@@ -2,21 +2,24 @@
  * Credential store (S3 consult verdict, Q2).
  *
  * One file per credential under `<root>/credentials/<opaque-id>.json`,
- * locks under `<root>/locks/<opaque-id>.lock`. Directories are 0700,
- * records 0600; reads refuse symlinks, non-regular files, wrong owners
- * and wrong modes instead of silently continuing — a loosely-permissioned
- * credential file means the secret may already have leaked, so failing
- * closed is the only honest behavior. Writes go through the durable
- * atomic primitive (temp → fsync → rename → dir fsync).
+ * socket locks under `<root>/locks/<opaque-id>.sock`. Directories are
+ * 0700, records 0600; reads refuse symlinks, non-regular files, wrong
+ * owners and wrong modes instead of silently continuing — a
+ * loosely-permissioned credential file means the secret may already
+ * have leaked, so failing closed is the only honest behavior. The auth
+ * directories themselves get the same treatment (round-1 fix P1-8): a
+ * symlinked or wrong-mode auth root is refused, never followed or
+ * silently chmodded. Writes go through the durable atomic primitive
+ * (temp → fsync → rename → dir fsync).
  *
  * Only the auth module reads full records (`load`). Config, admission
  * and checkpoint layers use `inspect` (metadata, no secrets) and pass
  * `CredentialRef` around; they never see a value.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ensureStateDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
+import { fsyncDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
 import { AuthError } from './errors.js';
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -46,8 +49,9 @@ export function validateCredentialRecord(v) {
         fail('unknown state');
     if (v.refreshAttempt !== undefined) {
         if (!isObj(v.refreshAttempt) || typeof v.refreshAttempt.id !== 'string' || !v.refreshAttempt.id ||
-            typeof v.refreshAttempt.startedAt !== 'string' || Number.isNaN(Date.parse(v.refreshAttempt.startedAt))) {
-            fail('refreshAttempt must be { id, startedAt } with a parseable date');
+            typeof v.refreshAttempt.startedAt !== 'string' || Number.isNaN(Date.parse(v.refreshAttempt.startedAt)) ||
+            Object.keys(v.refreshAttempt).some((k) => k !== 'id' && k !== 'startedAt')) {
+            fail('refreshAttempt must be exactly { id, startedAt } with a parseable date');
         }
     }
     if (v.retryAfter !== undefined && (typeof v.retryAfter !== 'string' || Number.isNaN(Date.parse(v.retryAfter)))) {
@@ -87,6 +91,39 @@ export function validateCredentialRecord(v) {
     }
     return v;
 }
+/**
+ * Create or strictly validate an auth directory. A directory we create
+ * gets 0700; a pre-existing one must already be a real directory owned
+ * by the current user at 0700 — symlinks, wrong owners and wrong modes
+ * are refused, never followed or silently repaired (a credential parent
+ * that is a symlink would defeat the per-file lstat checks).
+ */
+function strictEnsureDir(dir) {
+    let st;
+    try {
+        st = lstatSync(dir);
+    }
+    catch (err) {
+        if (err.code !== 'ENOENT')
+            throw err;
+    }
+    if (st === undefined) {
+        mkdirSync(dir, { mode: 0o700 });
+        chmodSync(dir, 0o700);
+        fsyncDir(join(dir, '..'));
+        return;
+    }
+    if (st.isSymbolicLink())
+        throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must not be a symlink');
+    if (!st.isDirectory())
+        throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must be a directory');
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+        throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must be owned by the current user');
+    }
+    if ((st.mode & 0o777) !== 0o700) {
+        throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must have mode 0700');
+    }
+}
 export class CredentialStore {
     credentialsDir;
     locks;
@@ -97,10 +134,21 @@ export class CredentialStore {
     constructor(rootDir, options = {}) {
         this.credentialsDir = join(rootDir, 'credentials');
         const locksDir = join(rootDir, 'locks');
-        ensureStateDir(rootDir);
-        ensureStateDir(this.credentialsDir);
-        ensureStateDir(locksDir);
+        strictEnsureDir(rootDir);
+        strictEnsureDir(this.credentialsDir);
+        strictEnsureDir(locksDir);
         this.locks = new CredentialLockManager(locksDir, options);
+    }
+    /**
+     * Durability-sync the credentials directory. Used by the token
+     * manager's pending reconciliation: a record version that appeared on
+     * disk via another writer's rename is deliverable only once this
+     * directory's fsync succeeds — a rename whose dir fsync failed is not
+     * yet a durable commit, and delivering it would break the
+     * "persisted before delivered" rule (round-1 fix P1-2).
+     */
+    syncCredentialsDir() {
+        fsyncDir(this.credentialsDir);
     }
     pathFor(id) {
         if (!ID_RE.test(id))

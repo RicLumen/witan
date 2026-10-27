@@ -57,7 +57,7 @@ describe('codex refresher', () => {
       { res: jsonResponse(400, { error: 'refresh_token_reused' }), code: 'AUTH_RELOGIN_REQUIRED' },
       { res: jsonResponse(500, { error: 'server_error' }), code: 'AUTH_REFRESH_UNCERTAIN' },
       { res: jsonResponse(400, { error: 'invalid_client' }), code: 'AUTH_CONFIG_INVALID' },
-      { res: jsonResponse(400, { error: 'something_else' }), code: 'AUTH_TEMPORARY' },
+      { res: jsonResponse(400, { error: 'something_else' }), code: 'AUTH_REFRESH_UNCERTAIN' },
       { res: jsonResponse(200, { access_token: '' }), code: 'AUTH_REFRESH_UNCERTAIN' },
       { res: new Error('network down'), code: 'AUTH_REFRESH_UNCERTAIN' },
     ];

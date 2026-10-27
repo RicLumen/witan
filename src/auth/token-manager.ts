@@ -50,6 +50,15 @@ export interface TokenManagerOptions {
   refreshTimeoutMs?: number;
   /** Backoff after a temporary refresh failure. Default 60 seconds. */
   temporaryBackoffMs?: number;
+  /**
+   * How long a config-error refresh failure blocks further refresh
+   * attempts for the same credential version (round-1 fix P1-4). A
+   * config error must not loop: the block is in-memory per process, so
+   * a fixed config takes effect on restart or re-import (new version),
+   * while repeated in-process requests fail fast without re-sending.
+   * Default 1 hour.
+   */
+  configBlockMs?: number;
 }
 
 interface PendingResult {
@@ -60,6 +69,7 @@ interface PendingResult {
 const DEFAULT_AHEAD_MS = 5 * 60 * 1000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 30_000;
 const DEFAULT_BACKOFF_MS = 60_000;
+const DEFAULT_CONFIG_BLOCK_MS = 3_600_000;
 
 function leaseFor(scheme: AuthScheme, secret: string, credentialVersion: string): AuthLease {
   return {
@@ -89,8 +99,11 @@ export class TokenManager {
   private readonly defaultAheadMs: number;
   private readonly refreshTimeoutMs: number;
   private readonly backoffMs: number;
+  private readonly configBlockMs: number;
   private readonly pending = new Map<string, PendingResult>();
   private readonly inflight = new Set<Promise<unknown>>();
+  /** `${refId}:${credentialVersion}` → blocked-until (credential time). */
+  private readonly configBlocked = new Map<string, number>();
 
   constructor(
     private readonly store: CredentialStorePort,
@@ -103,13 +116,24 @@ export class TokenManager {
     this.defaultAheadMs = options.refreshAheadMs ?? DEFAULT_AHEAD_MS;
     this.refreshTimeoutMs = options.refreshTimeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS;
     this.backoffMs = options.temporaryBackoffMs ?? DEFAULT_BACKOFF_MS;
+    this.configBlockMs = options.configBlockMs ?? DEFAULT_CONFIG_BLOCK_MS;
   }
 
-  /** Wait for detached refresh transactions to settle, up to timeoutMs. */
+  /**
+   * Wait for detached refresh transactions to settle, up to timeoutMs
+   * of REAL wall-clock time. The injected credential clock must never
+   * drive this bound: a fixed test clock made the old loop wait forever
+   * (round-1 fix P2). After the bound the caller returns; detached work
+   * continues in the background.
+   */
   async shutdown(timeoutMs = 5000): Promise<void> {
-    const deadline = this.now() + timeoutMs;
-    while (this.inflight.size > 0 && this.now() < deadline) {
-      await Promise.allSettled([...this.inflight]);
+    const deadline = Date.now() + timeoutMs;
+    while (this.inflight.size > 0 && Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      await Promise.race([
+        Promise.allSettled([...this.inflight]),
+        new Promise((r) => setTimeout(r, Math.min(50, Math.max(0, remaining)))),
+      ]);
     }
   }
 
@@ -159,13 +183,26 @@ export class TokenManager {
     });
   }
 
-  /** Persist a remembered refresh result, or drop it if superseded. */
+  /**
+   * Persist a remembered refresh result, or drop it if superseded.
+   * A superseding disk version is deliverable only after a durability
+   * sync of the credentials directory: another writer's rename may have
+   * landed without its dir fsync, and delivering that version without
+   * syncing would break "persisted before delivered" (round-1 fix P1-2).
+   * A failed sync keeps the pending result for a later retry.
+   */
   private async reconcilePending(tx: CredentialTransaction, ref: CredentialRef): Promise<void> {
     const pending = this.pending.get(ref.id);
     if (!pending) return;
     const record = tx.record;
     if (record.credentialVersion !== pending.baseVersion) {
-      // Another writer already moved the credential; the memory is stale.
+      // Another writer already moved the credential; the memory is stale
+      // — but only once the move itself is durable.
+      try {
+        this.store.syncCredentialsDir();
+      } catch {
+        throw new AuthError('AUTH_STORAGE_FAILED', 'credential directory could not be durability-synced');
+      }
       this.pending.delete(ref.id);
       return;
     }
@@ -179,11 +216,17 @@ export class TokenManager {
       refreshToken: pending.result.refreshToken ?? (record.value !== null && record.value.kind === 'oauth' ? record.value.refreshToken : undefined),
       idToken: pending.result.idToken ?? (record.value !== null && record.value.kind === 'oauth' ? record.value.idToken : undefined),
       accountId: record.value !== null && record.value.kind === 'oauth' ? record.value.accountId : undefined,
-      expiresAt: pending.result.expiresAt ?? (record.value !== null && record.value.kind === 'oauth' ? record.value.expiresAt : undefined),
+      // No expiry inheritance: an unknown expiry stays unknown (use
+      // until 401), never the old token's expiry (round-1 fix P1-5).
+      expiresAt: pending.result.expiresAt,
       lastRefresh: new Date(this.now()).toISOString(),
     };
     record.credentialVersion = randomUUID();
-    await tx.commit();
+    try {
+      await tx.commit();
+    } catch {
+      throw new AuthError('AUTH_STORAGE_FAILED', 'remembered refresh result could not be persisted');
+    }
     this.pending.delete(ref.id);
   }
 
@@ -276,6 +319,14 @@ export class TokenManager {
     if (record.retryAfter !== undefined && Date.parse(record.retryAfter) > this.now()) {
       throw new AuthError('AUTH_TEMPORARY', 'refresh is in backoff');
     }
+    // A config-error failure blocks re-attempts for this version: the
+    // fix is a config change (restart or re-import), not another send.
+    const blockKey = `${ref.id}:${record.credentialVersion}`;
+    const blockedUntil = this.configBlocked.get(blockKey);
+    if (blockedUntil !== undefined && blockedUntil > this.now()) {
+      throw new AuthError('AUTH_CONFIG_INVALID', 'refresh is blocked after a configuration error');
+    }
+    if (blockedUntil !== undefined) this.configBlocked.delete(blockKey);
     if (!oauth.refreshToken) {
       throw new AuthError('AUTH_RELOGIN_REQUIRED', 'oauth credential has no refresh token');
     }
@@ -298,12 +349,12 @@ export class TokenManager {
       result = await refresher.refresh(record, AbortSignal.timeout(this.refreshTimeoutMs));
     } catch (err) {
       const classified = err instanceof AuthError ? err : new AuthError('AUTH_REFRESH_UNCERTAIN', 'refresh outcome uncertain');
-      await this.persistRefreshFailure(tx, classified);
+      await this.persistRefreshFailure(tx, ref, classified);
       throw classified;
     }
     if (!result.accessToken) {
       const uncertain = new AuthError('AUTH_REFRESH_UNCERTAIN', 'refresh returned no access token');
-      await this.persistRefreshFailure(tx, uncertain);
+      await this.persistRefreshFailure(tx, ref, uncertain);
       throw uncertain;
     }
     record.state = 'ready';
@@ -316,7 +367,10 @@ export class TokenManager {
       refreshToken: result.refreshToken ?? oauth.refreshToken,
       idToken: result.idToken ?? oauth.idToken,
       accountId: oauth.accountId,
-      expiresAt: result.expiresAt ?? oauth.expiresAt,
+      // No expiry inheritance (round-1 fix P1-5): without a new expiry
+      // the token is used until a 401 forces a refresh, never treated
+      // as expiring at the old token's deadline.
+      expiresAt: result.expiresAt,
       lastRefresh: new Date(this.now()).toISOString(),
     };
     record.credentialVersion = randomUUID();
@@ -328,10 +382,13 @@ export class TokenManager {
       this.pending.set(ref.id, { result, baseVersion });
       throw new AuthError('AUTH_STORAGE_FAILED', 'new credential could not be persisted');
     }
+    for (const key of [...this.configBlocked.keys()]) {
+      if (key.startsWith(`${ref.id}:`)) this.configBlocked.delete(key);
+    }
     return leaseFor(scheme, result.accessToken, record.credentialVersion);
   }
 
-  private async persistRefreshFailure(tx: CredentialTransaction, err: AuthError): Promise<void> {
+  private async persistRefreshFailure(tx: CredentialTransaction, ref: CredentialRef, err: AuthError): Promise<void> {
     const record = tx.record;
     switch (err.code) {
       case 'AUTH_RELOGIN_REQUIRED':
@@ -356,6 +413,9 @@ export class TokenManager {
       case 'AUTH_CONFIG_INVALID':
         record.state = 'ready';
         record.refreshAttempt = undefined;
+        // Block re-attempts for this version: a config error is fixed
+        // by changing the config, not by re-sending the refresh.
+        this.configBlocked.set(`${ref.id}:${record.credentialVersion}`, this.now() + this.configBlockMs);
         break;
       default:
         // Unknown failure class: fail closed as uncertain.

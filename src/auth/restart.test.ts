@@ -78,14 +78,20 @@ describe('restart recovery (real store, stub refresher)', () => {
     try {
       const store = new CredentialStore(dir, { lockTimeoutMs: 50 });
       const { ref } = store.create('codex', expiredOauth().value as Extract<CredentialRecord['value'], { kind: 'oauth' }>);
-      const { writeFileSync, unlinkSync } = await import('node:fs');
-      writeFileSync(join(dir, 'locks', `${ref.id}.lock`), JSON.stringify({ pid: 999999 }) + '\n');
+      const store2 = new CredentialStore(dir, { lockTimeoutMs: 50 });
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      let acquired = false;
+      const holder = store2.withExclusive(ref, async () => { acquired = true; await held; });
+      for (let i = 0; i < 100 && !acquired; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(acquired).toBe(true);
       const mgr = new TokenManager(store, {
         refreshers: new Map([['codex', { async refresh() { return { accessToken: 'new-at', expiresAt: '2027-01-01T00:00:00.000Z' }; } }]]),
         now: () => Date.parse('2026-10-26T20:00:00.000Z'),
       });
       await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_BUSY' });
-      unlinkSync(join(dir, 'locks', `${ref.id}.lock`));
+      release();
+      await holder;
       const meta = await logoutCredential(store, ref.id);
       expect(meta.state).toBe('signed-out');
       await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_RELOGIN_REQUIRED' });

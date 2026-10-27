@@ -9,7 +9,17 @@ class FakeStore implements CredentialStorePort {
   private tails = new Map<string, Promise<void>>();
   /** Fail the nth commit attempt (1-based); null disables. */
   failOnCommitCount: number | null = null;
+  /** Persist then throw on the nth commit (rename landed, dir fsync failed). */
+  writeBeforeThrowOnCommitCount: number | null = null;
+  /** Fail durability sync when true. */
+  failSync = false;
+  /** Block inside withExclusive forever when true (shutdown tests). */
+  blockWithExclusive = false;
   commitCount = 0;
+
+  syncCredentialsDir(): void {
+    if (this.failSync) throw new Error('injected dir sync failure');
+  }
 
   seed(record: CredentialRecord): CredentialRef {
     this.records.set(record.credentialVersion, JSON.parse(JSON.stringify(record)) as CredentialRecord);
@@ -28,6 +38,7 @@ class FakeStore implements CredentialStorePort {
     const chained = prev.then(() => cur);
     this.tails.set(ref.id, chained);
     await prev.catch(() => {});
+    if (this.blockWithExclusive) await new Promise<void>(() => {});
     try {
       const current = this.records.get(ref.id);
       if (!current) throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
@@ -37,6 +48,11 @@ class FakeStore implements CredentialStorePort {
         const now = JSON.stringify(tx.record);
         if (now === lastCommitted) return;
         this.commitCount++;
+        if (this.writeBeforeThrowOnCommitCount === this.commitCount) {
+          tx.record.revision = committedRevision + 1;
+          this.records.set(ref.id, JSON.parse(JSON.stringify(tx.record)) as CredentialRecord);
+          throw new Error('injected commit failure after write');
+        }
         if (this.failOnCommitCount === this.commitCount) throw new Error('injected commit failure');
         tx.record.revision = committedRevision + 1;
         this.records.set(ref.id, JSON.parse(JSON.stringify(tx.record)) as CredentialRecord);
@@ -287,6 +303,80 @@ describe('S3 token manager', () => {
     const ref2 = store2.seed(oauthRecord({ value: { kind: 'oauth', accessToken: 'at', expiresAt: '2026-01-01T00:00:00.000Z' } }));
     const mgr2 = new TokenManager(store2, { refreshers: new Map([['codex', stubRefresher({ accessToken: 'x' })]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
     await expect(mgr2.getLease(ref2, 'bearer')).rejects.toMatchObject({ code: 'AUTH_RELOGIN_REQUIRED' });
+  });
+
+  it('does not deliver a renamed-but-unsynced version until the dir sync succeeds', async () => {
+    const store = new FakeStore();
+    store.writeBeforeThrowOnCommitCount = 2; // intent ok, result rename lands, dir fsync fails
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'new-at', refreshToken: 'new-rt', expiresAt: '2027-01-01T00:00:00.000Z' });
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    expect(refresher.calls).toBe(1);
+    expect(store.load(ref)?.value).toMatchObject({ accessToken: 'new-at' });
+    store.failSync = true;
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    expect(refresher.calls).toBe(1);
+    store.failSync = false;
+    const lease = await mgr.getLease(ref, 'bearer');
+    const headers: Record<string, string> = {};
+    lease.apply(headers);
+    expect(headers.authorization).toBe('Bearer new-at');
+    expect(refresher.calls).toBe(1);
+  });
+
+  it('does not inherit the old expiry when a refresh returns none', async () => {
+    const store = new FakeStore();
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'new-at', refreshToken: 'new-rt' });
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    const lease = await mgr.getLease(ref, 'bearer');
+    const headers: Record<string, string> = {};
+    lease.apply(headers);
+    expect(headers.authorization).toBe('Bearer new-at');
+    const stored = store.load(ref);
+    const value = stored?.value as { kind: 'oauth'; expiresAt?: string };
+    expect(value.expiresAt).toBeUndefined();
+    const lease2 = await mgr.getLease(ref, 'bearer');
+    const headers2: Record<string, string> = {};
+    lease2.apply(headers2);
+    expect(headers2.authorization).toBe('Bearer new-at');
+    expect(refresher.calls).toBe(1);
+  });
+
+  it('blocks config-error refresh re-attempts for the same version', async () => {
+    const store = new FakeStore();
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'x' }, { fail: new AuthError('AUTH_CONFIG_INVALID', 'bad client') });
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    for (let i = 0; i < 3; i++) {
+      await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_CONFIG_INVALID' });
+    }
+    expect(refresher.calls).toBe(1);
+  });
+
+  it('normalizes a reconcile commit failure to AUTH_STORAGE_FAILED', async () => {
+    const store = new FakeStore();
+    store.failOnCommitCount = 2;
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'new-at', refreshToken: 'new-rt', expiresAt: '2027-01-01T00:00:00.000Z' });
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    store.failOnCommitCount = 3; // the reconcile save-only commit
+    await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    expect(refresher.calls).toBe(1);
+  });
+
+  it('shutdown returns within its bound even with a fixed credential clock', async () => {
+    const store = new FakeStore();
+    store.blockWithExclusive = true;
+    const ref = store.seed(oauthRecord());
+    const mgr = new TokenManager(store, { refreshers: new Map([['codex', stubRefresher({ accessToken: 'x' })]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    const pending = mgr.getLease(ref, 'bearer');
+    pending.catch(() => {});
+    const started = Date.now();
+    await mgr.shutdown(5);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it('uses a token with no expiry until a 401, and refuses signed-out records', async () => {

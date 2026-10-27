@@ -27,6 +27,15 @@ export interface TokenManagerOptions {
     refreshTimeoutMs?: number;
     /** Backoff after a temporary refresh failure. Default 60 seconds. */
     temporaryBackoffMs?: number;
+    /**
+     * How long a config-error refresh failure blocks further refresh
+     * attempts for the same credential version (round-1 fix P1-4). A
+     * config error must not loop: the block is in-memory per process, so
+     * a fixed config takes effect on restart or re-import (new version),
+     * while repeated in-process requests fail fast without re-sending.
+     * Default 1 hour.
+     */
+    configBlockMs?: number;
 }
 export declare class TokenManager {
     private readonly store;
@@ -35,10 +44,19 @@ export declare class TokenManager {
     private readonly defaultAheadMs;
     private readonly refreshTimeoutMs;
     private readonly backoffMs;
+    private readonly configBlockMs;
     private readonly pending;
     private readonly inflight;
+    /** `${refId}:${credentialVersion}` → blocked-until (credential time). */
+    private readonly configBlocked;
     constructor(store: CredentialStorePort, options?: TokenManagerOptions);
-    /** Wait for detached refresh transactions to settle, up to timeoutMs. */
+    /**
+     * Wait for detached refresh transactions to settle, up to timeoutMs
+     * of REAL wall-clock time. The injected credential clock must never
+     * drive this bound: a fixed test clock made the old loop wait forever
+     * (round-1 fix P2). After the bound the caller returns; detached work
+     * continues in the background.
+     */
     shutdown(timeoutMs?: number): Promise<void>;
     /**
      * Issue a lease for one request. Caller cancellation only abandons the
@@ -58,7 +76,14 @@ export declare class TokenManager {
         signal?: AbortSignal;
     }): Promise<AuthLease>;
     private waitAbortably;
-    /** Persist a remembered refresh result, or drop it if superseded. */
+    /**
+     * Persist a remembered refresh result, or drop it if superseded.
+     * A superseding disk version is deliverable only after a durability
+     * sync of the credentials directory: another writer's rename may have
+     * landed without its dir fsync, and delivering that version without
+     * syncing would break "persisted before delivered" (round-1 fix P1-2).
+     * A failed sync keeps the pending result for a later retry.
+     */
     private reconcilePending;
     /**
      * A record stuck in `refreshing` means a previous transaction crashed

@@ -76,4 +76,6 @@ export interface CredentialTransaction {
 export interface CredentialStorePort {
   load(ref: CredentialRef): CredentialRecord | undefined;
   withExclusive<T>(ref: CredentialRef, op: (tx: CredentialTransaction) => Promise<T>): Promise<T>;
+  /** Durability-sync the credentials directory (see CredentialStore). */
+  syncCredentialsDir(): void;
 }

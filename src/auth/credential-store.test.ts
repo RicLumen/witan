@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CredentialStore } from './credential-store.js';
@@ -142,14 +142,72 @@ describe('S3 credential store', () => {
     }
   });
 
-  it('returns AUTH_BUSY when the file lock is held past the timeout', async () => {
+  it('returns AUTH_BUSY when the socket lock is held past the timeout', async () => {
     const dir = tmpRoot();
     try {
       const store = new CredentialStore(dir, { lockTimeoutMs: 50 });
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
-      writeFileSync(join(dir, 'locks', `${ref.id}.lock`), JSON.stringify({ pid: 999999 }) + '\n');
+      const store2 = new CredentialStore(dir, { lockTimeoutMs: 50 });
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      let acquired = false;
+      const holder = store2.withExclusive(ref, async () => { acquired = true; await held; });
+      for (let i = 0; i < 100 && !acquired; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(acquired).toBe(true);
       await expect(store.withExclusive(ref, async () => {})).rejects.toMatchObject({ code: 'AUTH_BUSY' });
       expect(store.load(ref)?.revision).toBe(1);
+      release();
+      await holder;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers a socket lock file left by a dead holder', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      // Post-SIGKILL filesystem state: a file occupies the socket path
+      // but no process listens on it (a graceful close would unlink it,
+      // a SIGKILL leaves it). Bind fails, the connect probe fails, so
+      // the stale file is unlinked and the lock is acquired.
+      const sockPath = join(dir, 'locks', `${ref.id}.sock`);
+      writeFileSync(sockPath, 'stale');
+      expect(existsSync(sockPath)).toBe(true);
+      await expect(store.withExclusive(ref, async () => {})).resolves.toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a symlinked auth root and a wrong-mode auth root', async () => {
+    const dir = tmpRoot();
+    try {
+      const real = join(dir, 'real');
+      mkdirSync(real);
+      const link = join(dir, 'link');
+      symlinkSync(real, link);
+      expect(() => new CredentialStore(link)).toThrow(/symlink/);
+      const loose = join(dir, 'loose');
+      mkdirSync(loose);
+      chmodSync(loose, 0o755);
+      expect(() => new CredentialStore(loose)).toThrow(/0700/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unknown fields inside refreshAttempt', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      const path = join(dir, 'credentials', `${ref.id}.json`);
+      const record = JSON.parse((await import('node:fs')).readFileSync(path, 'utf8')) as Record<string, unknown>;
+      record.refreshAttempt = { id: 'att-1', startedAt: '2026-10-26T20:00:00.000Z', extra: true };
+      writeFileSync(path, JSON.stringify(record));
+      expect(() => store.load(ref)).toThrow(/exactly/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -13,6 +13,15 @@ export declare class CredentialStore {
      *   ~/.witan/auth). Never derived from participant or model input.
      */
     constructor(rootDir: string, options?: CredentialStoreOptions);
+    /**
+     * Durability-sync the credentials directory. Used by the token
+     * manager's pending reconciliation: a record version that appeared on
+     * disk via another writer's rename is deliverable only once this
+     * directory's fsync succeeds — a rename whose dir fsync failed is not
+     * yet a durable commit, and delivering it would break the
+     * "persisted before delivered" rule (round-1 fix P1-2).
+     */
+    syncCredentialsDir(): void;
     private pathFor;
     private readValidated;
     /** Create a new credential. Returns its ref and stored record. */
