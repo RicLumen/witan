@@ -270,31 +270,31 @@ export class CredentialStore {
                 throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
             let lastCommitted = JSON.stringify(current);
             let committedRevision = current.revision;
-            const commitNow = () => {
+            const commitNow = async () => {
                 const now = JSON.stringify(tx.record);
                 if (now === lastCommitted)
                     return;
-                // Lock-loss commit guard (round-3 fix): once the holder child
-                // is gone, nothing from this transaction may persist — not a
-                // refresh result, not a failure tombstone. The race in
-                // withLock already failed the caller; this stops the
-                // background transaction's write.
+                // Fast path: a known-lost lock refuses without an IPC round
+                // trip. The guarantee itself does not depend on this check:
+                // lock.commit() routes the write through the holder process,
+                // so a stale transaction whose holder is dead cannot write
+                // at all, even if this check raced the holder's death.
                 if (lock.isLost()) {
                     throw new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist');
                 }
                 const next = validateCredentialRecord(tx.record);
                 next.revision = committedRevision + 1;
-                writeFileAtomicSync(this.pathFor(ref.id), JSON.stringify(next) + '\n');
+                await lock.commit(this.pathFor(ref.id), JSON.stringify(next) + '\n');
                 committedRevision = next.revision;
                 lastCommitted = JSON.stringify(next);
             };
             const tx = {
                 record: JSON.parse(lastCommitted),
-                commit: async () => { commitNow(); },
+                commit: async () => { await commitNow(); },
                 lockSignal: lock.signal,
             };
             const result = await op(tx);
-            commitNow();
+            await commitNow();
             return result;
         });
     }

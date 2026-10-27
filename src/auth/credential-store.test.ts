@@ -147,7 +147,11 @@ describe('S3 credential store', () => {
     try {
       const store = new CredentialStore(dir, { lockTimeoutMs: 50 });
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
-      const store2 = new CredentialStore(dir, { lockTimeoutMs: 50 });
+      // The holder needs a generous timeout: acquiring now spawns a
+      // Node helper, and Node startup alone can exceed 50ms under
+      // load. The contender keeps the short timeout (its flock
+      // attempts fail fast without ever running the helper).
+      const store2 = new CredentialStore(dir, { lockTimeoutMs: 5000 });
       let release!: () => void;
       const held = new Promise<void>((r) => { release = r; });
       let acquired = false;
@@ -170,27 +174,34 @@ describe('S3 credential store', () => {
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
       const lockPath = join(dir, 'locks', `${ref.id}.lock`);
       // Find holder processes by scanning /proc cmdlines for the lock
-      // path (Linux-only, like flock itself). The test process's own
-      // cmdline never contains the random lock path.
+      // path (flock) or the lock id (commit helper). Linux-only, like
+      // flock itself. The test process's own cmdline never contains
+      // the random lock path or id.
       const findHolders = (): number[] => {
         const out: number[] = [];
         for (const name of readdirSync('/proc')) {
           if (!/^\d+$/.test(name)) continue;
           try {
-            if (readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(lockPath)) out.push(Number(name));
+            const cmd = readFileSync(`/proc/${name}/cmdline`, 'utf8');
+            if (cmd.includes(lockPath) || cmd.includes(`--lock-id${String.fromCharCode(0)}${ref.id}`)) out.push(Number(name));
           } catch { /* exited between readdir and read */ }
         }
         return out;
       };
       let releaseGate!: () => void;
       const gate = new Promise<void>((r) => { releaseGate = r; });
+      let entered!: () => void;
+      const enteredP = new Promise<void>((r) => { entered = r; });
       // The transaction mutates, then waits: if lock loss did not
       // guard the commit, the mutation would persist after release.
+      // Kill only after the callback has entered, so the kill cannot
+      // land in the acquire-retry phase instead.
       const txPromise = store.withExclusive(ref, async (tx) => {
+        entered();
         (tx.record.value as { apiKey: string }).apiKey = 'k2';
         await gate;
       });
-      for (let i = 0; i < 100 && findHolders().length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      await enteredP;
       const holders = findHolders();
       expect(holders.length).toBeGreaterThan(0);
       for (const pid of holders) {
@@ -231,8 +242,10 @@ describe('S3 credential store', () => {
     try {
       const store = new CredentialStore(dir);
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
-      // Separate managers: no shared in-process mutex, only the socket
-      // lock stands between the contenders.
+      // Separate managers: no shared in-process mutex, only the flock
+      // lock stands between the contenders. Each acquisition spawns
+      // a Node helper, so 20 rounds need a generous test timeout
+      // under parallel-test load (see the timeout on this test).
       let current = 0;
       let max = 0;
       const critical = async () => {
@@ -256,7 +269,7 @@ describe('S3 credential store', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30000);
 
   it('refuses a symlinked auth root and a wrong-mode auth root', async () => {
     const dir = tmpRoot();

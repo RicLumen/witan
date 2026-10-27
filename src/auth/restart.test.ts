@@ -78,7 +78,9 @@ describe('restart recovery (real store, stub refresher)', () => {
     try {
       const store = new CredentialStore(dir, { lockTimeoutMs: 50 });
       const { ref } = store.create('codex', expiredOauth().value as Extract<CredentialRecord['value'], { kind: 'oauth' }>);
-      const store2 = new CredentialStore(dir, { lockTimeoutMs: 50 });
+      // Holder timeout must cover Node helper startup (see the
+      // AUTH_BUSY test); the contender keeps the short timeout.
+      const store2 = new CredentialStore(dir, { lockTimeoutMs: 5000 });
       let release!: () => void;
       const held = new Promise<void>((r) => { release = r; });
       let acquired = false;
@@ -92,9 +94,20 @@ describe('restart recovery (real store, stub refresher)', () => {
       await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_BUSY' });
       release();
       await holder;
-      const meta = await logoutCredential(store, ref.id);
+      // Logout is a real acquisition, so it needs the same generous
+      // timeout as the holder: a 50ms budget cannot cover Node
+      // helper startup, and the contender check above is what the
+      // short timeout is actually for.
+      const logoutStore = new CredentialStore(dir, { lockTimeoutMs: 5000 });
+      const meta = await logoutCredential(logoutStore, ref.id);
       expect(meta.state).toBe('signed-out');
-      await expect(mgr.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_RELOGIN_REQUIRED' });
+      // Same reason: reading the signed-out state needs a real
+      // acquisition, which the 50ms budget cannot cover.
+      const mgr2 = new TokenManager(logoutStore, {
+        refreshers: new Map([['codex', { async refresh() { return { accessToken: 'new-at', expiresAt: '2027-01-01T00:00:00.000Z' }; } }]]),
+        now: () => Date.parse('2026-10-26T20:00:00.000Z'),
+      });
+      await expect(mgr2.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_RELOGIN_REQUIRED' });
       expect(store.load(ref)?.value).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });

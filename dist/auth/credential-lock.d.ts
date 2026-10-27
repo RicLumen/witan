@@ -4,12 +4,14 @@ export interface CredentialLockOptions {
 }
 /**
  * Handle handed to the guarded transaction: the lock-loss signal fires
- * when the holder child dies after acquisition, and isLost() reports
- * the same fact synchronously for commit guards.
+ * when the holder dies after acquisition, isLost() reports the same
+ * fact synchronously for commit guards, and commit() routes the write
+ * through the holder process itself.
  */
 export interface LockHandle {
     signal: AbortSignal;
     isLost(): boolean;
+    commit(path: string, content: string): Promise<void>;
 }
 /**
  * Owns the locks directory and serializes per-credential work across
