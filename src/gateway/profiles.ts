@@ -13,6 +13,7 @@ const PROFILES: RouteProfile[] = [
     id: 'codex-responses-v1',
     wireProtocol: 'responses',
     authSchemes: ['bearer'],
+    identityHeaders: ['chatgpt-account-id'],
     routes: [
       {
         id: 'codex-responses',
@@ -51,7 +52,7 @@ const PROFILES: RouteProfile[] = [
         incoming: { method: 'POST', path: '/v1internal:fetchAvailableModels' },
         upstream: { method: 'POST', path: '/v1internal:fetchAvailableModels' },
         queryKeys: [],
-        retryOnAuth401: true,
+        retryOnAuth401: false,
       },
       {
         id: 'agy-load-assist',
@@ -59,7 +60,7 @@ const PROFILES: RouteProfile[] = [
         incoming: { method: 'POST', path: '/v1internal:loadCodeAssist' },
         upstream: { method: 'POST', path: '/v1internal:loadCodeAssist' },
         queryKeys: [],
-        retryOnAuth401: true,
+        retryOnAuth401: false,
       },
       {
         id: 'agy-generate',
@@ -67,7 +68,7 @@ const PROFILES: RouteProfile[] = [
         incoming: { method: 'POST', path: '/v1internal:generateContent' },
         upstream: { method: 'POST', path: '/v1internal:generateContent' },
         queryKeys: [],
-        retryOnAuth401: true,
+        retryOnAuth401: false,
       },
       {
         id: 'agy-stream-generate',
@@ -75,7 +76,7 @@ const PROFILES: RouteProfile[] = [
         incoming: { method: 'POST', path: '/v1internal:streamGenerateContent' },
         upstream: { method: 'POST', path: '/v1internal:streamGenerateContent' },
         queryKeys: [],
-        retryOnAuth401: true,
+        retryOnAuth401: false,
       },
     ],
   },

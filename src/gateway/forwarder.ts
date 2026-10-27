@@ -14,6 +14,7 @@
  */
 import { request as httpRequest, type ClientRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { Readable as ReadableStream } from 'node:stream';
 import type { Readable } from 'node:stream';
 import { AuthError } from '../auth/errors.js';
 import type { AuthLease } from '../auth/token-manager.js';
@@ -55,6 +56,8 @@ export interface GatewayResponse {
   status: number;
   headers: HeaderMap;
   body: Readable;
+  /** Upstream sends for this logical request (1, or 2 after a replay). */
+  attempts: number;
 }
 
 export interface ForwarderOptions {
@@ -72,12 +75,24 @@ async function drain(stream: Readable): Promise<void> {
   });
 }
 
+/**
+ * Error responses never carry upstream bodies (they may contain backend
+ * internals or secret canaries). The status is preserved; the body is
+ * fixed text. The original stream is destroyed, not drained, so a
+ * never-ending upstream body cannot hold the return hostage.
+ */
+function normalizeError(res: GatewayResponse): GatewayResponse {
+  const code = res.status === 401 ? 'upstream_auth_rejected' : 'upstream_error';
+  try { res.body.destroy(); } catch { /* already gone */ }
+  return { status: res.status, headers: res.headers, body: ReadableStream.from([`gateway error: ${code}`]), attempts: res.attempts };
+}
+
 export function createForwarder(options: ForwarderOptions): (req: GatewayRequest) => Promise<GatewayResponse> {
   const { table, auth, stripHeaders = [] } = options;
   const target = new URL(table.targetOrigin);
   const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
 
-  const send = (req: GatewayRequest, lease: AuthLease, matchedUpstreamPath: string, upstreamMethod: string, body: Readable | Buffer | null | undefined): Promise<GatewayResponse> => {
+  const send = (req: GatewayRequest, lease: AuthLease, matchedUpstreamPath: string, upstreamMethod: string, body: Readable | Buffer | null | undefined, attempts: number): Promise<GatewayResponse> => {
     const headers = filterRequestHeaders(req.headers, stripHeaders);
     lease.apply(headers as Record<string, string>);
     return new Promise<GatewayResponse>((resolve, reject) => {
@@ -96,8 +111,9 @@ export function createForwarder(options: ForwarderOptions): (req: GatewayRequest
           (upstreamRes) => {
             resolve({
               status: upstreamRes.statusCode ?? 502,
-              headers: filterResponseHeaders(upstreamRes.headers as HeaderMap),
+              headers: filterResponseHeaders(upstreamRes.headers as HeaderMap, stripHeaders),
               body: upstreamRes,
+              attempts,
             });
           }
         );
@@ -131,21 +147,28 @@ export function createForwarder(options: ForwarderOptions): (req: GatewayRequest
     // never-aborting signal, and the upstream request runs unbounded.
     const authSignal = req.signal ?? new AbortController().signal;
     const lease = await auth.acquire(authSignal);
-    const first = await send(req, lease, matched.upstreamPath, matched.route.upstream.method, req.body);
-    if (first.status !== 401) return first;
+    if (req.signal?.aborted) {
+      throw new AuthError('REQUEST_CANCELLED', 'caller cancelled before the business request');
+    }
+    const first = await send(req, lease, matched.upstreamPath, matched.route.upstream.method, req.body, 1);
+    if (first.status !== 401) return first.status >= 400 ? normalizeError(first) : first;
     let refreshed: AuthLease | null = null;
     try {
       refreshed = await auth.afterUnauthorized(lease, authSignal);
     } catch {
       // The refresh failed (possibly tombstoning the credential for later
       // calls), but this request's honest answer is still the 401.
-      return first;
+      return normalizeError(first);
     }
     if (refreshed !== null && matched.route.retryOnAuth401 && req.bodyFactory) {
+      if (req.signal?.aborted) {
+        throw new AuthError('REQUEST_CANCELLED', 'caller cancelled before the replay');
+      }
       await drain(first.body);
       const replayBody = req.bodyFactory();
-      return send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody);
+      const second = await send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody, 2);
+      return second.status >= 400 ? normalizeError(second) : second;
     }
-    return first;
+    return normalizeError(first);
   };
 }

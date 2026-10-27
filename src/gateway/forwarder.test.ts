@@ -35,7 +35,7 @@ async function readText(stream: NodeJS.ReadableStream): Promise<string> {
 }
 
 interface Stub {
-  hits: Array<{ path: string; auth: string | undefined; cookie: string | undefined }>;
+  hits: Array<{ path: string; auth: string | undefined; cookie: string | undefined; account: string | undefined }>;
   behavior: (hit: number) => { status: number; body: string; headers?: Record<string, string> };
 }
 
@@ -44,7 +44,8 @@ async function withStub(behavior: Stub['behavior']) {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     req.resume();
     req.on('end', () => {
-      stub.hits.push({ path: req.url ?? '', auth: req.headers.authorization, cookie: req.headers.cookie });
+      const accountHeader = req.headers['chatgpt-account-id'];
+      stub.hits.push({ path: req.url ?? '', auth: req.headers.authorization, cookie: req.headers.cookie, account: typeof accountHeader === 'string' ? accountHeader : undefined });
       const { status, body, headers } = behavior(stub.hits.length);
       res.writeHead(status, { 'content-type': 'application/json', ...headers });
       res.end(body);
@@ -90,6 +91,83 @@ describe('gateway forwarder', () => {
       expect(res.headers['x-ok']).toBe('yes');
       expect(stub.hits).toHaveLength(1);
       expect(stub.hits[0]).toMatchObject({ path: '/v1/upstream', auth: 'Bearer tok-v0', cookie: undefined });
+    } finally {
+      await close();
+    }
+  });
+
+  it('strips caller identity headers and lets the credential identity win', async () => {
+    const { stub, table, close } = await withStub(() => ({ status: 200, body: '{}' }));
+    try {
+      const auth: AuthInjector = {
+        acquire: async () => ({
+          credentialVersion: 'v0',
+          accountId: 'acc-credential',
+          apply: (h: Record<string, string>) => {
+            h.authorization = 'Bearer tok';
+            h['chatgpt-account-id'] = 'acc-credential';
+          },
+        }),
+        afterUnauthorized: async () => { throw new Error('no refresh'); },
+      };
+      const forward = createForwarder({ table, auth, stripHeaders: ['chatgpt-account-id'] });
+      const res = await forward({
+        method: 'POST', path: '/v1/chat',
+        headers: { 'chatgpt-account-id': 'acc-caller' },
+        body: Buffer.from('{}'),
+      });
+      expect(res.status).toBe(200);
+      expect(stub.hits).toHaveLength(1);
+      expect(stub.hits[0].account).toBe('acc-credential');
+    } finally {
+      await close();
+    }
+  });
+
+  it('normalizes error bodies to fixed text and reports attempts', async () => {
+    const { stub, table, close } = await withStub(() => ({
+      status: 401, body: '{"error":"CANARY_UPSTREAM_BODY"}',
+      headers: { 'x-api-key': 'CANARY_KEY' },
+    }));
+    try {
+      const inj = stubInjector();
+      const forward = createForwarder({ table, auth: inj.auth });
+      const res = await forward({
+        method: 'POST', path: '/v1/chat', headers: {},
+        body: Buffer.from('{}'),
+      });
+      expect(res.status).toBe(401);
+      expect(res.attempts).toBe(1);
+      expect(await readText(res.body)).toBe('gateway error: upstream_auth_rejected');
+      expect(res.headers['x-api-key']).toBeUndefined();
+      expect(stub.hits).toHaveLength(1);
+    } finally {
+      await close();
+    }
+    const second = await withStub(() => ({ status: 500, body: 'CANARY_500_BODY' }));
+    try {
+      const forward = createForwarder({ table: second.table, auth: stubInjector().auth });
+      const res = await forward({ method: 'POST', path: '/v1/chat', headers: {}, body: Buffer.from('{}') });
+      expect(res.status).toBe(500);
+      expect(await readText(res.body)).toBe('gateway error: upstream_error');
+    } finally {
+      await second.close();
+    }
+  });
+
+  it('reports two attempts on replay and normalizes the second 401', async () => {
+    const { stub, table, close } = await withStub(() => ({ status: 401, body: '{"error":"CANARY"}' }));
+    try {
+      const forward = createForwarder({ table, auth: stubInjector().auth });
+      const res = await forward({
+        method: 'POST', path: '/v1/chat', headers: {},
+        body: Buffer.from('{}'),
+        bodyFactory: () => Buffer.from('{}'),
+      });
+      expect(res.status).toBe(401);
+      expect(res.attempts).toBe(2);
+      expect(await readText(res.body)).toBe('gateway error: upstream_auth_rejected');
+      expect(stub.hits).toHaveLength(2);
     } finally {
       await close();
     }

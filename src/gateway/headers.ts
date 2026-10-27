@@ -42,13 +42,15 @@ export function filterRequestHeaders(incoming: HeaderMap, strip: readonly string
   return out;
 }
 
-/** Response direction: drop hop-by-hop and secret-adjacent headers. */
-export function filterResponseHeaders(incoming: HeaderMap): HeaderMap {
+/** Response direction: drop hop-by-hop, secret-adjacent and profile identity headers. */
+export function filterResponseHeaders(incoming: HeaderMap, strip: readonly string[] = []): HeaderMap {
   const headers = normalize(incoming);
+  const stripSet = new Set(strip.map((h) => h.toLowerCase()));
   const out: HeaderMap = {};
   for (const [key, value] of Object.entries(headers)) {
     if (HOP_HEADERS.has(key)) continue;
-    if (key === 'set-cookie' || key === 'authorization' || key === 'proxy-authenticate') continue;
+    if (key === 'set-cookie' || key === 'authorization' || key === 'x-api-key' || key === 'proxy-authenticate') continue;
+    if (stripSet.has(key)) continue;
     out[key] = value;
   }
   for (const token of connectionTokens(incoming.connection)) delete out[token];

@@ -14,7 +14,9 @@ export interface FrozenConnectionBinding {
     endpoint: string;
     wireProtocol: string;
     routeProfile: string;
+    /** 'none' for frozen no-auth connections (with credentialId ''). */
     scheme: string;
+    /** '' for frozen no-auth connections. */
     credentialId: string;
 }
 export declare function checkConnectionAdmissible(resolved: ResolvedConnection, metadata: (ref: {

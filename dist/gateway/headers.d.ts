@@ -12,5 +12,5 @@ export declare function connectionTokens(value: string | string[] | undefined): 
 export type HeaderMap = Record<string, string | string[] | undefined>;
 /** Request direction: drop hop-by-hop, caller identity and profile identity headers. */
 export declare function filterRequestHeaders(incoming: HeaderMap, strip?: readonly string[]): HeaderMap;
-/** Response direction: drop hop-by-hop and secret-adjacent headers. */
-export declare function filterResponseHeaders(incoming: HeaderMap): HeaderMap;
+/** Response direction: drop hop-by-hop, secret-adjacent and profile identity headers. */
+export declare function filterResponseHeaders(incoming: HeaderMap, strip?: readonly string[]): HeaderMap;

@@ -15,7 +15,9 @@ export interface FrozenConnectionBinding {
   endpoint: string;
   wireProtocol: string;
   routeProfile: string;
+  /** 'none' for frozen no-auth connections (with credentialId ''). */
   scheme: string;
+  /** '' for frozen no-auth connections. */
   credentialId: string;
 }
 
@@ -38,13 +40,21 @@ export function checkFrozenBinding(
   frozen: FrozenConnectionBinding,
   current: ResolvedConnection
 ): { ok: boolean; reason?: string } {
-  if (current.auth.state !== 'configured') {
-    return { ok: false, reason: 'connection no longer has a configured credential' };
-  }
   const mismatches: string[] = [];
   if (frozen.endpoint !== current.endpoint) mismatches.push('endpoint');
   if (frozen.wireProtocol !== current.wireProtocol) mismatches.push('wire_protocol');
   if (frozen.routeProfile !== current.routeProfile) mismatches.push('route_profile');
+  if (current.auth.state === 'no-auth') {
+    // An unchanged no-auth connection is admissible: there is no
+    // credential to compare, only the endpoint/profile identity.
+    if (frozen.scheme !== 'none') mismatches.push('scheme');
+    if (frozen.credentialId !== '') mismatches.push('credential');
+    if (mismatches.length > 0) return { ok: false, reason: `frozen binding changed: ${mismatches.join(', ')}` };
+    return { ok: true };
+  }
+  if (current.auth.state !== 'configured') {
+    return { ok: false, reason: 'connection no longer has a configured credential' };
+  }
   if (frozen.scheme !== current.auth.scheme) mismatches.push('scheme');
   if (frozen.credentialId !== current.auth.credentialRef.id) mismatches.push('credential');
   if (mismatches.length > 0) return { ok: false, reason: `frozen binding changed: ${mismatches.join(', ')}` };

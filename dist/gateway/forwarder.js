@@ -14,6 +14,7 @@
  */
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { Readable as ReadableStream } from 'node:stream';
 import { AuthError } from '../auth/errors.js';
 import { filterRequestHeaders, filterResponseHeaders } from './headers.js';
 export class GatewayError extends Error {
@@ -35,11 +36,25 @@ async function drain(stream) {
         stream.on('error', resolve);
     });
 }
+/**
+ * Error responses never carry upstream bodies (they may contain backend
+ * internals or secret canaries). The status is preserved; the body is
+ * fixed text. The original stream is destroyed, not drained, so a
+ * never-ending upstream body cannot hold the return hostage.
+ */
+function normalizeError(res) {
+    const code = res.status === 401 ? 'upstream_auth_rejected' : 'upstream_error';
+    try {
+        res.body.destroy();
+    }
+    catch { /* already gone */ }
+    return { status: res.status, headers: res.headers, body: ReadableStream.from([`gateway error: ${code}`]), attempts: res.attempts };
+}
 export function createForwarder(options) {
     const { table, auth, stripHeaders = [] } = options;
     const target = new URL(table.targetOrigin);
     const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
-    const send = (req, lease, matchedUpstreamPath, upstreamMethod, body) => {
+    const send = (req, lease, matchedUpstreamPath, upstreamMethod, body, attempts) => {
         const headers = filterRequestHeaders(req.headers, stripHeaders);
         lease.apply(headers);
         return new Promise((resolve, reject) => {
@@ -56,8 +71,9 @@ export function createForwarder(options) {
                 }, (upstreamRes) => {
                     resolve({
                         status: upstreamRes.statusCode ?? 502,
-                        headers: filterResponseHeaders(upstreamRes.headers),
+                        headers: filterResponseHeaders(upstreamRes.headers, stripHeaders),
                         body: upstreamRes,
+                        attempts,
                     });
                 });
             }
@@ -94,9 +110,12 @@ export function createForwarder(options) {
         // never-aborting signal, and the upstream request runs unbounded.
         const authSignal = req.signal ?? new AbortController().signal;
         const lease = await auth.acquire(authSignal);
-        const first = await send(req, lease, matched.upstreamPath, matched.route.upstream.method, req.body);
+        if (req.signal?.aborted) {
+            throw new AuthError('REQUEST_CANCELLED', 'caller cancelled before the business request');
+        }
+        const first = await send(req, lease, matched.upstreamPath, matched.route.upstream.method, req.body, 1);
         if (first.status !== 401)
-            return first;
+            return first.status >= 400 ? normalizeError(first) : first;
         let refreshed = null;
         try {
             refreshed = await auth.afterUnauthorized(lease, authSignal);
@@ -104,13 +123,17 @@ export function createForwarder(options) {
         catch {
             // The refresh failed (possibly tombstoning the credential for later
             // calls), but this request's honest answer is still the 401.
-            return first;
+            return normalizeError(first);
         }
         if (refreshed !== null && matched.route.retryOnAuth401 && req.bodyFactory) {
+            if (req.signal?.aborted) {
+                throw new AuthError('REQUEST_CANCELLED', 'caller cancelled before the replay');
+            }
             await drain(first.body);
             const replayBody = req.bodyFactory();
-            return send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody);
+            const second = await send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody, 2);
+            return second.status >= 400 ? normalizeError(second) : second;
         }
-        return first;
+        return normalizeError(first);
     };
 }

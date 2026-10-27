@@ -28,6 +28,12 @@ export interface RouteProfile {
   wireProtocol: WireProtocol;
   routes: RouteRule[];
   authSchemes: AuthScheme[];
+  /**
+   * Identity headers the credential provides (e.g. an account id).
+   * Caller-supplied values are stripped on entry and the credential's
+   * value is injected by the lease wrapper — never caller-overridable.
+   */
+  identityHeaders?: readonly string[];
   note?: string;
 }
 

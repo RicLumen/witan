@@ -4,6 +4,12 @@
  * The sandboxed CLI (or any local HTTP caller) talks here; credentials
  * never enter the caller's environment. Errors carry a fixed code only —
  * upstream messages are never echoed to the caller.
+ *
+ * Caller cancellation (round-1 fix P1-7): each request gets an
+ * AbortController aborted when the downstream goes away before the
+ * response completes — the forwarder then never sends the business
+ * request, while an already-issued shared refresh still completes and
+ * persists (the manager owns that, not the caller signal).
  */
 import { createServer, type Server as HttpServer } from 'node:http';
 import { AuthError } from '../auth/errors.js';
@@ -17,23 +23,30 @@ export interface GatewayProxy {
 export async function startGatewayProxy(options: ForwarderOptions): Promise<GatewayProxy> {
   const forward = createForwarder(options);
   const server: HttpServer = createServer((req, res) => {
-    // No caller signal: IncomingMessage 'close' fires on normal request
-    // completion too, so wiring it to an abort would kill in-flight
-    // upstream calls. A client that goes away mid-response is handled
-    // below by destroying the upstream body stream instead.
+    const abort = new AbortController();
+    // The request stream aborting means the caller is gone.
+    req.on('aborted', () => abort.abort());
+    // Response 'close' fires on normal completion too, so only a close
+    // before the response was fully written means the caller left.
+    res.on('close', () => { if (!res.writableEnded) abort.abort(); });
     forward({
       method: req.method,
       path: req.url ?? '/',
       headers: req.headers,
       body: req,
+      signal: abort.signal,
     }).then(
       async (gw) => {
+        if (res.destroyed || res.writableEnded) {
+          gw.body.destroy();
+          return;
+        }
         res.writeHead(gw.status, gw.headers as Record<string, string | string[] | undefined>);
         res.on('close', () => { gw.body.destroy(); });
         gw.body.pipe(res);
       },
       (err) => {
-        if (res.headersSent) {
+        if (res.destroyed || res.headersSent || res.writableEnded) {
           res.end();
           return;
         }

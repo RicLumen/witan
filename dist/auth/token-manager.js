@@ -18,9 +18,10 @@ const DEFAULT_AHEAD_MS = 5 * 60 * 1000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 30_000;
 const DEFAULT_BACKOFF_MS = 60_000;
 const DEFAULT_CONFIG_BLOCK_MS = 3_600_000;
-function leaseFor(scheme, secret, credentialVersion) {
+function leaseFor(scheme, secret, credentialVersion, accountId) {
     return {
         credentialVersion,
+        accountId,
         apply(headers) {
             switch (scheme) {
                 case 'bearer':
@@ -206,7 +207,7 @@ export class TokenManager {
         }
         const oauth = record.value;
         if (!this.needsRefresh(record, oauth.expiresAt)) {
-            return leaseFor(scheme, oauth.accessToken, record.credentialVersion);
+            return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
         return this.refreshInTx(tx, ref, scheme);
     }
@@ -231,7 +232,7 @@ export class TokenManager {
             // A newer, still-usable credential already exists: use it without
             // spending the old refresh token. An expired newer credential falls
             // through to a normal refresh below.
-            return leaseFor(scheme, oauth.accessToken, record.credentialVersion);
+            return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
         return this.refreshInTx(tx, ref, scheme);
     }
@@ -325,7 +326,7 @@ export class TokenManager {
             if (key.startsWith(`${ref.id}:`))
                 this.configBlocked.delete(key);
         }
-        return leaseFor(scheme, result.accessToken, record.credentialVersion);
+        return leaseFor(scheme, result.accessToken, record.credentialVersion, oauth.accountId);
     }
     async persistRefreshFailure(tx, ref, err) {
         const record = tx.record;

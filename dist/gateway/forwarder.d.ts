@@ -28,6 +28,8 @@ export interface GatewayResponse {
     status: number;
     headers: HeaderMap;
     body: Readable;
+    /** Upstream sends for this logical request (1, or 2 after a replay). */
+    attempts: number;
 }
 export interface ForwarderOptions {
     table: CompiledRouteTable;

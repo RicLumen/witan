@@ -15,6 +15,8 @@ export interface ParticipantConfig {
     base_url?: string;
     /** API key (supports ${ENV_VAR} substitution). Omit for subscription transports. */
     api_key?: string;
+    /** Gateway transport only: name of a connection in config.connections. */
+    connection?: string;
     /** Quota hints for scheduling, e.g. free tiers. */
     quota?: {
         rpm?: number;
@@ -90,7 +92,12 @@ export interface ConnectionConfig {
  * no-auth: only an explicit `none` declaration means "no credential".
  */
 export interface AuthDeclaration {
-    mode: 'none' | 'credential';
+    /**
+     * 'none' = explicit no-auth; 'credential' = a credential reference;
+     * 'unknown' = explicitly undeclared (resolves to state 'unknown',
+     * never admitted). An absent or empty declaration is not a mode.
+     */
+    mode: 'none' | 'credential' | 'unknown';
     scheme?: string;
     credential_ref?: {
         store: 'witan';

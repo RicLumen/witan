@@ -3,6 +3,8 @@ export type AuthScheme = 'none' | 'bearer' | 'x-api-key' | 'bearer-and-x-api-key
 /** Short-lived injection handle. Not serializable, never persisted. */
 export interface AuthLease {
     credentialVersion: string;
+    /** Non-secret account identity, when the credential carries one. */
+    accountId?: string;
     apply(headers: Record<string, string>): void;
 }
 export interface RefreshResult {

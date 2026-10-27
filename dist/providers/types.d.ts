@@ -126,6 +126,12 @@ export interface ProviderReceipt {
     usage: ReceiptUsage;
     responseId?: string;
     source: ReceiptSource;
+    /**
+     * Upstream sends for this logical attempt (S3 round-1 P1-9): 1
+     * normally, 2 after an auth-recovery replay. Absent when the
+     * transport cannot observe the send count.
+     */
+    attempts?: number;
 }
 /** A generation attempt's text plus its receipt. */
 export interface ProviderReply {

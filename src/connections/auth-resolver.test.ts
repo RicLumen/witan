@@ -29,6 +29,11 @@ describe('auth resolver four states', () => {
       .toEqual({ state: 'invalid', reason: 'missing-ref' });
   });
 
+  it('maps an explicit unknown declaration to state unknown', () => {
+    const resolved = resolveConnection('gw', conn({ auth_ref: 'gw-auth' }), { 'gw-auth': { mode: 'unknown' } }, { credentialExists: () => true });
+    expect(resolved.auth).toEqual({ state: 'unknown' });
+  });
+
   it('rejects unknown profiles, wire mismatches and unsupported schemes', () => {
     const decls: Record<string, AuthDeclaration> = {
       key: { mode: 'credential', scheme: 'x-api-key', credential_ref: { store: 'witan', id: 'cred-1' } },

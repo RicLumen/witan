@@ -66,6 +66,9 @@ export function resolveConnection(
   if (decl === undefined) {
     return { ...base, auth: { state: 'invalid', reason: 'missing-ref' } };
   }
+  if (decl.mode === 'unknown') {
+    return { ...base, auth: { state: 'unknown' } };
+  }
   if (decl.mode === 'none') {
     return { ...base, auth: { state: 'no-auth' } };
   }

@@ -23,10 +23,12 @@ describe('gateway headers', () => {
       'x-ok': 'yes',
       'set-cookie': 'session=abc',
       authorization: 'Bearer upstream',
+      'x-api-key': 'CANARY_KEY',
       connection: 'X-Resp-Hop',
       'x-resp-hop': 'secret',
       'proxy-authenticate': 'Basic realm="x"',
-    });
+      'chatgpt-account-id': 'acc-1',
+    }, ['chatgpt-account-id']);
     expect(out).toEqual({ 'content-type': 'application/json', 'x-ok': 'yes' });
   });
 

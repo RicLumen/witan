@@ -39,4 +39,19 @@ describe('connection admission', () => {
     expect(checkFrozenBinding(frozen, { ...configured(), auth: { state: 'configured', scheme: 'x-api-key', credentialRef: { store: 'witan', id: 'cred-1' } } })).toMatchObject({ ok: false, reason: expect.stringContaining('scheme') });
     expect(checkFrozenBinding(frozen, { ...configured(), auth: { state: 'unknown' } })).toMatchObject({ ok: false });
   });
+
+  it('admits an unchanged no-auth frozen binding and rejects its changes', () => {
+    const noAuthFrozen: FrozenConnectionBinding = {
+      name: 'open', endpoint: 'http://127.0.0.1:11434', wireProtocol: 'chat',
+      routeProfile: 'openai-chat-v1', scheme: 'none', credentialId: '',
+    };
+    const noAuth: ResolvedConnection = {
+      name: 'open', endpoint: noAuthFrozen.endpoint, wireProtocol: noAuthFrozen.wireProtocol,
+      routeProfile: noAuthFrozen.routeProfile, auth: { state: 'no-auth' },
+    };
+    expect(checkFrozenBinding(noAuthFrozen, noAuth)).toEqual({ ok: true });
+    expect(checkFrozenBinding(noAuthFrozen, { ...noAuth, endpoint: 'http://127.0.0.1:9999' })).toMatchObject({ ok: false });
+    expect(checkFrozenBinding(noAuthFrozen, { ...noAuth, auth: { state: 'configured', scheme: 'bearer', credentialRef: { store: 'witan', id: 'cred-1' } } })).toMatchObject({ ok: false });
+    expect(checkConnectionAdmissible(noAuth, () => undefined)).toEqual({ admissible: true });
+  });
 });

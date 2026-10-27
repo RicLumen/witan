@@ -153,10 +153,10 @@ export function validateConfig(config: WitanConfig): void {
     if (!isObject(config.auth)) throw new Error('auth must be an object');
     for (const [name, a] of Object.entries(config.auth)) {
       if (!name.trim() || !isObject(a)) throw new Error(`Auth "${name}": must be an object with a non-empty name`);
-      if (a.mode !== 'none' && a.mode !== 'credential') throw new Error(`Auth "${name}": mode must be 'none' or 'credential'`);
-      if (a.mode === 'none') {
+      if (a.mode !== 'none' && a.mode !== 'credential' && a.mode !== 'unknown') throw new Error(`Auth "${name}": mode must be 'none', 'credential' or 'unknown'`);
+      if (a.mode === 'none' || a.mode === 'unknown') {
         if (a.scheme !== undefined || a.credential_ref !== undefined) {
-          throw new Error(`Auth "${name}": mode 'none' carries no scheme or credential_ref`);
+          throw new Error(`Auth "${name}": mode '${a.mode}' carries no scheme or credential_ref`);
         }
       } else {
         if (typeof a.scheme !== 'string' || !a.scheme.trim()) throw new Error(`Auth "${name}": credential mode requires a scheme`);
@@ -184,11 +184,12 @@ export function validateConfig(config: WitanConfig): void {
     if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'].includes(p.transport)) {
       throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
-    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort'] as const) {
+    for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort', 'connection'] as const) {
       if (p[field] !== undefined && typeof p[field] !== 'string') {
         throw new Error(`Participant "${id}": ${field} must be a string`);
       }
     }
+    if (p.connection !== undefined && !p.connection.trim()) throw new Error(`Participant "${id}": connection must be non-empty`);
     if (p.free_tier !== undefined && typeof p.free_tier !== 'boolean') {
       throw new Error(`Participant "${id}": free_tier must be a boolean`);
     }

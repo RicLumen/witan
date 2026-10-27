@@ -13,9 +13,6 @@ export function checkConnectionAdmissible(resolved, metadata) {
 }
 /** Resume must re-resolve and compare; it must never silently switch endpoints. */
 export function checkFrozenBinding(frozen, current) {
-    if (current.auth.state !== 'configured') {
-        return { ok: false, reason: 'connection no longer has a configured credential' };
-    }
     const mismatches = [];
     if (frozen.endpoint !== current.endpoint)
         mismatches.push('endpoint');
@@ -23,6 +20,20 @@ export function checkFrozenBinding(frozen, current) {
         mismatches.push('wire_protocol');
     if (frozen.routeProfile !== current.routeProfile)
         mismatches.push('route_profile');
+    if (current.auth.state === 'no-auth') {
+        // An unchanged no-auth connection is admissible: there is no
+        // credential to compare, only the endpoint/profile identity.
+        if (frozen.scheme !== 'none')
+            mismatches.push('scheme');
+        if (frozen.credentialId !== '')
+            mismatches.push('credential');
+        if (mismatches.length > 0)
+            return { ok: false, reason: `frozen binding changed: ${mismatches.join(', ')}` };
+        return { ok: true };
+    }
+    if (current.auth.state !== 'configured') {
+        return { ok: false, reason: 'connection no longer has a configured credential' };
+    }
     if (frozen.scheme !== current.auth.scheme)
         mismatches.push('scheme');
     if (frozen.credentialId !== current.auth.credentialRef.id)
