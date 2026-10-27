@@ -283,11 +283,9 @@ describe('S3 credential store', () => {
       await store.withExclusive(ref, async (tx) => {
         (tx.record.value as { apiKey: string }).apiKey = 'first';
         const pending = tx.commit();
-        // One microtask yield lets the queued commit send 'first'
-        // before the mutation below: this is the reviewer's probe
-        // shape (mutation during the helper round trip), not a
-        // mutation that lands before the commit even executes.
-        await Promise.resolve();
+        // Mutation during the helper round trip: the commit's
+        // snapshot was taken at call time, so 'first' is what gets
+        // sent, and the final auto-commit persists 'second'.
         (tx.record.value as { apiKey: string }).apiKey = 'second';
         await pending;
       });
@@ -303,16 +301,41 @@ describe('S3 credential store', () => {
     try {
       const store = new CredentialStore(dir);
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      // No microtask yields: the reviewer's no-tick probe. Each
+      // commit() snapshots at call time, so 'a' and 'b' are distinct
+      // commits even though both queued runs execute afterwards.
       await store.withExclusive(ref, async (tx) => {
         (tx.record.value as { apiKey: string }).apiKey = 'a';
         const p1 = tx.commit();
-        await Promise.resolve(); // let the first commit send 'a'
         (tx.record.value as { apiKey: string }).apiKey = 'b';
         const p2 = tx.commit();
         await Promise.all([p1, p2]);
       });
       expect(store.load(ref)?.value).toMatchObject({ apiKey: 'b' });
       expect(store.load(ref)?.revision).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('three queued commits keep the middle snapshot', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'a';
+        const p1 = tx.commit();
+        await Promise.resolve();
+        (tx.record.value as { apiKey: string }).apiKey = 'b';
+        const p2 = tx.commit();
+        await Promise.resolve();
+        (tx.record.value as { apiKey: string }).apiKey = 'c';
+        const p3 = tx.commit();
+        await Promise.all([p1, p2, p3]);
+      });
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'c' });
+      expect(store.load(ref)?.revision).toBe(4);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

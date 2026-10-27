@@ -196,8 +196,12 @@ class FlockLock implements LockHandle {
    * helper would hang the transaction forever — and release, which
    * runs only after the transaction ends, would never get to kill
    * it, stalling the manager's in-process queue too. On timeout the
-   * holder group is killed (a wedged helper cannot be trusted to
-   * write later) and the commit fails as lock-lost.
+   * holder group is killed and the commit fails as lock-lost.
+   * Precise meaning (round-6 K12): timeout means UNCONFIRMED, not
+   * "definitely not written" — a rename completed just before the
+   * ack was lost still leaves a complete new version on disk. The
+   * kill only guarantees no FURTHER write from this holder; the
+   * next transaction re-reads whatever the disk holds.
    */
   commit(path: string, content: string): Promise<void> {
     if (this.lost || this.released) {
@@ -303,8 +307,11 @@ class FlockLock implements LockHandle {
    * flock while still holding the lock fd, and resolving on flock's
    * exit would cancel the group-kill backup and leave the helper
    * holding the lock forever (round-5 P1). After 500ms without a
-   * close, the whole group is killed; a 5000ms hard fallback only
-   * guards against a pathological unkillable holder.
+   * close, the whole group is killed. The 5000ms hard fallback only
+   * stops WAITING (round-6 K11): it does not prove the holder died
+   * or the lock freed — if a holder were truly unkillable, safety
+   * still rests on the kernel flock, and a successor may see
+   * AUTH_BUSY.
    */
   release(): Promise<void> {
     if (this.released) return Promise.resolve();

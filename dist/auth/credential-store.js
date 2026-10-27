@@ -274,11 +274,23 @@ export class CredentialStore {
             // concurrent commit() calls must not share one revision bump
             // (round-5 P2: two concurrent commits from revision 2 both
             // wrote revision 3). A failed commit does not break the chain.
+            //
+            // The snapshot is captured SYNCHRONOUSLY at commit() call time
+            // (round-6 fix): deferring the read into the queue let a later
+            // mutation merge into an earlier commit, collapsing distinct
+            // commits into one (two no-tick commits produced a single
+            // revision). Only the revision assignment, the write, and the
+            // accounting serialize behind the queue; each queued run works
+            // from its own call-time snapshot.
             let commitQueue = Promise.resolve();
             const commitNow = () => {
+                const snapshot = JSON.parse(JSON.stringify(tx.record));
                 const run = commitQueue.then(async () => {
-                    const now = JSON.stringify(tx.record);
-                    if (now === lastCommitted)
+                    const frozen = validateCredentialRecord(snapshot);
+                    // No-change check BEFORE the revision bump: the bump itself
+                    // would make every commit look changed and force a spurious
+                    // write of unchanged content (round-6 follow-up).
+                    if (JSON.stringify(frozen) === lastCommitted)
                         return;
                     // Fast path: a known-lost lock refuses without an IPC round
                     // trip. The guarantee itself does not depend on this check:
@@ -288,13 +300,6 @@ export class CredentialStore {
                     if (lock.isLost()) {
                         throw new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist');
                     }
-                    // Deep snapshot BEFORE the await (round-5 P2): tx.record
-                    // is mutable and the caller may mutate it while the helper
-                    // write is in flight. lastCommitted must record the bytes
-                    // actually sent, not a re-serialization after the ack —
-                    // otherwise the final auto-commit would see "no change"
-                    // and silently drop the mutation.
-                    const frozen = validateCredentialRecord(JSON.parse(JSON.stringify(tx.record)));
                     frozen.revision = committedRevision + 1;
                     const text = JSON.stringify(frozen);
                     await lock.commit(this.pathFor(ref.id), text + '\n');
