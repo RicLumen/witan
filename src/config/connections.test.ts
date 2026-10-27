@@ -21,6 +21,17 @@ describe('connections + auth config validation', () => {
     expect(() => validateConfig(cfg)).not.toThrow();
   });
 
+  it('accepts the gateway transport (round-2 fix: loader whitelist)', () => {
+    const cfg = base();
+    cfg.participants = { g: { transport: 'gateway', connection: 'gw', model: 'm' } };
+    cfg.roles = { deliberators: ['g'], decider: 'g', summarizer: 'g', verifier: 'g' };
+    cfg.connections = {
+      gw: { endpoint: 'http://127.0.0.1:3425', wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+    };
+    cfg.auth = { 'gw-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'cred-1' } } };
+    expect(() => validateConfig(cfg)).not.toThrow();
+  });
+
   it('rejects path-ful endpoints, bad modes and unsafe ref ids', () => {
     const badEndpoint = base();
     badEndpoint.connections = { gw: { endpoint: 'http://127.0.0.1:3425/v1', wire_protocol: 'chat', route_profile: 'openai-chat-v1' } };

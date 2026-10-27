@@ -31,10 +31,12 @@ export interface TokenManagerOptions {
     temporaryBackoffMs?: number;
     /**
      * How long a config-error refresh failure blocks further refresh
-     * attempts for the same credential version (round-1 fix P1-4). A
-     * config error must not loop: the block is in-memory per process, so
-     * a fixed config takes effect on restart or re-import (new version),
-     * while repeated in-process requests fail fast without re-sending.
+     * attempts for the same credential version (round-1 fix P1-4). This
+     * is time-boxed loop suppression, NOT an until-fixed guarantee: the
+     * block is in-memory per process and expires after this window, so
+     * a later attempt re-sends (and re-blocks on failure) even if the
+     * config is still broken. A fixed config takes effect sooner on
+     * restart or re-import (new version clears the block).
      * Default 1 hour.
      */
     configBlockMs?: number;
@@ -51,6 +53,8 @@ export declare class TokenManager {
     private readonly inflight;
     /** `${refId}:${credentialVersion}` → blocked-until (credential time). */
     private readonly configBlocked;
+    /** ref.id → last credentialVersion this manager delivered (durability gate). */
+    private readonly deliveredVersions;
     constructor(store: CredentialStorePort, options?: TokenManagerOptions);
     /**
      * Wait for detached refresh transactions to settle, up to timeoutMs
@@ -77,6 +81,16 @@ export declare class TokenManager {
     afterUnauthorized(ref: CredentialRef, rejectedCredentialVersion: string, scheme: AuthScheme, opts?: {
         signal?: AbortSignal;
     }): Promise<AuthLease>;
+    /**
+     * Deliver a lease only after the credentials directory is synced for
+     * a version this manager has not delivered before (round-2 fix:
+     * cross-instance durability). Another writer's rename may have landed
+     * without its dir fsync; delivering that version without syncing
+     * would break "persisted before delivered" for readers that never
+     * held the pending result. A failed sync refuses delivery without
+     * recording the version, so a later retry syncs again.
+     */
+    private deliverLease;
     private waitAbortably;
     /**
      * Persist a remembered refresh result, or drop it if superseded.

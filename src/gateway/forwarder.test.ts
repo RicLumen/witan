@@ -173,6 +173,67 @@ describe('gateway forwarder', () => {
     }
   });
 
+  it('rebuilds entity headers for normalized error bodies', async () => {
+    const fixed = 'gateway error: upstream_auth_rejected';
+    const { table, close } = await withStub(() => ({
+      status: 401, body: '{"error":"CANARY"}',
+      headers: { 'content-length': '18', 'content-encoding': 'gzip', 'content-type': 'application/json', 'x-ok': 'yes' },
+    }));
+    try {
+      const forward = createForwarder({ table, auth: stubInjector().auth });
+      const res = await forward({
+        method: 'POST', path: '/v1/chat', headers: {},
+        body: Buffer.from('{}'),
+      });
+      expect(res.status).toBe(401);
+      expect(await readText(res.body)).toBe(fixed);
+      expect(res.headers['content-length']).toBe(String(Buffer.byteLength(fixed)));
+      expect(res.headers['content-type']).toBe('text/plain');
+      expect(res.headers['content-encoding']).toBeUndefined();
+      expect(res.headers['x-ok']).toBe('yes');
+    } finally {
+      await close();
+    }
+  });
+
+  it('does not stall the replay on a never-ending first 401 body', async () => {
+    let hits = 0;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      req.on('end', () => {
+        hits++;
+        if (hits === 1) {
+          // 401 headers + partial body, never ended.
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.write('{"error":');
+        } else {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true}');
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('stub failed to bind');
+    const table = compileRoutes(`http://127.0.0.1:${address.port}`, profile);
+    try {
+      const forward = createForwarder({ table, auth: stubInjector().auth });
+      const res = await Promise.race([
+        forward({
+          method: 'POST', path: '/v1/chat', headers: {},
+          body: Buffer.from('{}'),
+          bodyFactory: () => Buffer.from('{}'),
+        }),
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('replay stalled')), 5000)),
+      ]);
+      expect(res.status).toBe(200);
+      expect(hits).toBe(2);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
   it('rejects unmatched routes without touching upstream', async () => {
     const { stub, table, close } = await withStub(() => ({ status: 200, body: '{}' }));
     try {

@@ -54,10 +54,12 @@ export interface TokenManagerOptions {
   temporaryBackoffMs?: number;
   /**
    * How long a config-error refresh failure blocks further refresh
-   * attempts for the same credential version (round-1 fix P1-4). A
-   * config error must not loop: the block is in-memory per process, so
-   * a fixed config takes effect on restart or re-import (new version),
-   * while repeated in-process requests fail fast without re-sending.
+   * attempts for the same credential version (round-1 fix P1-4). This
+   * is time-boxed loop suppression, NOT an until-fixed guarantee: the
+   * block is in-memory per process and expires after this window, so
+   * a later attempt re-sends (and re-blocks on failure) even if the
+   * config is still broken. A fixed config takes effect sooner on
+   * restart or re-import (new version clears the block).
    * Default 1 hour.
    */
   configBlockMs?: number;
@@ -107,6 +109,8 @@ export class TokenManager {
   private readonly inflight = new Set<Promise<unknown>>();
   /** `${refId}:${credentialVersion}` → blocked-until (credential time). */
   private readonly configBlocked = new Map<string, number>();
+  /** ref.id → last credentialVersion this manager delivered (durability gate). */
+  private readonly deliveredVersions = new Map<string, string>();
 
   constructor(
     private readonly store: CredentialStorePort,
@@ -170,6 +174,27 @@ export class TokenManager {
     }
     const task = this.store.withExclusive(ref, (tx) => this.recoverInTx(tx, ref, rejectedCredentialVersion, scheme));
     return this.waitAbortably(task, opts.signal);
+  }
+
+  /**
+   * Deliver a lease only after the credentials directory is synced for
+   * a version this manager has not delivered before (round-2 fix:
+   * cross-instance durability). Another writer's rename may have landed
+   * without its dir fsync; delivering that version without syncing
+   * would break "persisted before delivered" for readers that never
+   * held the pending result. A failed sync refuses delivery without
+   * recording the version, so a later retry syncs again.
+   */
+  private deliverLease(ref: CredentialRef, scheme: AuthScheme, secret: string, credentialVersion: string, accountId?: string): AuthLease {
+    if (this.deliveredVersions.get(ref.id) !== credentialVersion) {
+      try {
+        this.store.syncCredentialsDir();
+      } catch {
+        throw new AuthError('AUTH_STORAGE_FAILED', 'credential directory could not be durability-synced before delivery');
+      }
+      this.deliveredVersions.set(ref.id, credentialVersion);
+    }
+    return leaseFor(scheme, secret, credentialVersion, accountId);
   }
 
   private waitAbortably<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -268,11 +293,11 @@ export class TokenManager {
     await this.recoverIfStale(tx);
     const record = this.readyRecord(tx);
     if (record.value.kind === 'api-key') {
-      return leaseFor(scheme, record.value.apiKey, record.credentialVersion);
+      return this.deliverLease(ref, scheme, record.value.apiKey, record.credentialVersion);
     }
     const oauth = record.value;
     if (!this.needsRefresh(record, oauth.expiresAt)) {
-      return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
+      return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
     }
     return this.refreshInTx(tx, ref, scheme);
   }
@@ -286,7 +311,7 @@ export class TokenManager {
     const record = this.readyRecord(tx);
     if (record.value.kind === 'api-key') {
       if (record.credentialVersion !== rejectedVersion) {
-        return leaseFor(scheme, record.value.apiKey, record.credentialVersion);
+        return this.deliverLease(ref, scheme, record.value.apiKey, record.credentialVersion);
       }
       throw new AuthError('UPSTREAM_AUTH_REJECTED', 'upstream rejected the api key');
     }
@@ -299,7 +324,7 @@ export class TokenManager {
       // A newer, still-usable credential already exists: use it without
       // spending the old refresh token. An expired newer credential falls
       // through to a normal refresh below.
-      return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
+      return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
     }
     return this.refreshInTx(tx, ref, scheme);
   }
@@ -388,7 +413,7 @@ export class TokenManager {
     for (const key of [...this.configBlocked.keys()]) {
       if (key.startsWith(`${ref.id}:`)) this.configBlocked.delete(key);
     }
-    return leaseFor(scheme, result.accessToken, record.credentialVersion, oauth.accountId);
+    return this.deliverLease(ref, scheme, result.accessToken, record.credentialVersion, oauth.accountId);
   }
 
   private async persistRefreshFailure(tx: CredentialTransaction, ref: CredentialRef, err: AuthError): Promise<void> {

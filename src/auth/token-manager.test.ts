@@ -325,6 +325,33 @@ describe('S3 token manager', () => {
     expect(refresher.calls).toBe(1);
   });
 
+  it('a second manager syncs before delivering a version it never delivered', async () => {
+    const store = new FakeStore();
+    const ref = store.seed(oauthRecord());
+    const refresher = stubRefresher({ accessToken: 'new-at', refreshToken: 'new-rt', expiresAt: '2027-01-01T00:00:00.000Z' });
+    const mgrA = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    const leaseA = await mgrA.getLease(ref, 'bearer');
+    const hA: Record<string, string> = {};
+    leaseA.apply(hA);
+    expect(hA.authorization).toBe('Bearer new-at');
+    // Manager B never held the pending result: without a dir sync it
+    // would deliver the renamed-but-unsynced version straight away.
+    store.failSync = true;
+    const mgrB = new TokenManager(store, { refreshers: new Map([['codex', refresher]]), now: () => Date.parse('2026-10-26T20:00:00.000Z') });
+    await expect(mgrB.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_STORAGE_FAILED' });
+    expect(refresher.calls).toBe(1);
+    store.failSync = false;
+    const leaseB = await mgrB.getLease(ref, 'bearer');
+    const hB: Record<string, string> = {};
+    leaseB.apply(hB);
+    expect(hB.authorization).toBe('Bearer new-at');
+    // A repeat delivery of the same version needs no second sync.
+    const leaseB2 = await mgrB.getLease(ref, 'bearer');
+    const hB2: Record<string, string> = {};
+    leaseB2.apply(hB2);
+    expect(hB2.authorization).toBe('Bearer new-at');
+  });
+
   it('does not inherit the old expiry when a refresh returns none', async () => {
     const store = new FakeStore();
     const ref = store.seed(oauthRecord());

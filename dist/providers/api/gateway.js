@@ -1,4 +1,22 @@
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+/**
+ * Structured upstream failure (round-2 fix): unlike a plain Error, it
+ * carries the upstream status, the structured code, and the actual
+ * upstream send count, so the failure path can meter attempts exactly
+ * like the success path's receipt does.
+ */
+export class GatewayUpstreamError extends Error {
+    code;
+    status;
+    attempts;
+    constructor(status, attempts) {
+        super(`gateway upstream error: ${status}`);
+        this.name = 'GatewayUpstreamError';
+        this.status = status;
+        this.attempts = attempts;
+        this.code = status === 401 ? 'UPSTREAM_AUTH_REJECTED' : 'UPSTREAM_ERROR';
+    }
+}
 export class GatewayApiProvider {
     name;
     transport = 'gateway';
@@ -41,7 +59,7 @@ export class GatewayApiProvider {
             signal,
         });
         if (res.status >= 400) {
-            throw new Error(`gateway upstream error: ${res.status}`);
+            throw new GatewayUpstreamError(res.status, res.attempts);
         }
         const chunks = [];
         for await (const chunk of res.body)

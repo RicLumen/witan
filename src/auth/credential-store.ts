@@ -2,7 +2,7 @@
  * Credential store (S3 consult verdict, Q2).
  *
  * One file per credential under `<root>/credentials/<opaque-id>.json`,
- * socket locks under `<root>/locks/<opaque-id>.sock`. Directories are
+ * flock anchors under `<root>/locks/<opaque-id>.lock`. Directories are
  * 0700, records 0600; reads refuse symlinks, non-regular files, wrong
  * owners and wrong modes instead of silently continuing — a
  * loosely-permissioned credential file means the secret may already

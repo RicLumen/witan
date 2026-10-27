@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { AuditLedger } from './audit.js';
 import { CallBudget, TokenBudget, estimateTokens, meteredCall, type CallClass, type MeteringCtx } from './metering.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus } from '../providers/types.js';
+import { GatewayUpstreamError } from '../providers/api/gateway.js';
 
 const ctx = (): MeteringCtx => ({
   calls: new CallBudget({ phase1: 5 } as Record<CallClass, number>),
@@ -147,6 +148,54 @@ describe('meteredCall receipt recording', () => {
     const c2 = ctx();
     await meteredCall(c2, 'phase1', 'p1', provider, 'hello', 'phase1:p1');
     expect(c2.usage[0].attemptId).toBe('phase1:p1:phase1:p1#1');
+  });
+});
+
+describe('meteredCall upstream attempts (round-2 fix)', () => {
+  class ReplayProvider implements AIProvider {
+    readonly name = 'p1';
+    readonly transport = 'gateway';
+    readonly model = 'm';
+    readonly toolPolicy = 'disabled' as const;
+    async chat(): Promise<string> { return 'ok'; }
+    async chatWithReceipt(): Promise<ProviderReply> {
+      return {
+        text: 'ok',
+        receipt: {
+          requestedModel: 'm', reportedModel: 'm',
+          usage: { input: 5, output: 3, basis: 'reported' },
+          source: 'gateway', attempts: 2,
+        },
+      };
+    }
+    async checkAvailability(): Promise<ProviderStatus> { return { available: true }; }
+  }
+
+  class FailingGatewayProvider implements AIProvider {
+    readonly name = 'p1';
+    readonly transport = 'gateway';
+    readonly model = 'm';
+    readonly toolPolicy = 'disabled' as const;
+    async chat(): Promise<string> { throw new GatewayUpstreamError(401, 2); }
+    async checkAvailability(): Promise<ProviderStatus> { return { available: true }; }
+  }
+
+  it('records receipt attempts on success', async () => {
+    const c = ctx();
+    const text = await meteredCall(c, 'phase1', 'p1', new ReplayProvider(), 'hello', 'phase1:p1');
+    expect(text).toBe('ok');
+    expect(c.usage).toHaveLength(1);
+    expect(c.usage[0].upstreamAttempts).toBe(2);
+    expect(c.usage[0].ok).toBe(true);
+  });
+
+  it('records error attempts on gateway failure', async () => {
+    const c = ctx();
+    const text = await meteredCall(c, 'phase1', 'p1', new FailingGatewayProvider(), 'hello', 'phase1:p1');
+    expect(text).toBeNull();
+    expect(c.usage).toHaveLength(1);
+    expect(c.usage[0].upstreamAttempts).toBe(2);
+    expect(c.usage[0].ok).toBe(false);
   });
 });
 

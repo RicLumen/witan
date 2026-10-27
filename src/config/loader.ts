@@ -181,7 +181,7 @@ export function validateConfig(config: WitanConfig): void {
         }
       }
     }
-    if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'].includes(p.transport)) {
+    if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'].includes(p.transport)) {
       throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
     for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort', 'connection'] as const) {

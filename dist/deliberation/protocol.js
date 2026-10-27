@@ -4,7 +4,7 @@ import { createProvider, getEffortDiagnostic, resolveParticipants } from '../pro
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
 import { extractJsonBlock, parseSummary, parseDecision, parseVerification, } from './output.js';
-import { projectFrozenParticipant, ResumeRefusedError, validateCheckpoint, validateV1CheckpointState, } from './checkpoint.js';
+import { checkResumedConnectionBinding, projectFrozenParticipant, ResumeRefusedError, validateCheckpoint, validateV1CheckpointState, } from './checkpoint.js';
 import { isAdmissibleProvider } from '../admission/evidence.js';
 import { verifyCallDocs } from '../admission/manifest.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -210,10 +210,25 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             if (p.restricted_read && !current.restricted_read) {
                 throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
             }
+            // Gateway binding gate (round-2 fix): the frozen connection
+            // name must still be the current one, and the frozen connection
+            // identity must match the current declarations — an endpoint /
+            // profile / scheme / credential switch refuses resume instead of
+            // silently re-pointing the run at a different backend.
+            if (p.transport === 'gateway') {
+                if (p.connection === undefined || p.connection !== current.connection) {
+                    throw new ResumeRefusedError(`checkpoint: gateway participant "${p.id}" connection changed or missing; refusing resume`);
+                }
+                const binding = checkResumedConnectionBinding(p, config.connections, config.auth);
+                if (!binding.ok) {
+                    throw new ResumeRefusedError(`checkpoint: connection binding changed for participant "${p.id}" (${binding.reason}); refusing resume`);
+                }
+            }
             const cfg = {
                 transport: p.transport,
                 model: p.model,
                 base_url: p.base_url,
+                connection: p.connection,
                 reasoning_effort: p.reasoning_effort,
                 system_prompt: p.system_prompt,
                 quota: p.quota,
@@ -323,7 +338,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             if (seenFrozen.has(id))
                 continue;
             seenFrozen.add(id);
-            frozenParticipants.push(projectFrozenParticipant(id, config.participants[id]));
+            frozenParticipants.push(projectFrozenParticipant(id, config.participants[id], config.connections, config.auth));
         }
         frozenRoster = {
             deliberators: roster.deliberators.map((d) => d.id),

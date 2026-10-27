@@ -52,6 +52,8 @@ export class TokenManager {
     inflight = new Set();
     /** `${refId}:${credentialVersion}` → blocked-until (credential time). */
     configBlocked = new Map();
+    /** ref.id → last credentialVersion this manager delivered (durability gate). */
+    deliveredVersions = new Map();
     constructor(store, options = {}) {
         this.store = store;
         this.refreshers = options.refreshers instanceof Map
@@ -104,6 +106,27 @@ export class TokenManager {
         }
         const task = this.store.withExclusive(ref, (tx) => this.recoverInTx(tx, ref, rejectedCredentialVersion, scheme));
         return this.waitAbortably(task, opts.signal);
+    }
+    /**
+     * Deliver a lease only after the credentials directory is synced for
+     * a version this manager has not delivered before (round-2 fix:
+     * cross-instance durability). Another writer's rename may have landed
+     * without its dir fsync; delivering that version without syncing
+     * would break "persisted before delivered" for readers that never
+     * held the pending result. A failed sync refuses delivery without
+     * recording the version, so a later retry syncs again.
+     */
+    deliverLease(ref, scheme, secret, credentialVersion, accountId) {
+        if (this.deliveredVersions.get(ref.id) !== credentialVersion) {
+            try {
+                this.store.syncCredentialsDir();
+            }
+            catch {
+                throw new AuthError('AUTH_STORAGE_FAILED', 'credential directory could not be durability-synced before delivery');
+            }
+            this.deliveredVersions.set(ref.id, credentialVersion);
+        }
+        return leaseFor(scheme, secret, credentialVersion, accountId);
     }
     waitAbortably(task, signal) {
         this.inflight.add(task);
@@ -203,11 +226,11 @@ export class TokenManager {
         await this.recoverIfStale(tx);
         const record = this.readyRecord(tx);
         if (record.value.kind === 'api-key') {
-            return leaseFor(scheme, record.value.apiKey, record.credentialVersion);
+            return this.deliverLease(ref, scheme, record.value.apiKey, record.credentialVersion);
         }
         const oauth = record.value;
         if (!this.needsRefresh(record, oauth.expiresAt)) {
-            return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
+            return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
         return this.refreshInTx(tx, ref, scheme);
     }
@@ -219,7 +242,7 @@ export class TokenManager {
         const record = this.readyRecord(tx);
         if (record.value.kind === 'api-key') {
             if (record.credentialVersion !== rejectedVersion) {
-                return leaseFor(scheme, record.value.apiKey, record.credentialVersion);
+                return this.deliverLease(ref, scheme, record.value.apiKey, record.credentialVersion);
             }
             throw new AuthError('UPSTREAM_AUTH_REJECTED', 'upstream rejected the api key');
         }
@@ -232,7 +255,7 @@ export class TokenManager {
             // A newer, still-usable credential already exists: use it without
             // spending the old refresh token. An expired newer credential falls
             // through to a normal refresh below.
-            return leaseFor(scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
+            return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
         return this.refreshInTx(tx, ref, scheme);
     }
@@ -326,7 +349,7 @@ export class TokenManager {
             if (key.startsWith(`${ref.id}:`))
                 this.configBlocked.delete(key);
         }
-        return leaseFor(scheme, result.accessToken, record.credentialVersion, oauth.accountId);
+        return this.deliverLease(ref, scheme, result.accessToken, record.credentialVersion, oauth.accountId);
     }
     async persistRefreshFailure(tx, ref, err) {
         const record = tx.record;

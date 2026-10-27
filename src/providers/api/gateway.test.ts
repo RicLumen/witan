@@ -7,7 +7,7 @@ import { compileRoutes } from '../../gateway/routes.js';
 import { getProfile } from '../../gateway/profiles.js';
 import { managerToInjector } from '../../gateway/token-injector.js';
 import { createProvider } from '../factory.js';
-import { GatewayApiProvider } from './gateway.js';
+import { GatewayApiProvider, GatewayUpstreamError } from './gateway.js';
 
 /** In-memory port holding one oauth record with an account id. */
 class SingleStore implements CredentialStorePort {
@@ -142,6 +142,36 @@ describe('gateway API provider (S3 production wiring)', () => {
       expect(up.hits).toHaveLength(2);
       expect(up.hits[1].auth).toBe('Bearer at-2');
       expect(await provider.checkAvailability()).toEqual({ available: true });
+    } finally {
+      await close();
+    }
+  });
+
+  it('throws a structured error carrying attempts on the second 401', async () => {
+    const { up, port, close } = await withUpstream(() => ({ status: 401, body: '{"error":"expired"}' }));
+    try {
+      const store = new SingleStore(oauthRecord());
+      const manager = new TokenManager(store, {
+        now: () => Date.parse('2026-10-27T09:00:00.000Z'),
+        refreshers: { codex: { refresh: async () => ({ accessToken: 'at-2', expiresAt: '2027-01-01T00:00:00.000Z' }) } },
+      });
+      const ctx = {
+        connections: {
+          gw: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+        },
+        auth: { 'gw-auth': { mode: 'credential' as const, scheme: 'bearer', credential_ref: { store: 'witan' as const, id: 'v1' } } },
+        store, manager,
+      };
+      const provider = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm' }, undefined, ctx);
+      const err = await provider.chatWithReceipt!([{ role: 'user', content: 'hi' }]).then(
+        () => null,
+        (e: unknown) => e
+      );
+      expect(err).toBeInstanceOf(GatewayUpstreamError);
+      expect((err as GatewayUpstreamError).code).toBe('UPSTREAM_AUTH_REJECTED');
+      expect((err as GatewayUpstreamError).status).toBe(401);
+      expect((err as GatewayUpstreamError).attempts).toBe(2);
+      expect(up.hits).toHaveLength(2);
     } finally {
       await close();
     }

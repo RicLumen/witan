@@ -142,7 +142,7 @@ describe('S3 credential store', () => {
     }
   });
 
-  it('returns AUTH_BUSY when the socket lock is held past the timeout', async () => {
+  it('returns AUTH_BUSY when the flock lock is held past the timeout', async () => {
     const dir = tmpRoot();
     try {
       const store = new CredentialStore(dir, { lockTimeoutMs: 50 });
@@ -163,19 +163,50 @@ describe('S3 credential store', () => {
     }
   });
 
-  it('recovers a socket lock file left by a dead holder', async () => {
+  it('a lock file left by a dead holder does not block (flock anchor is never stale)', async () => {
     const dir = tmpRoot();
     try {
       const store = new CredentialStore(dir);
       const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
-      // Post-SIGKILL filesystem state: a file occupies the socket path
-      // but no process listens on it (a graceful close would unlink it,
-      // a SIGKILL leaves it). Bind fails, the connect probe fails, so
-      // the stale file is unlinked and the lock is acquired.
-      const sockPath = join(dir, 'locks', `${ref.id}.sock`);
-      writeFileSync(sockPath, 'stale');
-      expect(existsSync(sockPath)).toBe(true);
+      // Post-SIGKILL filesystem state: a leftover anchor file. With
+      // flock the file is only an anchor — the kernel lock died with
+      // the holder, so acquisition succeeds with no cleanup race.
+      const lockPath = join(dir, 'locks', `${ref.id}.lock`);
+      writeFileSync(lockPath, 'stale');
+      expect(existsSync(lockPath)).toBe(true);
       await expect(store.withExclusive(ref, async () => {})).resolves.toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never lets two contenders hold the lock at once when racing a stale file', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      // Separate managers: no shared in-process mutex, only the socket
+      // lock stands between the contenders.
+      let current = 0;
+      let max = 0;
+      const critical = async () => {
+        current++;
+        max = Math.max(max, current);
+        await new Promise((r) => setTimeout(r, 5));
+        current--;
+      };
+      for (let round = 0; round < 20; round++) {
+        // A leftover anchor file from a dead holder: harmless under
+        // flock, and must never let two contenders overlap.
+        writeFileSync(join(dir, 'locks', `${ref.id}.lock`), 'stale');
+        const storeA = new CredentialStore(dir);
+        const storeB = new CredentialStore(dir);
+        await Promise.all([
+          storeA.withExclusive(ref, critical),
+          storeB.withExclusive(ref, critical),
+        ]);
+      }
+      expect(max).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

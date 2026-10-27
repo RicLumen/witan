@@ -12,6 +12,18 @@
  */
 import type { GatewayClient } from '../../gateway/client.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus, ReceiptSource } from '../types.js';
+/**
+ * Structured upstream failure (round-2 fix): unlike a plain Error, it
+ * carries the upstream status, the structured code, and the actual
+ * upstream send count, so the failure path can meter attempts exactly
+ * like the success path's receipt does.
+ */
+export declare class GatewayUpstreamError extends Error {
+    readonly code: string;
+    readonly status: number;
+    readonly attempts: number;
+    constructor(status: number, attempts: number);
+}
 export interface GatewayApiProviderOptions {
     name: string;
     model: string;

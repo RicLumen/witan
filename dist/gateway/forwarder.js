@@ -29,26 +29,38 @@ export class GatewayError extends Error {
             this.cause = options.cause;
     }
 }
-async function drain(stream) {
-    await new Promise((resolve) => {
-        stream.resume();
-        stream.on('end', resolve);
-        stream.on('error', resolve);
-    });
-}
+/**
+ * Entity headers describe the ORIGINAL body; they are invalid for the
+ * replacement body and must not survive (a stale content-length or
+ * content-encoding would corrupt the downstream HTTP framing).
+ */
+const STALE_ENTITY_HEADERS = new Set([
+    'content-length', 'content-type', 'content-encoding', 'content-language',
+    'content-location', 'content-md5', 'etag', 'last-modified', 'transfer-encoding',
+]);
 /**
  * Error responses never carry upstream bodies (they may contain backend
  * internals or secret canaries). The status is preserved; the body is
- * fixed text. The original stream is destroyed, not drained, so a
- * never-ending upstream body cannot hold the return hostage.
+ * fixed text with freshly computed entity headers. The original stream
+ * is destroyed, not drained, so a never-ending upstream body cannot
+ * hold the return hostage.
  */
 function normalizeError(res) {
     const code = res.status === 401 ? 'upstream_auth_rejected' : 'upstream_error';
+    const bodyText = `gateway error: ${code}`;
     try {
         res.body.destroy();
     }
     catch { /* already gone */ }
-    return { status: res.status, headers: res.headers, body: ReadableStream.from([`gateway error: ${code}`]), attempts: res.attempts };
+    const headers = {};
+    for (const [key, value] of Object.entries(res.headers)) {
+        if (STALE_ENTITY_HEADERS.has(key))
+            continue;
+        headers[key] = value;
+    }
+    headers['content-type'] = 'text/plain';
+    headers['content-length'] = String(Buffer.byteLength(bodyText));
+    return { status: res.status, headers, body: ReadableStream.from([bodyText]), attempts: res.attempts };
 }
 export function createForwarder(options) {
     const { table, auth, stripHeaders = [] } = options;
@@ -129,7 +141,13 @@ export function createForwarder(options) {
             if (req.signal?.aborted) {
                 throw new AuthError('REQUEST_CANCELLED', 'caller cancelled before the replay');
             }
-            await drain(first.body);
+            // The first body is an error body we discard: destroy it instead
+            // of draining it, so a never-ending 401 stream cannot stall the
+            // replay (and a cancelled caller is not waited on either).
+            try {
+                first.body.destroy();
+            }
+            catch { /* already gone */ }
             const replayBody = req.bodyFactory();
             const second = await send(req, refreshed, matched.upstreamPath, matched.route.upstream.method, replayBody, 2);
             return second.status >= 400 ? normalizeError(second) : second;
