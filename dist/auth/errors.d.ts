@@ -5,7 +5,7 @@
  * refresh response body, no request auth header. Codes are the contract;
  * human text stays generic.
  */
-export type AuthErrorCode = 'AUTH_BUSY' | 'AUTH_STORAGE_FAILED' | 'AUTH_RELOGIN_REQUIRED' | 'AUTH_REFRESH_UNCERTAIN' | 'AUTH_TEMPORARY' | 'AUTH_CONFIG_INVALID' | 'UPSTREAM_AUTH_REJECTED' | 'REQUEST_CANCELLED' | 'CREDENTIAL_NOT_FOUND';
+export type AuthErrorCode = 'AUTH_BUSY' | 'AUTH_LOCK_LOST' | 'AUTH_STORAGE_FAILED' | 'AUTH_RELOGIN_REQUIRED' | 'AUTH_REFRESH_UNCERTAIN' | 'AUTH_TEMPORARY' | 'AUTH_CONFIG_INVALID' | 'UPSTREAM_AUTH_REJECTED' | 'REQUEST_CANCELLED' | 'CREDENTIAL_NOT_FOUND';
 export declare class AuthError extends Error {
     readonly code: AuthErrorCode;
     constructor(code: AuthErrorCode, message?: string);

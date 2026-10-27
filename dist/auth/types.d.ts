@@ -67,6 +67,12 @@ export interface CredentialMetadata {
 export interface CredentialTransaction {
     record: CredentialRecord;
     commit(): Promise<void>;
+    /**
+     * Fires when the credential lock is lost mid-transaction (round-3
+     * fix). Test doubles omit it; the refresh path then uses its plain
+     * timeout signal. The real store always sets it.
+     */
+    lockSignal?: AbortSignal;
 }
 /** Minimal store surface the token manager needs (real or test double). */
 export interface CredentialStorePort {

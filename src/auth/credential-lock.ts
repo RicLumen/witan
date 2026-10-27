@@ -30,6 +30,20 @@
  * the lock is held elsewhere. Lock acquisition times out with
  * AUTH_BUSY; there is no lockless fallback. A missing flock binary is
  * AUTH_CONFIG_INVALID, loud.
+ *
+ * Lock loss (round-3 fix): a child that dies AFTER READY would leave
+ * the parent's transaction running without exclusion — a new contender
+ * could acquire and run concurrently. So the lock carries a loss
+ * signal: any post-READY child exit aborts it, withLock races the
+ * transaction against it (caller fails fast with AUTH_LOCK_LOST), and
+ * the store refuses every commit once the lock is lost. A background
+ * transaction can therefore never persist after losing the lock; its
+ * only observable effect is a refresh send the provider's rotation
+ * already serializes (one winner, the loser fails invalid_grant and —
+ * because its commit is refused — cannot tombstone the winner's
+ * credential). Release kills the whole holder process group, not just
+ * the flock wrapper: the lock fd is inherited by cat, so killing flock
+ * alone leaves a stopped cat holding the lock.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';
@@ -43,10 +57,50 @@ export interface CredentialLockOptions {
   lockTimeoutMs?: number;
 }
 
-class FlockLock {
-  private released = false;
+/**
+ * Handle handed to the guarded transaction: the lock-loss signal fires
+ * when the holder child dies after acquisition, and isLost() reports
+ * the same fact synchronously for commit guards.
+ */
+export interface LockHandle {
+  signal: AbortSignal;
+  isLost(): boolean;
+}
 
-  private constructor(private readonly child: ChildProcess) {}
+class FlockLock implements LockHandle {
+  private released = false;
+  private lost = false;
+  private readonly abort = new AbortController();
+  /** Rejects with AUTH_LOCK_LOST when the holder child dies after acquisition. */
+  readonly lostPromise: Promise<never>;
+
+  private constructor(private readonly child: ChildProcess) {
+    this.lostPromise = new Promise<never>((_resolve, reject) => {
+      this.abort.signal.addEventListener('abort', () => {
+        reject(new AuthError('AUTH_LOCK_LOST', 'credential lock lost during transaction'));
+      }, { once: true });
+    });
+    // Armed at construction, which happens synchronously inside the
+    // READY handler (see acquire): no gap between grant and arming,
+    // and no lock object — hence no dangling lostPromise — for
+    // discarded attempts. An unobserved lostPromise rejection would
+    // surface as an unhandled rejection in test runners.
+    const onLost = (): void => {
+      if (this.lost) return;
+      this.lost = true;
+      this.abort.abort();
+    };
+    child.once('exit', onLost);
+    child.once('error', onLost);
+  }
+
+  get signal(): AbortSignal {
+    return this.abort.signal;
+  }
+
+  isLost(): boolean {
+    return this.lost;
+  }
 
   static async acquire(lockPath: string, timeoutMs: number): Promise<FlockLock> {
     // flock creates the anchor if missing; create it explicitly so a
@@ -59,22 +113,29 @@ class FlockLock {
     }
     const deadline = Date.now() + timeoutMs;
     for (;;) {
+      // Detached so the release backup can kill the whole holder
+      // process group (flock + cat), not just the flock wrapper.
       const child = spawn(
         'flock',
         ['--exclusive', '--nonblock', lockPath, 'sh', '-c', 'echo READY; exec cat'],
-        { stdio: ['pipe', 'pipe', 'ignore'] }
+        { stdio: ['pipe', 'pipe', 'ignore'], detached: true }
       );
-      const result = await new Promise<'ready' | 'exited' | 'timeout' | 'noflock'>((resolve) => {
+      const result = await new Promise<FlockLock | 'exited' | 'timeout' | 'noflock'>((resolve) => {
         let done = false;
-        const finish = (r: 'ready' | 'exited' | 'timeout' | 'noflock'): void => {
+        let timer: NodeJS.Timeout | undefined;
+        const finish = (r: FlockLock | 'exited' | 'timeout' | 'noflock'): void => {
           if (done) return;
           done = true;
+          if (timer !== undefined) clearTimeout(timer);
           resolve(r);
         };
         let buf = '';
         child.stdout!.on('data', (d: Buffer) => {
           buf += d.toString();
-          if (buf.includes('READY')) finish('ready');
+          // Construct the lock synchronously here: its loss listeners
+          // arm in the same handler that observes the grant, so no
+          // exit can slip between READY and arming.
+          if (buf.includes('READY')) finish(new FlockLock(child));
         });
         child.once('exit', () => finish('exited'));
         child.once('error', (err: NodeJS.ErrnoException) => {
@@ -82,9 +143,12 @@ class FlockLock {
         });
         const remaining = deadline - Date.now();
         if (remaining <= 0) finish('timeout');
-        else setTimeout(() => finish('timeout'), remaining);
+        else {
+          timer = setTimeout(() => finish('timeout'), remaining);
+          timer.unref?.();
+        }
       });
-      if (result === 'ready') return new FlockLock(child);
+      if (result instanceof FlockLock) return result;
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
       if (result === 'noflock') {
         throw new AuthError('AUTH_CONFIG_INVALID', 'flock is required for credential locking but is not installed');
@@ -103,7 +167,12 @@ class FlockLock {
     try { this.child.stdin!.end(); } catch { /* already gone */ }
     const child = this.child;
     const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      // Group kill: the lock fd is inherited by cat, so killing the
+      // flock wrapper alone leaves a stopped cat holding the lock.
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* already gone */ }
     }, 500);
     timer.unref?.();
   }
@@ -125,7 +194,7 @@ export class CredentialLockManager {
     mkdirSync(locksDir, { recursive: true, mode: 0o700 });
   }
 
-  async withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  async withLock<T>(id: string, fn: (lock: LockHandle) => Promise<T>): Promise<T> {
     const prev = this.tails.get(id) ?? Promise.resolve();
     let release!: () => void;
     const cur = new Promise<void>((r) => { release = r; });
@@ -135,7 +204,13 @@ export class CredentialLockManager {
     try {
       const flockLock = await FlockLock.acquire(join(this.locksDir, `${id}.lock`), this.timeoutMs);
       try {
-        return await fn();
+        // Race the transaction against lock loss: the caller fails
+        // fast with AUTH_LOCK_LOST, and the store refuses every commit
+        // once the lock is lost, so a background transaction can never
+        // persist after losing exclusion. (The background work itself
+        // cannot be cancelled mid-flight in JS; the commit guard is
+        // what makes the loss unobservable in effects.)
+        return await Promise.race([fn(flockLock), flockLock.lostPromise]);
       } finally {
         flockLock.release();
       }

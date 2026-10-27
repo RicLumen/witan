@@ -264,7 +264,7 @@ export class CredentialStore {
      * secret itself.
      */
     async withExclusive(ref, op) {
-        return this.locks.withLock(ref.id, async () => {
+        return this.locks.withLock(ref.id, async (lock) => {
             const current = this.readValidated(ref.id);
             if (current === undefined)
                 throw new AuthError('CREDENTIAL_NOT_FOUND', 'credential not found');
@@ -274,6 +274,14 @@ export class CredentialStore {
                 const now = JSON.stringify(tx.record);
                 if (now === lastCommitted)
                     return;
+                // Lock-loss commit guard (round-3 fix): once the holder child
+                // is gone, nothing from this transaction may persist — not a
+                // refresh result, not a failure tombstone. The race in
+                // withLock already failed the caller; this stops the
+                // background transaction's write.
+                if (lock.isLost()) {
+                    throw new AuthError('AUTH_LOCK_LOST', 'credential lock lost before commit; refusing to persist');
+                }
                 const next = validateCredentialRecord(tx.record);
                 next.revision = committedRevision + 1;
                 writeFileAtomicSync(this.pathFor(ref.id), JSON.stringify(next) + '\n');
@@ -283,6 +291,7 @@ export class CredentialStore {
             const tx = {
                 record: JSON.parse(lastCommitted),
                 commit: async () => { commitNow(); },
+                lockSignal: lock.signal,
             };
             const result = await op(tx);
             commitNow();

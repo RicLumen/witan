@@ -7,6 +7,7 @@
  */
 export type AuthErrorCode =
   | 'AUTH_BUSY'
+  | 'AUTH_LOCK_LOST'
   | 'AUTH_STORAGE_FAILED'
   | 'AUTH_RELOGIN_REQUIRED'
   | 'AUTH_REFRESH_UNCERTAIN'

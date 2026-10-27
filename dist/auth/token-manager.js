@@ -186,7 +186,9 @@ export class TokenManager {
         try {
             await tx.commit();
         }
-        catch {
+        catch (err) {
+            if (err instanceof AuthError && err.code === 'AUTH_LOCK_LOST')
+                throw err;
             throw new AuthError('AUTH_STORAGE_FAILED', 'remembered refresh result could not be persisted');
         }
         this.pending.delete(ref.id);
@@ -300,14 +302,22 @@ export class TokenManager {
         try {
             await tx.commit();
         }
-        catch {
+        catch (err) {
+            if (err instanceof AuthError && err.code === 'AUTH_LOCK_LOST')
+                throw err;
             throw new AuthError('AUTH_STORAGE_FAILED', 'refresh intent could not be persisted');
         }
         let result;
         try {
             // Independent timeout: the caller's cancellation must never abort
             // an issued refresh (a dropped answer burns a rotating token).
-            result = await refresher.refresh(record, AbortSignal.timeout(this.refreshTimeoutMs));
+            // Lock loss DOES abort it (round-3 fix): a refresh sent without
+            // exclusion must not persist, and aborting early bounds the
+            // damage to the provider's own rotation serialization.
+            const refreshSignal = tx.lockSignal !== undefined
+                ? AbortSignal.any([AbortSignal.timeout(this.refreshTimeoutMs), tx.lockSignal])
+                : AbortSignal.timeout(this.refreshTimeoutMs);
+            result = await refresher.refresh(record, refreshSignal);
         }
         catch (err) {
             const classified = err instanceof AuthError ? err : new AuthError('AUTH_REFRESH_UNCERTAIN', 'refresh outcome uncertain');
@@ -339,7 +349,12 @@ export class TokenManager {
         try {
             await tx.commit();
         }
-        catch {
+        catch (err) {
+            // Lock loss is never a storage failure and never leaves a
+            // pending result: nothing from a lockless transaction may
+            // persist, not even as a save-only retry.
+            if (err instanceof AuthError && err.code === 'AUTH_LOCK_LOST')
+                throw err;
             // New tokens live only in memory: remember them for a save-only
             // retry. Never deliver them, never re-issue the refresh.
             this.pending.set(ref.id, { result, baseVersion });
@@ -392,7 +407,9 @@ export class TokenManager {
         try {
             await tx.commit();
         }
-        catch {
+        catch (err) {
+            if (err instanceof AuthError && err.code === 'AUTH_LOCK_LOST')
+                throw err;
             // The disk still says `refreshing`, so the next transaction's
             // recovery converts it to reauth-required anyway — the safe outcome.
             throw new AuthError('AUTH_STORAGE_FAILED', 'refresh failure could not be persisted');

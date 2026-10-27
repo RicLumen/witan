@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CredentialStore } from './credential-store.js';
@@ -158,6 +158,52 @@ describe('S3 credential store', () => {
       expect(store.load(ref)?.revision).toBe(1);
       release();
       await holder;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lock loss fails the caller fast and refuses the background commit', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      const lockPath = join(dir, 'locks', `${ref.id}.lock`);
+      // Find holder processes by scanning /proc cmdlines for the lock
+      // path (Linux-only, like flock itself). The test process's own
+      // cmdline never contains the random lock path.
+      const findHolders = (): number[] => {
+        const out: number[] = [];
+        for (const name of readdirSync('/proc')) {
+          if (!/^\d+$/.test(name)) continue;
+          try {
+            if (readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(lockPath)) out.push(Number(name));
+          } catch { /* exited between readdir and read */ }
+        }
+        return out;
+      };
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => { releaseGate = r; });
+      // The transaction mutates, then waits: if lock loss did not
+      // guard the commit, the mutation would persist after release.
+      const txPromise = store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'k2';
+        await gate;
+      });
+      for (let i = 0; i < 100 && findHolders().length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      const holders = findHolders();
+      expect(holders.length).toBeGreaterThan(0);
+      for (const pid of holders) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      await expect(txPromise).rejects.toMatchObject({ code: 'AUTH_LOCK_LOST' });
+      // A new transaction can acquire immediately, and the killed
+      // transaction persisted nothing.
+      releaseGate();
+      await new Promise((r) => setTimeout(r, 20));
+      await expect(store.withExclusive(ref, async () => {})).resolves.toBeUndefined();
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'k1' });
+      expect(store.load(ref)?.revision).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
