@@ -4,6 +4,8 @@ export declare function validateCredentialRecord(v: unknown): CredentialRecord;
 export interface CredentialStoreOptions {
     /** File-lock wait before AUTH_BUSY. Default 10000ms. */
     lockTimeoutMs?: number;
+    /** Commit-ack wait before the holder is killed. Default 10000ms. */
+    commitTimeoutMs?: number;
 }
 export declare class CredentialStore {
     private readonly credentialsDir;
