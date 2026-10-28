@@ -132,6 +132,13 @@ export declare class JobManager {
      * preparation, dropped in the same finally (after settleJob).
      */
     private readonly settlePoolKeys;
+    /**
+     * S3 round-1 P2: host-level gateway credential state, shared across
+     * jobs in this process (keyed by auth dir). Per-run connections +
+     * auth are still rebound from each run's config inside
+     * gatewayCreateProvider; only the store + TokenManager are reused.
+     */
+    private readonly gatewaySharedCache;
     private readonly jobStore?;
     private readonly checkpointStore?;
     private readonly health?;
