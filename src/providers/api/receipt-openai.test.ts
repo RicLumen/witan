@@ -5,6 +5,7 @@
  * backfilled with the requested name).
  */
 import { afterEach, expect, it, vi } from 'vitest';
+import { createProvider } from '../factory.js';
 import { OpenAICompatibleProvider } from './openai-compatible.js';
 
 afterEach(() => vi.unstubAllGlobals());
@@ -121,6 +122,52 @@ it('receiptSource 时序：构造后、首次调用前 env 变化，来源与实
     const reply2 = await p2.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
     expect(seenUrl).not.toContain('gateway.example');
     expect(reply2.receipt.source).toBe('direct');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
+});
+
+it('factory passes an explicit receipt_source through (magpie-shaped entry)', async () => {
+  stubChatCompletion(baseBody);
+  const provider = createProvider('m', {
+    transport: 'openai-compatible', model: 'codex/gpt-5.6-sol',
+    base_url: 'http://127.0.0.1:3425/v1', api_key: 'local', receipt_source: 'gateway',
+  });
+  const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+  expect(reply.receipt.source).toBe('gateway');
+});
+
+it('factory leaves inference intact when receipt_source is undeclared (custom baseURL -> unknown)', async () => {
+  stubChatCompletion(baseBody);
+  const provider = createProvider('m', {
+    transport: 'openai-compatible', model: 'm',
+    base_url: 'https://proxy.example/v1', api_key: 'k',
+  });
+  const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+  expect(reply.receipt.source).toBe('unknown');
+});
+
+it('factory leaves inference intact when receipt_source is undeclared (default endpoint -> direct)', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  delete process.env.OPENAI_BASE_URL;
+  try {
+    stubChatCompletion(baseBody);
+    const provider = createProvider('m', { transport: 'openai-compatible', model: 'm', api_key: 'k' });
+    const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+    expect(reply.receipt.source).toBe('direct');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
+});
+
+it('factory inference follows an env endpoint too (OPENAI_BASE_URL -> unknown)', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  process.env.OPENAI_BASE_URL = 'https://gateway.example/v1';
+  try {
+    stubChatCompletion(baseBody);
+    const provider = createProvider('m', { transport: 'openai-compatible', model: 'm', api_key: 'k' });
+    const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+    expect(reply.receipt.source).toBe('unknown');
   } finally {
     if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
   }

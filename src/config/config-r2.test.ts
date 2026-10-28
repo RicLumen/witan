@@ -17,6 +17,7 @@ describe('R15 validation precedes provider construction', () => {
     { participants: { a: { transport: 'unknown' } } }, { participants: { a: { transport: 'gemini-cli' } } },
     { participants: { a: { transport: 'mock', quota: [] } } }, { participants: { a: { transport: 'mock', quota: { rpm: NaN } } } },
     { participants: { a: { transport: 'mock', quota_group: [] } } }, { participants: { a: { transport: 'mock', api_key: 1 } } },
+    { participants: { a: { transport: 'mock', receipt_source: 'bogus' } } },
     { roles: [] }, { roles: { deliberators: ['a', 'a'], decider: 'a', summarizer: 'a', verifier: 'a' } },
     { roles: { deliberators: ['a'], decider: null, summarizer: 'a', verifier: 'a' } },
     { deliberation: [] }, { deliberation: { max_rounds: 0 } }, { deliberation: { max_rounds: 1.9 } },

@@ -190,4 +190,30 @@ describe('gateway API provider (S3 production wiring)', () => {
     expect(() => createProvider('g', { transport: 'gateway', connection: 'rx', model: 'm' }, undefined, ctx))
       .toThrow(/only the chat wire protocol/);
   });
+
+  it('factory gateway participant reports receipt source gateway', async () => {
+    const { up, port, close } = await withUpstream(() => ({ status: 200, body: chatOk('served') }));
+    try {
+      const store = new SingleStore(oauthRecord());
+      const manager = new TokenManager(store, { now: () => Date.parse('2026-10-27T09:00:00.000Z') });
+      const ctx = {
+        connections: {
+          gw: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+        },
+        auth: { 'gw-auth': { mode: 'credential' as const, scheme: 'bearer', credential_ref: { store: 'witan' as const, id: 'v1' } } },
+        store, manager,
+      };
+      const provider = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm' }, undefined, ctx);
+      const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+      expect(reply.receipt.source).toBe('gateway');
+      // Explicit declarations win over the gateway default (guards the ??).
+      const direct = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'direct' }, undefined, ctx);
+      expect((await direct.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('direct');
+      const unknown = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'unknown' }, undefined, ctx);
+      expect((await unknown.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('unknown');
+      expect(up.hits).toHaveLength(3);
+    } finally {
+      await close();
+    }
+  });
 });
