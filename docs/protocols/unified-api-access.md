@@ -205,6 +205,19 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 
 ### 7. magpie 导入预设规则
 
+- 机制（S2 落地）：复用既有 preset 机制，不另起导入器——
+  `witan models --preset magpie` 生成 source（openai-compatible +
+  网关地址 + local 占位 key），再走既有发现（网关 `/v1/models`）→
+  多选（`magpie/<网关模型名>`）→激活流程；选择解析按首个 `/`
+  切分 source，参与者 id 由网关模型名消毒生成（如
+  `magpie-codex-gpt-6.1-sol`）。网关认证声明为 (a) 显式无认证
+  （默认本机直连：loopback 请求无需有效网关凭据，占位 key 仅
+  满足 SDK 非空要求，不构成认证主张）；改用远程／共享访问路径
+  时，须配置网关 key 引用及相应地址（状态 b）。
+  机器可读的四态 auth_ref 随 S3 的 connection_ref 落地，S2 不
+  提前发明字段；“不得用假 key 掩盖”指不得把不支持/未声明的
+  认证状态伪装成可用——本预设的 loopback 无认证是网关侧的
+  公开行为（其源码支持 loopback 请求无需有效网关凭据），不是伪装。
 - 只导入非秘密连接与模型配置：网关地址、模型列表、wire 协议、
   网关认证声明（见下）。显式声明缺失或不支持状态不得用假 key
   转成可用（现有适配器对空 key 返回 `no_auth` 的问题须在 S2 解决，

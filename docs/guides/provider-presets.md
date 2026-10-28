@@ -32,7 +32,7 @@ applies_to: release/v0.4
 
 ## 非目标
 
-- **网关预设**（magpie/cc-switch 式订阅中转、聚合端点）：ROADMAP 第 6 项，原生路径扎实后再做，本 spec 不含。
+- **网关预设**（cc-switch 式聚合端点）：ROADMAP 第 6 项，原生路径扎实后再做；magpie 网关预设已于 S2（2026-10-26）以本地 preset 形态落地（见下表），cc-switch 式聚合仍不在本 spec 内。
 - 密钥录入、校验与存储 UX（如交互式粘贴 key、连通性试连）：实例化后用既有 `doctor`/`models` 发现验证即可，本 spec 不新做。
 - 用户自定义 preset 文件（`~/.witan/presets.yaml` 之类）：v1 只内置；确有需求再立项。
 - 发现/保存/激活语义的任何变更；preset 生成的 source 与手写 source 在后续流程中不可区分。
@@ -49,6 +49,7 @@ applies_to: release/v0.4
 | `anthropic` | Anthropic API（兼容端点） | openai-compatible | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | witan 无原生 anthropic-api transport（明确不支持），走其 OpenAI 兼容端点 |
 | `ollama` | Ollama（本地） | openai-compatible | `http://localhost:11434/v1` | —（占位，见设计） | 默认本地服务不验 key；当前 provider 要求非空 key，故落盘占位字面值 |
 | `lmstudio` | LM Studio（本地） | openai-compatible | `http://localhost:1234/v1` | —（占位，同上） | 默认本地服务未开启认证时忽略 key；若服务端开启了 token 认证，把占位值改成 `${LM_STUDIO_API_KEY}` 引用 |
+| `magpie` | Magpie 网关（本地订阅转 API） | openai-compatible | `http://127.0.0.1:3425/v1` | —（占位，同上） | 需本机 magpie 网关进程开着；模型名是网关名（`codex/<模型>`、`claude/<模型>`），网关持有你的登录、witan 不碰上游 token；默认本机直连无需有效网关凭据，占位值仅满足 SDK 非空要求；改用远程／共享访问路径时，配置网关 key 引用及相应地址；同前缀不代表同账号池，不推断 `quota_group` |
 
 ## 设计
 
@@ -82,11 +83,11 @@ witan models --preset gemini-aistudio [--as gemini-2]
 
 ## 验收标准
 
-1. `witan presets` 列出首批 8 个 preset，transport/endpoint/auth 与上表一致；`--json` 结构稳定（快照测试）。
+1. `witan presets` 列出首批 9 个 preset，transport/endpoint/auth 与上表一致；`--json` 结构稳定（快照测试）。
 2. 对每个 preset 实例化到临时配置：**编辑后的完整配置**通过 `validateConfig`；凭据按三形态断言——API preset 的 `api_key` 恒为 `${ENV}` 未展开文本、本地 preset 为占位字面值、CLI preset 无该字段；配置其余部分逐字节不变（拼接测试）。哨兵测试：把某 env 设为哨兵密钥值，实例化后再走一轮 models 保存，断言哨兵值不出现在文件任何位置（env 已设/未设两种情形）。
 3. 重复实例化同一 id 报错且文件不变；`--as` 改名可成功；`--as` 不合 id 语法报错；未知 preset id 报错并列出可用 id。
 4. 前置条件：配置文件不存在 → 报错指向 `witan init`；既有配置不合法（如 roles 悬空）→ 实例化失败、文件逐字节不变，且错误不被吞。
-5. 本地 preset（ollama/lmstudio）落盘条目含占位 `api_key` 且 doctor/models 对其发现失败是优雅的 error 状态（连不上本地服务时），不崩溃。
+5. 本地 preset（ollama/lmstudio/magpie）落盘条目含占位 `api_key` 且 doctor/models 对其发现失败是优雅的 error 状态（连不上本地服务时），不崩溃。
 6. preset 数据完整性单测：transport 合法、id 唯一且合语法、env 名格式、gemini-api 无 base_url、base_url 协议规则。
 7. preset 生成的 source 与同连接手写 source 在 `discoverAll` 下结果一致（注入 lister 对比测试）；且准入链完整：CLI preset 生成的 source 发现→存候选成功、激活被拒且不落盘（交互/非交互一致）。
 8. 模式互斥：`--preset` 与 `--models`/`--activate`/`--interactive`/孤儿 `--as` 同用报错；`--preset` 路径零 lister/生成调用（计数断言）；`witan presets` 不读配置不联网（离线可跑）。

@@ -13,7 +13,7 @@
  *    { ok: false, error }; absence means "not executed, re-issue".
  *    A cancelled call is never recorded (cancelled != failed).
  */
-import type { AuthDeclaration, ConnectionConfig, ParticipantConfig } from '../config/types.js';
+import type { AuthDeclaration, ConnectionConfig, ParticipantConfig, SubscriptionQuota } from '../config/types.js';
 import { type FrozenConnectionBinding } from '../connections/admission.js';
 import type { ResolvedConnection } from '../connections/auth-resolver.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
@@ -45,10 +45,7 @@ export interface FrozenParticipant {
     had_credential?: boolean;
     reasoning_effort?: string;
     system_prompt?: string;
-    quota?: {
-        rpm?: number;
-        rpd?: number;
-    };
+    quota?: SubscriptionQuota;
     quota_group?: string;
     free_tier?: boolean;
     /**

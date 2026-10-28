@@ -195,6 +195,32 @@ export function validateConfig(config) {
                     throw new Error(`Participant "${id}": quota.${k} must be a positive number, got ${v}`);
                 }
             }
+            const q = p.quota;
+            if (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') {
+                throw new Error(`Participant "${id}": quota.billing_type must be 'api' or 'subscription', got ${String(q.billing_type)}`);
+            }
+            if (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') {
+                throw new Error(`Participant "${id}": quota.pool_state must be 'declared', 'verified' or 'unknown', got ${String(q.pool_state)}`);
+            }
+            for (const k of ['window', 'remaining_unit']) {
+                if (q[k] !== undefined && (typeof q[k] !== 'string' || !q[k].trim())) {
+                    throw new Error(`Participant "${id}": quota.${k} must be a non-empty string`);
+                }
+            }
+            for (const k of ['reset_at', 'remaining_observed_at']) {
+                if (q[k] !== undefined && (typeof q[k] !== 'string' || Number.isNaN(Date.parse(q[k])))) {
+                    throw new Error(`Participant "${id}": quota.${k} must be an ISO 8601 date string, got ${String(q[k])}`);
+                }
+            }
+            if (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || q.remaining < 0)) {
+                throw new Error(`Participant "${id}": quota.remaining must be a finite number >= 0, got ${String(q.remaining)}`);
+            }
+            if (q.remaining_source !== undefined && q.remaining_source !== 'manual' && q.remaining_source !== 'gateway' && q.remaining_source !== 'upstream' && q.remaining_source !== 'unknown') {
+                throw new Error(`Participant "${id}": quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(q.remaining_source)}`);
+            }
+            if (q.max_concurrency !== undefined && (!Number.isInteger(q.max_concurrency) || q.max_concurrency <= 0)) {
+                throw new Error(`Participant "${id}": quota.max_concurrency must be a positive integer, got ${String(q.max_concurrency)}`);
+            }
         }
         if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'].includes(p.transport)) {
             throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
@@ -237,6 +263,38 @@ export function validateConfig(config) {
             // a user who sets it on another transport must not believe they are sandboxed.
             if (p.transport !== 'claude-code') {
                 console.error(`[witan] participant "${id}": restricted_read only takes effect for the claude-code transport, ignored here`);
+            }
+        }
+    }
+    // Same quota_group = one pool: pool-descriptive fields must agree across
+    // its participants. Observed remaining is excluded: observations arrive at
+    // different times and are reconciled by the ledger, not the config.
+    // Comparison is per group + field against the FIRST declared value:
+    // comparing only against the first participant misses conflicts between
+    // later declarers (round-2 P1), while a participant with quota {} (or
+    // no pool fields) must not conflict with a declaring alias, just as a
+    // participant with no quota at all does not.
+    const poolFields = ['billing_type', 'pool_state', 'window', 'reset_at', 'max_concurrency'];
+    const poolFirst = new Map();
+    for (const [id, p] of Object.entries(participants)) {
+        if (p.quota_group === undefined || p.quota === undefined || !isObject(p.quota))
+            continue;
+        const quota = p.quota;
+        let fields = poolFirst.get(p.quota_group);
+        if (fields === undefined) {
+            fields = new Map();
+            poolFirst.set(p.quota_group, fields);
+        }
+        for (const k of poolFields) {
+            if (quota[k] === undefined)
+                continue;
+            const prev = fields.get(k);
+            if (prev === undefined) {
+                fields.set(k, { id, value: quota[k] });
+                continue;
+            }
+            if (prev.value !== quota[k]) {
+                throw new Error(`Participants "${prev.id}" and "${id}" share quota_group "${p.quota_group}" but disagree on quota.${k}`);
             }
         }
     }

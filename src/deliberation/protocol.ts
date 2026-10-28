@@ -26,7 +26,7 @@
  * (marked, never faked); summarizer absent → decider covers (marked as
  * fallback); decider absent → structured block before any spend.
  */
-import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import type { ParticipantConfig, SubscriptionQuota, WitanConfig } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
 import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions } from '../providers/types.js';
@@ -279,9 +279,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   if (resume) {
     for (const p of resume.frozen_roster.participants) frozenById.set(p.id, p);
   }
-  const cfgOf = (id: string): { system_prompt?: string; quota?: { rpm?: number; rpd?: number }; quota_group?: string } | undefined =>
+  const cfgOf = (id: string): { system_prompt?: string; quota?: SubscriptionQuota; quota_group?: string } | undefined =>
     (resume ? frozenById.get(id) : config.participants[id]) as
-      | { system_prompt?: string; quota?: { rpm?: number; rpd?: number }; quota_group?: string }
+      | { system_prompt?: string; quota?: SubscriptionQuota; quota_group?: string }
       | undefined;
 
   const blocked = (detail: string): DeliberationResult => ({

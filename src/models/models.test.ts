@@ -725,3 +725,71 @@ describe('runModelsCommand integration', () => {
     expect(result.participants.sort()).toEqual(expect.arrayContaining(['srcA-mock', 'srcB-mock']));
   });
 });
+
+describe('magpie preset flow (S2)', () => {
+  it('parses gateway model names: first slash splits source, rest is the model', () => {
+    expect(parseSelections('magpie/codex/gpt-6.1-sol')).toEqual([
+      { source: 'magpie', model: 'codex/gpt-6.1-sol', effort: undefined },
+    ]);
+  });
+  it('derives a grammar-safe participant id from a gateway model name', () => {
+    const raw = { participants: { magpie: { transport: 'openai-compatible', base_url: 'http://127.0.0.1:3425/v1', api_key: 'local' } } };
+    expect(participantIdFor(raw, { source: 'magpie', model: 'codex/gpt-6.1-sol' })).toBe('magpie-codex-gpt-6.1-sol');
+  });
+  it('saves gateway models as openai-compatible participants, activates offline, infers no quota_group', async () => {
+    const text = [
+      'version: 1',
+      'participants:',
+      '  magpie: { transport: openai-compatible, base_url: "http://127.0.0.1:3425/v1", api_key: local }',
+      'roles: { deliberators: [magpie], decider: magpie, summarizer: magpie, verifier: magpie }',
+      '',
+    ].join('\n');
+    const rawFile = rawFileOf(text);
+    const cfg = loadConfig(rawFile.path);
+    const listers = stubListers({
+      openaiCompatible: async (profile) => profile.baseUrl?.includes('3425')
+        ? { status: 'ok', models: ['codex/gpt-6.1-sol', 'codex/gpt-5.6-sol'] }
+        : { status: 'ok', models: ['gpt-6.1-sol'] },
+    });
+    const discoveries = await discoverAll(cfg, listers);
+    const mag = discoveries.find((d) => d.source === 'magpie')!;
+    expect(mag.status).toBe('ok');
+    expect(mag.admitted).toBe(true);
+    expect(mag.models.map((m) => m.model)).toEqual(['codex/gpt-6.1-sol', 'codex/gpt-5.6-sol']);
+    const plan = buildSave(rawFile, discoveries, [{ source: 'magpie', model: 'codex/gpt-6.1-sol' }], true, cfg);
+    expect(plan.savedIds).toEqual(['magpie-codex-gpt-6.1-sol']);
+    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol']).toMatchObject({
+      transport: 'openai-compatible',
+      base_url: 'http://127.0.0.1:3425/v1',
+      api_key: 'local',
+      model: 'codex/gpt-6.1-sol',
+    });
+    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol'].quota_group).toBeUndefined();
+    expect(plan.roles?.deliberators).toEqual(['magpie-codex-gpt-6.1-sol']);
+  });
+  it('lists gateway-shaped /v1/models through the real openai-compatible lister', async () => {
+    const body = { data: [{ id: 'claude/opus-5.5' }, { id: 'codex/gpt-6.1-sol' }], object: 'list' };
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+      const result = await defaultListers.openaiCompatible({
+        id: 'magpie', transport: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1', apiKey: 'local', freeTier: 'unknown',
+      });
+      expect(result.status).toBe('ok');
+      expect(result.models).toEqual(['claude/opus-5.5', 'codex/gpt-6.1-sol']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('reports a down gateway as an isolated error, not a discovery crash', async () => {
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => { throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:3425'), { cause: { code: 'ECONNREFUSED' } }); }));
+      const result = await defaultListers.openaiCompatible({
+        id: 'magpie', transport: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1', apiKey: 'local', freeTier: 'unknown',
+      });
+      expect(result.status).toBe('error');
+      expect(result.models).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
