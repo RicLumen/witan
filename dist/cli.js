@@ -7,21 +7,7 @@ import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
-/**
- * Native gateway production wiring (S3 round-1 P1-1): when the config
- * declares connections, deliberate runs get a factory closure bound
- * to a gateway context, so gateway participants resolve credentials
- * from the host-side store. Undefined when no connections are
- * declared — the default factory path is then untouched.
- */
-async function gatewayCreateProvider(config) {
-    const { buildGatewayContext } = await import('./gateway/context.js');
-    const ctx = buildGatewayContext(config);
-    if (!ctx)
-        return undefined;
-    const { createProvider: factoryCreate } = await import('./providers/factory.js');
-    return (id, cfg) => factoryCreate(id, cfg, undefined, ctx);
-}
+import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';
 import { formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic } from './models/catalog.js';
@@ -112,7 +98,7 @@ program
         const result = await deliberate(topic, config, {
             onEvent: (e) => console.log(`  [${e}]`),
             scheduler,
-            createProvider: await gatewayCreateProvider(config),
+            createProvider: gatewayCreateProvider(config),
             onEffortDiagnostics: (diags) => {
                 effortDiags = diags;
                 for (const d of diags)
@@ -398,7 +384,7 @@ async function runDeliberateV2(topic, config, opts, scheduler) {
     // snapshot freezes at run preparation, one line per participant;
     // the same records feed the report's configuration section.
     let effortDiags = [];
-    const gatewayProvider = await gatewayCreateProvider(config);
+    const gatewayProvider = gatewayCreateProvider(config);
     const result = await withProviderScope(() => deliberateV2(topic, config, {
         onEvent: (e) => console.log(`  [${e}]`),
         scheduler,

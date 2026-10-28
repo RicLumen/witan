@@ -7,11 +7,11 @@
  * codex refresher. Returns undefined when the config declares no
  * connections at all, so non-gateway configs are untouched.
  *
- * The MCP entry does not build one yet — MCP participants still use
- * the default factory (no gateway context), so a gateway participant
- * in an MCP job fails loudly at construction instead of silently
- * falling back. Wiring the MCP server to this helper is follow-up
- * work, tracked in the S3 PR body.
+ * The MCP JobManager builds one per run via gatewayCreateProvider
+ * (src/gateway/create-provider.ts), so a gateway participant in an
+ * MCP job resolves through it exactly like the CLI deliberate paths.
+ * A gateway participant with no context still fails loudly at
+ * construction in the factory — never a silent fallback.
  */
 import { CredentialStore } from '../auth/credential-store.js';
 import { resolveAuthDir } from '../auth/commands.js';

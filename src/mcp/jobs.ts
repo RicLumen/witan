@@ -23,6 +23,7 @@ import { collectV1Receipts } from '../deliberation/output.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
+import { gatewayCreateProvider } from '../gateway/create-provider.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
@@ -617,6 +618,10 @@ export class JobManager {
           scheduler,
           onEffortDiagnostics,
           pendingHolder,
+          // S3 follow-up: MCP jobs resolve gateway participants through
+          // the same host-side context as the CLI paths (undefined for
+          // connection-less configs, leaving the default factory alone).
+          createProvider: gatewayCreateProvider(config),
           checkpointJobId: checkpointStore ? job.id : undefined,
           onCheckpoint: checkpointStore ? (cp) => {
             // Same P1-2 write-disable guard as the v1 sink below.
@@ -651,6 +656,8 @@ export class JobManager {
         signal,
         onEffortDiagnostics,
         pendingHolder,
+        // S3 follow-up: see the v2 call above.
+        createProvider: gatewayCreateProvider(config),
         // Item 4 slice 1: boundary checkpoints (sync writes; a sink
         // failure fails the run per fail-stop discipline). Volatile
         // mode has no checkpoint store and never checkpoints.
@@ -873,6 +880,10 @@ export class JobManager {
           checkpointJobId: job.id,
           onCheckpoint,
           pendingHolder,
+          // S3 follow-up: a resumed gateway job resolves through the
+          // same host-side context (built from the CURRENT config, so
+          // the frozen-binding checks still compare against it).
+          createProvider: gatewayCreateProvider(config),
         });
         throwIfAborted(signal);
         clearTimeout(budgetTimer);
@@ -897,6 +908,8 @@ export class JobManager {
         checkpointJobId: job.id,
         onCheckpoint,
         pendingHolder,
+        // S3 follow-up: see the v2 resume call above.
+        createProvider: gatewayCreateProvider(config),
       });
       throwIfAborted(signal);
       clearTimeout(budgetTimer);
