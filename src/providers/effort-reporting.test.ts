@@ -53,7 +53,8 @@ function v1Result(): DeliberationResult {
 }
 
 describe('jobToResult runtime_metadata exposure (spec §5)', () => {
-  const baseKeys = ['finished_at', 'job_id', 'progress', 'runtime_metadata', 'started_at', 'status'];
+  // S4: quota_pools joins the outer layer next to runtime_metadata (same null semantics).
+  const baseKeys = ['finished_at', 'job_id', 'progress', 'quota_pools', 'runtime_metadata', 'started_at', 'status'];
 
   it('v1: outer layer gains exactly runtime_metadata; protocol keys unchanged', () => {
     const job: Job = { id: 'j1', status: 'completed', startedAt: 't0', finishedAt: 't1', progress: [], result: v1Result(), runtime_metadata: META };
@@ -64,6 +65,7 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
       'parse_errors', 'participants', 'protocol', 'receipts', 'stages', 'topic', 'verification_status',
     ].sort());
     expect(out.runtime_metadata).toEqual(META);
+    expect(out.quota_pools).toBeNull(); // job literal carries no settlement capture
     expect(out.conclusion).toBe('go');
   });
 
@@ -77,6 +79,7 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     ].sort());
     expect(out.v2_result).toBe(v2); // byte-identical passthrough, not a copy
     expect(out.runtime_metadata).toEqual(META);
+    expect(out.quota_pools).toBeNull(); // job literal carries no settlement capture
   });
 
   it('v1: gap fields pass through by value (flagged run)', () => {
@@ -107,10 +110,12 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
   it('unrecorded jobs expose null — never fabricated records', () => {
     const running: Job = { id: 'j3', status: 'running', startedAt: 't0', progress: [] };
     expect(jobToResult(running).runtime_metadata).toBeNull();
+    expect(jobToResult(running).quota_pools).toBeNull();
     expect(Object.keys(jobToResult(running)).sort()).toEqual(baseKeys);
     const failed: Job = { id: 'j4', status: 'failed', startedAt: 't0', finishedAt: 't1', progress: [], error: 'boom' };
     const out = jobToResult(failed);
     expect(out.runtime_metadata).toBeNull();
+    expect(out.quota_pools).toBeNull();
     expect(out.error).toBe('boom');
   });
 });
