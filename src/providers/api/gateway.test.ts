@@ -206,7 +206,12 @@ describe('gateway API provider (S3 production wiring)', () => {
       const provider = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm' }, undefined, ctx);
       const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
       expect(reply.receipt.source).toBe('gateway');
-      expect(up.hits).toHaveLength(1);
+      // Explicit declarations win over the gateway default (guards the ??).
+      const direct = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'direct' }, undefined, ctx);
+      expect((await direct.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('direct');
+      const unknown = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'unknown' }, undefined, ctx);
+      expect((await unknown.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('unknown');
+      expect(up.hits).toHaveLength(3);
     } finally {
       await close();
     }

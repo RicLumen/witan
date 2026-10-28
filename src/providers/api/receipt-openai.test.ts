@@ -159,3 +159,16 @@ it('factory leaves inference intact when receipt_source is undeclared (default e
     if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
   }
 });
+
+it('factory inference follows an env endpoint too (OPENAI_BASE_URL -> unknown)', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  process.env.OPENAI_BASE_URL = 'https://gateway.example/v1';
+  try {
+    stubChatCompletion(baseBody);
+    const provider = createProvider('m', { transport: 'openai-compatible', model: 'm', api_key: 'k' });
+    const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+    expect(reply.receipt.source).toBe('unknown');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
+});
