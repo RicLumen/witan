@@ -262,8 +262,16 @@ export function validateConfig(config) {
                     throw new Error(`Participant "${id}": restricted_read.keep_dirs must be an array of non-empty strings`);
                 }
             }
-            // Only claude-code reads this field. Warn rather than silently ignoring:
-            // a user who sets it on another transport must not believe they are sandboxed.
+            // Only claude-code reads this field. A CLI transport with local file
+            // access (codex-cli) must fail closed: S7 probes proved codex-cli
+            // has no flag recipe that confines reads (read-only fences writes,
+            // not reads; see docs/verification/codex-cli-restricted-read-probes.md),
+            // so warn-and-ignore would run an explicitly confinement-requesting
+            // participant unconfined. API transports have no local process, so
+            // the field is vacuous there and a warning suffices.
+            if (p.transport === 'codex-cli') {
+                throw new Error(`Participant "${id}": restricted_read is not supported for the codex-cli transport: no verified read-confinement recipe exists (see docs/verification/codex-cli-restricted-read-probes.md)`);
+            }
             if (p.transport !== 'claude-code') {
                 console.error(`[witan] participant "${id}": restricted_read only takes effect for the claude-code transport, ignored here`);
             }
