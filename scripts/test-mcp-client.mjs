@@ -163,7 +163,10 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
       'stages', 'calls_made', 'parse_errors', 'verification_status', 'runtime_metadata',
       // S1: v1 projection carries receipts (requested / reported per stage).
       'receipts',
+      // S4: settlement-captured pool observations (empty here: mock run observes no pools).
+      'quota_pools',
       'information_gaps', 'gaps_block_conclusion'].sort());
+    assert.deepEqual(final.quota_pools, {});
     // Runtime spec §5: the effort snapshot rides the OUTER layer,
     // populated from run preparation (mock participants included).
     assert.ok(Array.isArray(final.runtime_metadata) && final.runtime_metadata.length >= 1,

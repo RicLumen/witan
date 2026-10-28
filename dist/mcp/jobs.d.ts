@@ -1,4 +1,4 @@
-import type { WitanConfig } from '../config/types.js';
+import type { PoolObservation, WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { type DeliberationResult } from '../deliberation/protocol.js';
 import { QuotaLedger } from '../deliberation/scheduler.js';
@@ -60,6 +60,22 @@ export interface Job {
      * never back-filled or fabricated.
      */
     runtime_metadata?: EffortDiagnostic[];
+    /**
+     * Settlement-captured subscription-pool observations (S4 MCP
+     * projection): ledger keys (`group:<name>` / `participant:<id>`) to
+     * the pool observation at terminal settlement, enumerated exactly
+     * like the CLI Quota pools section. Captured in settleJob before
+     * the terminal record persists, so it survives checkpoint clearing
+     * and restart (the store round-trips the whole Job). Semantics:
+     * the pool state as known at settlement from the SHARED ledger — a
+     * concurrent job's newer observation for the same pool may already
+     * be reflected, and a key with no observation is omitted (same as
+     * the CLI section skipping it). A settled job with nothing observed
+     * captures {} (captured-but-empty); absent = not recorded (job
+     * still running, or a record predating this field) — never
+     * back-filled or fabricated.
+     */
+    quota_pools?: Record<string, PoolObservation>;
 }
 export interface DeliberateArgs {
     question: string;
@@ -166,6 +182,14 @@ export declare class JobManager {
      * task and before provider-scope teardown. By the time the outer
      * promise settles, the terminal snapshot is already durable.
      */
+    /**
+     * Enumerate the shared ledger's pool observations exactly like the
+     * CLI Quota pools section: one key per participant (`group:<name>`
+     * for grouped participants, `participant:<id>` otherwise), deduped,
+     * skipping keys with no observation. Called only at terminal
+     * settlement (see settleJob).
+     */
+    private captureQuotaPools;
     private settleJob;
     private run;
     /**

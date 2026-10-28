@@ -16,7 +16,7 @@
  * full) and max stored finished jobs (oldest finished evicted first).
  */
 import { randomUUID } from 'node:crypto';
-import type { WitanConfig } from '../config/types.js';
+import type { PoolObservation, WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { deliberate, type DeliberationResult } from '../deliberation/protocol.js';
 import { collectV1Receipts } from '../deliberation/output.js';
@@ -85,6 +85,22 @@ export interface Job {
    * never back-filled or fabricated.
    */
   runtime_metadata?: EffortDiagnostic[];
+  /**
+   * Settlement-captured subscription-pool observations (S4 MCP
+   * projection): ledger keys (`group:<name>` / `participant:<id>`) to
+   * the pool observation at terminal settlement, enumerated exactly
+   * like the CLI Quota pools section. Captured in settleJob before
+   * the terminal record persists, so it survives checkpoint clearing
+   * and restart (the store round-trips the whole Job). Semantics:
+   * the pool state as known at settlement from the SHARED ledger — a
+   * concurrent job's newer observation for the same pool may already
+   * be reflected, and a key with no observation is omitted (same as
+   * the CLI section skipping it). A settled job with nothing observed
+   * captures {} (captured-but-empty); absent = not recorded (job
+   * still running, or a record predating this field) — never
+   * back-filled or fabricated.
+   */
+  quota_pools?: Record<string, PoolObservation>;
 }
 
 export interface DeliberateArgs {
@@ -466,6 +482,27 @@ export class JobManager {
    * task and before provider-scope teardown. By the time the outer
    * promise settles, the terminal snapshot is already durable.
    */
+  /**
+   * Enumerate the shared ledger's pool observations exactly like the
+   * CLI Quota pools section: one key per participant (`group:<name>`
+   * for grouped participants, `participant:<id>` otherwise), deduped,
+   * skipping keys with no observation. Called only at terminal
+   * settlement (see settleJob).
+   */
+  private captureQuotaPools(): Record<string, PoolObservation> {
+    const config = this.getConfig();
+    const seen = new Set<string>();
+    const pools: Record<string, PoolObservation> = {};
+    for (const [id, participant] of Object.entries(config.participants)) {
+      const key = participant.quota_group !== undefined ? `group:${participant.quota_group}` : `participant:${id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const obs = this.ledger.poolObservation(key);
+      if (obs !== undefined) pools[key] = obs;
+    }
+    return pools;
+  }
+
   private settleJob(job: Job): void {
     if (this.checkpointStore && !this.writesDisabled) {
       for (const candidate of this.evictionCandidates()) {
@@ -484,6 +521,13 @@ export class JobManager {
     // persistFinishedConfirmed() returns false when writes are disabled.
     if (TERMINAL.has(job.status)) {
       job.checkpoint = undefined;
+      // S4 MCP projection: capture pool observations BEFORE the
+      // terminal record persists — after settlement the group mapping
+      // is gone from the job record and the checkpoint is cleared, so
+      // this is the only moment the projection can be built. Set-once:
+      // a late second settle must not re-read the shared ledger (its
+      // pools may since reflect another job's observations).
+      job.quota_pools ??= this.captureQuotaPools();
       if (this.persistFinishedConfirmed() && this.checkpointStore) {
         try {
           this.checkpointStore.delete(job.id);
@@ -882,6 +926,11 @@ export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Reco
     // null = not recorded (still preparing, failed before
     // preparation, or a pre-existing record); never fabricated.
     runtime_metadata: job.runtime_metadata ?? null,
+    // S4 MCP projection: settlement-captured pool observations (see
+    // the Job field). null = not recorded (job still running, or a
+    // pre-existing record); a settled job with nothing observed
+    // projects {} — captured-but-empty, distinct from null.
+    quota_pools: job.quota_pools ?? null,
     ...(persistence ? { persistence } : {}),
   };
   if (job.error) return { ...base, error: job.error };
