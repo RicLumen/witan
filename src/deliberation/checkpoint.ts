@@ -13,7 +13,10 @@
  *    { ok: false, error }; absence means "not executed, re-issue".
  *    A cancelled call is never recorded (cancelled != failed).
  */
-import type { ParticipantConfig, SubscriptionQuota } from '../config/types.js';
+import type { AuthDeclaration, ConnectionConfig, ParticipantConfig, SubscriptionQuota } from '../config/types.js';
+import { checkFrozenBinding, type FrozenConnectionBinding } from '../connections/admission.js';
+import type { ResolvedConnection } from '../connections/auth-resolver.js';
+import type { AuthScheme } from '../auth/token-manager.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import { manifestIdForEntries } from '../admission/manifest.js';
@@ -71,6 +74,20 @@ export interface FrozenParticipant {
   quota?: SubscriptionQuota;
   quota_group?: string;
   free_tier?: boolean;
+  /**
+   * Gateway transport only: the frozen connection name. Resume refuses
+   * when the current participant names a different connection (or none).
+   */
+  connection?: string;
+  /**
+   * Gateway transport only: the frozen connection identity (endpoint,
+   * wire protocol, profile, scheme, credential id — never secret
+   * material). Resume re-derives the current binding from current
+   * config and runs checkFrozenBinding: an endpoint/profile/scheme/
+   * credential switch refuses resume instead of silently re-pointing
+   * the deliberation at a different backend (round-2 fix).
+   */
+  connection_binding?: FrozenConnectionBinding;
   /**
    * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
    * resume time (ephemeral runtime addressing) — the rebuild takes it
@@ -334,13 +351,103 @@ function stripEmbeddedCredentials(raw: string): string | undefined {
   }
 }
 
+/**
+ * Freeze a connection's declared identity (round-2 fix). Only
+ * non-secret identity: endpoint, wire protocol, profile, scheme,
+ * credential id. Returns undefined when the connection is not
+ * declared; the factory refuses undeclared connections at run
+ * preparation, so a frozen roster normally always carries a binding
+ * for gateway participants.
+ */
+export function freezeConnectionBinding(
+  name: string,
+  connections: Record<string, ConnectionConfig> | undefined,
+  auth: Record<string, AuthDeclaration> | undefined
+): FrozenConnectionBinding | undefined {
+  const conn = connections?.[name];
+  if (!conn) return undefined;
+  const base = {
+    name,
+    endpoint: conn.endpoint,
+    wireProtocol: conn.wire_protocol,
+    routeProfile: conn.route_profile,
+  };
+  const decl = conn.auth_ref !== undefined ? auth?.[conn.auth_ref] : undefined;
+  if (decl?.mode === 'none') return { ...base, scheme: 'none', credentialId: '' };
+  if (decl?.mode === 'credential' && decl.credential_ref !== undefined) {
+    return { ...base, scheme: decl.scheme ?? '', credentialId: decl.credential_ref.id };
+  }
+  // Unknown / missing declaration: freeze an unresolvable marker. The
+  // resume comparison below re-derives the same marker when nothing
+  // changed, and the factory refuses unknown states loudly either way.
+  return { ...base, scheme: '', credentialId: '' };
+}
+
+/**
+ * Re-derive a ResolvedConnection from current declarations for the
+ * resume-time checkFrozenBinding call. Credential existence is NOT
+ * re-verified here (no store at this layer); the factory resolves and
+ * refuses unconfigured connections at provider construction, after
+ * the binding comparison has already refused silent switches.
+ */
+export function currentConnectionForBinding(
+  name: string,
+  connections: Record<string, ConnectionConfig> | undefined,
+  auth: Record<string, AuthDeclaration> | undefined
+): ResolvedConnection | undefined {
+  const conn = connections?.[name];
+  if (!conn) return undefined;
+  const base = {
+    name,
+    endpoint: conn.endpoint,
+    wireProtocol: conn.wire_protocol,
+    routeProfile: conn.route_profile,
+  };
+  const decl = conn.auth_ref !== undefined ? auth?.[conn.auth_ref] : undefined;
+  if (decl?.mode === 'none') return { ...base, auth: { state: 'no-auth' as const } };
+  if (decl?.mode === 'credential' && decl.credential_ref !== undefined) {
+    return {
+      ...base,
+      auth: { state: 'configured' as const, scheme: (decl.scheme ?? '') as AuthScheme, credentialRef: decl.credential_ref },
+    };
+  }
+  if (decl?.mode === 'unknown') return { ...base, auth: { state: 'unknown' as const } };
+  return { ...base, auth: { state: 'invalid' as const, reason: 'missing-ref' as const } };
+}
+
+/** Re-run the frozen binding check for a resumed gateway participant. */
+export function checkResumedConnectionBinding(
+  frozen: FrozenParticipant,
+  connections: Record<string, ConnectionConfig> | undefined,
+  auth: Record<string, AuthDeclaration> | undefined
+): { ok: boolean; reason?: string } {
+  if (frozen.connection_binding === undefined) {
+    return { ok: false, reason: 'frozen gateway binding predates binding freeze' };
+  }
+  const current = currentConnectionForBinding(frozen.connection_binding.name, connections, auth);
+  if (!current) {
+    return { ok: false, reason: `connection "${frozen.connection_binding.name}" is no longer declared` };
+  }
+  return checkFrozenBinding(frozen.connection_binding, current);
+}
+
 /** Project a loader-resolved participant config to its freezable subset. Never copies api_key. */
-export function projectFrozenParticipant(id: string, cfg: ParticipantConfig): FrozenParticipant {
+export function projectFrozenParticipant(
+  id: string,
+  cfg: ParticipantConfig,
+  connections?: Record<string, ConnectionConfig>,
+  auth?: Record<string, AuthDeclaration>
+): FrozenParticipant {
   if (typeof cfg.transport !== 'string' || !cfg.transport) {
     throw new Error(`checkpoint: participant "${id}" has no transport; cannot freeze roster`);
   }
   const out: FrozenParticipant = { id, transport: cfg.transport };
   if (cfg.model !== undefined) out.model = cfg.model;
+  if (cfg.transport === 'gateway' && cfg.connection !== undefined) {
+    out.connection = cfg.connection;
+    const binding = freezeConnectionBinding(cfg.connection, connections, auth);
+    if (binding !== undefined) out.connection_binding = binding;
+  }
   if (cfg.base_url !== undefined) {
     // Trim first: leading whitespace defeats a start-anchored userinfo
     // check and would freeze embedded auth verbatim.
@@ -578,6 +685,15 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
         (q.remaining_observed_at !== undefined && (typeof q.remaining_observed_at !== 'string' || Number.isNaN(Date.parse(q.remaining_observed_at)))) ||
         (q.max_concurrency !== undefined && (typeof q.max_concurrency !== 'number' || !Number.isInteger(q.max_concurrency) || (q.max_concurrency as number) <= 0))) {
       fail('frozen_roster.participants[].quota must contain only known subscription-quota fields with valid values');
+    }
+  }
+  for (const p of v.participants as unknown[]) {
+    if (!isObj(p) || p.connection_binding === undefined) continue;
+    const b = p.connection_binding;
+    if (!isObj(b) || typeof b.name !== 'string' || typeof b.endpoint !== 'string' ||
+        typeof b.wireProtocol !== 'string' || typeof b.routeProfile !== 'string' ||
+        typeof b.scheme !== 'string' || typeof b.credentialId !== 'string') {
+      fail('frozen_roster.participants[].connection_binding must be { name, endpoint, wireProtocol, routeProfile, scheme, credentialId } strings');
     }
   }
   for (const p of v.participants as unknown[]) {

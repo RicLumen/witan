@@ -5,7 +5,14 @@ import { CodexCliProvider } from './cli/codex.js';
 import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
 import { OpenAICompatibleProvider } from './api/openai-compatible.js';
+import { GatewayApiProvider } from './api/gateway.js';
 import { MockProvider } from './mock.js';
+import { createGatewayClient } from '../gateway/client.js';
+import { compileRoutes } from '../gateway/routes.js';
+import { getProfile } from '../gateway/profiles.js';
+import { managerToInjector } from '../gateway/token-injector.js';
+import { checkConnectionAdmissible } from '../connections/admission.js';
+import { resolveConnection } from '../connections/auth-resolver.js';
 import { currentSignal, throwIfAborted } from '../utils/cancellation.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 const providerScopes = new AsyncLocalStorage();
@@ -47,7 +54,7 @@ export function getEffortDiagnostic(provider) {
  * effective value is bound immutably at construction; transports
  * without an encoding channel yet simply carry the diagnostic.
  */
-export function createProvider(id, cfg, requestedEffort) {
+export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
     const requested = requestedEffort ?? cfg.reasoning_effort;
     const finalModel = cfg.transport === 'gemini-api' ? (cfg.model ?? 'gemini-3.8-flash')
         : cfg.transport === 'openai-compatible' ? (cfg.model || undefined)
@@ -93,6 +100,86 @@ export function createProvider(id, cfg, requestedEffort) {
         case 'mock':
             provider = new MockProvider(id);
             break;
+        case 'gateway': {
+            // Native auth production wiring (S3 round-1 P1-1): a gateway
+            // participant resolves a declared connection, never api_key /
+            // base_url. Chat wire only; anything else fails loudly here.
+            if (!gatewayCtx) {
+                throw new Error(`Participant "${id}": transport "gateway" requires a gateway context (connections + auth + credential store). ` +
+                    'Build one with buildGatewayContext(config) and pass it to createProvider.');
+            }
+            const connectionName = cfg.connection;
+            if (!connectionName) {
+                throw new Error(`Participant "${id}": transport "gateway" requires a "connection" naming a connection in config.connections.`);
+            }
+            const conn = gatewayCtx.connections[connectionName];
+            if (!conn) {
+                throw new Error(`Participant "${id}": connection "${connectionName}" is not declared in config.connections.`);
+            }
+            if (!cfg.model) {
+                throw new Error(`Participant "${id}": transport "gateway" requires a "model".`);
+            }
+            const credentialExists = (ref) => gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
+            const resolved = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+            if (resolved.auth.state !== 'configured' && resolved.auth.state !== 'no-auth') {
+                throw new Error(`Participant "${id}": connection "${connectionName}" is not admissible (auth state ${resolved.auth.state}).`);
+            }
+            if (resolved.wireProtocol !== 'chat') {
+                throw new Error(`Participant "${id}": transport "gateway" supports only the chat wire protocol, got "${resolved.wireProtocol}" for connection "${connectionName}".`);
+            }
+            const profile = getProfile(resolved.routeProfile);
+            const chatRoute = profile.routes.find((r) => r.wireProtocol === 'chat');
+            if (!chatRoute) {
+                throw new Error(`Participant "${id}": route profile "${resolved.routeProfile}" has no chat route.`);
+            }
+            let injector;
+            if (resolved.auth.state === 'configured') {
+                injector = managerToInjector(gatewayCtx.manager, resolved.auth.credentialRef, resolved.auth.scheme, profile.identityHeaders ?? []);
+            }
+            else {
+                // Explicit no-auth: the forwarder still strips caller identity
+                // headers; there is simply nothing to inject.
+                injector = {
+                    acquire: async () => ({ credentialVersion: 'none', apply: () => { } }),
+                    afterUnauthorized: async () => { throw new Error('no-auth connection cannot refresh'); },
+                };
+            }
+            const table = compileRoutes(resolved.endpoint, profile);
+            const client = createGatewayClient({ table, auth: injector, stripHeaders: profile.identityHeaders ?? [] });
+            const checkConnection = async () => {
+                const current = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+                const verdict = checkConnectionAdmissible(current, (ref) => {
+                    const record = gatewayCtx.store.load({ store: 'witan', id: ref.id });
+                    if (!record)
+                        return undefined;
+                    const oauth = record.value !== null && record.value.kind === 'oauth' ? record.value : undefined;
+                    return {
+                        id: record.credentialVersion,
+                        providerProfile: record.providerProfile,
+                        state: record.state,
+                        credentialVersion: record.credentialVersion,
+                        revision: record.revision,
+                        expiresAt: oauth?.expiresAt,
+                        hasRefreshToken: oauth?.refreshToken !== undefined,
+                        lastRefresh: oauth?.lastRefresh,
+                        retryAfter: record.retryAfter,
+                        reauthReason: record.reauthReason,
+                    };
+                });
+                return verdict.admissible
+                    ? { available: true }
+                    : { available: false, reason: 'no_auth', detail: verdict.reason };
+            };
+            provider = new GatewayApiProvider({
+                name: id,
+                model: cfg.model,
+                client,
+                incomingPath: chatRoute.incoming.path,
+                effectiveReasoningEffort: effective,
+                checkConnection,
+            });
+            break;
+        }
         // Explicitly unsupported: fail loudly instead of silently misrouting (R19).
         case 'anthropic-api':
             throw new Error(`Participant "${id}": transport "anthropic-api" is not implemented. ` +
@@ -114,7 +201,7 @@ export function createProvider(id, cfg, requestedEffort) {
  * reporting it as effective is forbidden (spec §4). Such participants
  * fail explicitly at run preparation, before any generation.
  */
-export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api']);
+export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api', 'gateway']);
 /** Build providers for the given ids and check each one's availability. */
 export async function resolveParticipants(ids, participants, create = createProvider, options = {}) {
     const signal = currentSignal(options.signal);

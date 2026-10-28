@@ -100,6 +100,7 @@ import {
   type FrozenRoster,
   type V2CheckpointState,
   type V2DirectionSnapshot,
+  checkResumedConnectionBinding,
   projectFrozenParticipant,
   ResumeRefusedError,
   validateCheckpoint,
@@ -1461,10 +1462,22 @@ export async function deliberateV2(
         if (p.restricted_read && !current.restricted_read) {
           throw new ResumeRefusedError(`checkpoint: restricted_read for participant "${p.id}" is no longer configured; refusing resume`);
         }
+        // Gateway binding gate (round-2 fix, mirrors v1): frozen
+        // connection name + identity must match current declarations.
+        if (p.transport === 'gateway') {
+          if (p.connection === undefined || p.connection !== current.connection) {
+            throw new ResumeRefusedError(`checkpoint: gateway participant "${p.id}" connection changed or missing; refusing resume`);
+          }
+          const binding = checkResumedConnectionBinding(p, config.connections, config.auth);
+          if (!binding.ok) {
+            throw new ResumeRefusedError(`checkpoint: connection binding changed for participant "${p.id}" (${binding.reason}); refusing resume`);
+          }
+        }
         const cfg: ParticipantConfig = {
           transport: p.transport,
           model: p.model,
           base_url: p.base_url,
+          connection: p.connection,
           reasoning_effort: p.reasoning_effort,
           system_prompt: p.system_prompt,
           quota: p.quota,
@@ -1579,7 +1592,7 @@ export async function deliberateV2(
     for (const id of [...deliberators.map((d) => d.id), deciderId]) {
       if (seenFrozen.has(id)) continue;
       seenFrozen.add(id);
-      frozenParticipants.push(projectFrozenParticipant(id, config.participants[id]));
+      frozenParticipants.push(projectFrozenParticipant(id, config.participants[id], config.connections, config.auth));
     }
     frozenRoster = {
       deliberators: deliberators.map((d) => d.id),

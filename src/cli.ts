@@ -7,7 +7,22 @@ import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
-import { DEFAULT_CONFIG } from './config/types.js';
+import { DEFAULT_CONFIG, type ParticipantConfig, type WitanConfig } from './config/types.js';
+
+/**
+ * Native gateway production wiring (S3 round-1 P1-1): when the config
+ * declares connections, deliberate runs get a factory closure bound
+ * to a gateway context, so gateway participants resolve credentials
+ * from the host-side store. Undefined when no connections are
+ * declared — the default factory path is then untouched.
+ */
+async function gatewayCreateProvider(config: WitanConfig) {
+  const { buildGatewayContext } = await import('./gateway/context.js');
+  const ctx = buildGatewayContext(config);
+  if (!ctx) return undefined;
+  const { createProvider: factoryCreate } = await import('./providers/factory.js');
+  return (id: string, cfg: ParticipantConfig) => factoryCreate(id, cfg, undefined, ctx);
+}
 import { deliberate } from './deliberation/protocol.js';
 import { formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic, type EffortDiagnostic } from './models/catalog.js';
@@ -102,6 +117,7 @@ program
     const result = await deliberate(topic, config, {
       onEvent: (e) => console.log(`  [${e}]`),
       scheduler,
+      createProvider: await gatewayCreateProvider(config),
       onEffortDiagnostics: (diags) => {
         effortDiags = diags;
         for (const d of diags) console.log(formatEffortDiagnostic(d));
@@ -386,9 +402,11 @@ async function runDeliberateV2(
   // snapshot freezes at run preparation, one line per participant;
   // the same records feed the report's configuration section.
   let effortDiags: EffortDiagnostic[] = [];
+  const gatewayProvider = await gatewayCreateProvider(config);
   const result = await withProviderScope(() => deliberateV2(topic, config, {
     onEvent: (e) => console.log(`  [${e}]`),
     scheduler,
+    createProvider: gatewayProvider,
     onEffortDiagnostics: (diags) => {
       effortDiags = diags;
       for (const d of diags) console.log(formatEffortDiagnostic(d));
@@ -488,5 +506,69 @@ function renderReport(result: Awaited<ReturnType<typeof deliberate>>, effortDiag
   }
   return lines.join('\n');
 }
+
+const authCommand = program
+  .command('auth')
+  .description('Manage witan-held credentials (S3 native auth foundation)');
+
+authCommand
+  .command('import')
+  .description('Import an externally obtained credential into witan\'s own store (no device-flow UI; secrets are never printed)')
+  .requiredOption('--format <format>', 'codex-auth-json | witan-oauth-v1')
+  .requiredOption('--file <path>', 'credential file to import')
+  .action(async (opts) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { importCredential, resolveAuthDir } = await import('./auth/commands.js');
+    if (opts.format !== 'codex-auth-json' && opts.format !== 'witan-oauth-v1') {
+      throw new Error(`Unknown auth import format: ${opts.format}`);
+    }
+    const { ref, record, note } = importCredential(new CredentialStore(resolveAuthDir()), opts.format, opts.file);
+    console.log(`Imported credential ${ref.id} (profile: ${record.providerProfile}, state: ${record.state})`);
+    console.log(note);
+  });
+
+authCommand
+  .command('add-api-key')
+  .description('Store an API key (read from stdin, never from argv)')
+  .requiredOption('--provider <profile>', 'provider profile for the key')
+  .action(async (opts) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { addApiKey, resolveAuthDir } = await import('./auth/commands.js');
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const { ref, record } = addApiKey(new CredentialStore(resolveAuthDir()), opts.provider, Buffer.concat(chunks).toString('utf8'));
+    console.log(`Stored api-key credential ${ref.id} (profile: ${record.providerProfile})`);
+  });
+
+authCommand
+  .command('status')
+  .description('Show non-secret credential status (all, or one id)')
+  .argument('[id]', 'credential id')
+  .action(async (id) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { listCredentials, resolveAuthDir, statusCredential } = await import('./auth/commands.js');
+    const store = new CredentialStore(resolveAuthDir());
+    if (id) {
+      const m = statusCredential(store, id);
+      console.log(JSON.stringify(m, null, 2));
+      return;
+    }
+    const { credentials, broken } = listCredentials(store);
+    for (const m of credentials) {
+      console.log(`${m.id} profile=${m.providerProfile} state=${m.state} version=${m.credentialVersion} refresh=${m.hasRefreshToken ? 'yes' : 'no'}${m.reauthReason ? ` reason=${m.reauthReason}` : ''}`);
+    }
+    for (const b of broken) console.log(`${b} BROKEN (unreadable or invalid record)`);
+  });
+
+authCommand
+  .command('logout')
+  .description('Local logout: tombstone a credential (remote revocation is not claimed)')
+  .argument('<id>', 'credential id')
+  .action(async (id) => {
+    const { CredentialStore } = await import('./auth/credential-store.js');
+    const { logoutCredential, resolveAuthDir } = await import('./auth/commands.js');
+    const m = await logoutCredential(new CredentialStore(resolveAuthDir()), id);
+    console.log(`Credential ${m.id} signed out locally (state: ${m.state})`);
+  });
 
 program.parse();

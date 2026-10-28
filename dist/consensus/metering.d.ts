@@ -166,6 +166,12 @@ export interface AttemptUsage {
     usageSource?: 'reported' | 'mixed' | 'estimated' | 'unknown';
     /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
     gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
+    /**
+     * 上游实际发送次数（round-2 fix）：成功路径取回执 attempts，失败
+     * 路径取 GatewayUpstreamError.attempts；1 为正常，2 为一次认证
+     * 恢复重放。缺失表示传输层无法观测发送次数，不得按 1 回填。
+     */
+    upstreamAttempts?: number;
 }
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
 export interface MeteringCtx {

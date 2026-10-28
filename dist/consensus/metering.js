@@ -1,4 +1,5 @@
 import { callWithReceipt } from '../providers/types.js';
+import { GatewayUpstreamError } from '../providers/api/gateway.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
@@ -234,6 +235,8 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
                 usage.gatewayVisibility = r.source;
                 if (typeof r.responseId === 'string' && r.responseId)
                     usage.responseId = r.responseId;
+                if (typeof r.attempts === 'number')
+                    usage.upstreamAttempts = r.attempts;
                 // S1 round-1 P2-3: external usage numbers enter the budget only
                 // when finite and non-negative; an invalid side falls back to
                 // the estimate and is audited, never silently clipped or charged.
@@ -296,7 +299,10 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
         catch (err) {
             usage.note = `failed: ${(err.message ?? 'unknown').slice(0, 200)}`;
             // A failure before any receipt leaves the source unknown; a
-            // failure after a receipt (e.g. output overrun) keeps it.
+            // failure after a receipt (e.g. output overrun) keeps it. A
+            // gateway upstream failure still carries its send count.
+            if (err instanceof GatewayUpstreamError)
+                usage.upstreamAttempts = err.attempts;
             usage.usageSource ??= 'unknown';
             usage.gatewayVisibility ??= 'unknown';
             throw err;

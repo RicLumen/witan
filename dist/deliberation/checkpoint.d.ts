@@ -13,7 +13,9 @@
  *    { ok: false, error }; absence means "not executed, re-issue".
  *    A cancelled call is never recorded (cancelled != failed).
  */
-import type { ParticipantConfig, SubscriptionQuota } from '../config/types.js';
+import type { AuthDeclaration, ConnectionConfig, ParticipantConfig, SubscriptionQuota } from '../config/types.js';
+import { type FrozenConnectionBinding } from '../connections/admission.js';
+import type { ResolvedConnection } from '../connections/auth-resolver.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
@@ -46,6 +48,20 @@ export interface FrozenParticipant {
     quota?: SubscriptionQuota;
     quota_group?: string;
     free_tier?: boolean;
+    /**
+     * Gateway transport only: the frozen connection name. Resume refuses
+     * when the current participant names a different connection (or none).
+     */
+    connection?: string;
+    /**
+     * Gateway transport only: the frozen connection identity (endpoint,
+     * wire protocol, profile, scheme, credential id — never secret
+     * material). Resume re-derives the current binding from current
+     * config and runs checkFrozenBinding: an endpoint/profile/scheme/
+     * credential switch refuses resume instead of silently re-pointing
+     * the deliberation at a different backend (round-2 fix).
+     */
+    connection_binding?: FrozenConnectionBinding;
     /**
      * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
      * resume time (ephemeral runtime addressing) — the rebuild takes it
@@ -316,8 +332,30 @@ export interface CheckpointV2 extends CheckpointBase {
     };
 }
 export type Checkpoint = CheckpointV1 | CheckpointV2;
+/**
+ * Freeze a connection's declared identity (round-2 fix). Only
+ * non-secret identity: endpoint, wire protocol, profile, scheme,
+ * credential id. Returns undefined when the connection is not
+ * declared; the factory refuses undeclared connections at run
+ * preparation, so a frozen roster normally always carries a binding
+ * for gateway participants.
+ */
+export declare function freezeConnectionBinding(name: string, connections: Record<string, ConnectionConfig> | undefined, auth: Record<string, AuthDeclaration> | undefined): FrozenConnectionBinding | undefined;
+/**
+ * Re-derive a ResolvedConnection from current declarations for the
+ * resume-time checkFrozenBinding call. Credential existence is NOT
+ * re-verified here (no store at this layer); the factory resolves and
+ * refuses unconfigured connections at provider construction, after
+ * the binding comparison has already refused silent switches.
+ */
+export declare function currentConnectionForBinding(name: string, connections: Record<string, ConnectionConfig> | undefined, auth: Record<string, AuthDeclaration> | undefined): ResolvedConnection | undefined;
+/** Re-run the frozen binding check for a resumed gateway participant. */
+export declare function checkResumedConnectionBinding(frozen: FrozenParticipant, connections: Record<string, ConnectionConfig> | undefined, auth: Record<string, AuthDeclaration> | undefined): {
+    ok: boolean;
+    reason?: string;
+};
 /** Project a loader-resolved participant config to its freezable subset. Never copies api_key. */
-export declare function projectFrozenParticipant(id: string, cfg: ParticipantConfig): FrozenParticipant;
+export declare function projectFrozenParticipant(id: string, cfg: ParticipantConfig, connections?: Record<string, ConnectionConfig>, auth?: Record<string, AuthDeclaration>): FrozenParticipant;
 /** Validate the v1 engine state inside a checkpoint (shape + phase consistency). */
 export declare function validateV1CheckpointState(v: unknown, phase: string, maxRounds: number): V1CheckpointState;
 /** v2 phase names in order; a checkpoint phase is one of these (shared with the v2 engine's skip logic). */

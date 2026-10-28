@@ -21,6 +21,7 @@
  */
 import type { AIProvider, ChatMessage } from '../providers/types.js';
 import { callWithReceipt } from '../providers/types.js';
+import { GatewayUpstreamError } from '../providers/api/gateway.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -273,6 +274,12 @@ export interface AttemptUsage {
   usageSource?: 'reported' | 'mixed' | 'estimated' | 'unknown';
   /** 回执来源：direct（直连）/ gateway（经网关）/ unknown。 */
   gatewayVisibility?: 'direct' | 'gateway' | 'unknown';
+  /**
+   * 上游实际发送次数（round-2 fix）：成功路径取回执 attempts，失败
+   * 路径取 GatewayUpstreamError.attempts；1 为正常，2 为一次认证
+   * 恢复重放。缺失表示传输层无法观测发送次数，不得按 1 回填。
+   */
+  upstreamAttempts?: number;
 }
 
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
@@ -365,6 +372,7 @@ export async function meteredCall(
         usage.reportedModel = r.reportedModel;
         usage.gatewayVisibility = r.source;
         if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
+        if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
         // S1 round-1 P2-3: external usage numbers enter the budget only
         // when finite and non-negative; an invalid side falls back to
         // the estimate and is audited, never silently clipped or charged.
@@ -415,7 +423,9 @@ export async function meteredCall(
     } catch (err) {
       usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
       // A failure before any receipt leaves the source unknown; a
-      // failure after a receipt (e.g. output overrun) keeps it.
+      // failure after a receipt (e.g. output overrun) keeps it. A
+      // gateway upstream failure still carries its send count.
+      if (err instanceof GatewayUpstreamError) usage.upstreamAttempts = err.attempts;
       usage.usageSource ??= 'unknown';
       usage.gatewayVisibility ??= 'unknown';
       throw err;

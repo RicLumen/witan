@@ -51,6 +51,8 @@ export interface ParticipantConfig {
     base_url?: string;
     /** API key (supports ${ENV_VAR} substitution). Omit for subscription transports. */
     api_key?: string;
+    /** Gateway transport only: name of a connection in config.connections. */
+    connection?: string;
     /** Quota hints for scheduling, e.g. free tiers. */
     quota?: SubscriptionQuota;
     /** Shared account quota ledger key. Give aliases of one account the same group. */
@@ -104,6 +106,37 @@ export interface RolesConfig {
     /** Participant who verifies the summary against the debate. */
     verifier: string;
 }
+/**
+ * A named gateway connection (S3): fixed endpoint + wire protocol +
+ * route profile + auth reference. The endpoint is origin-only; profiles
+ * map full upstream paths. Shape validation lives in the loader; the
+ * four-state auth resolution lives in src/connections/auth-resolver.ts.
+ */
+export interface ConnectionConfig {
+    endpoint: string;
+    wire_protocol: string;
+    route_profile: string;
+    auth_ref?: string;
+}
+/**
+ * A named auth declaration (S3). `none` = explicitly open (no
+ * credential); `credential` = scheme + witan credential reference.
+ * A connection without auth_ref resolves to `unknown`, never to
+ * no-auth: only an explicit `none` declaration means "no credential".
+ */
+export interface AuthDeclaration {
+    /**
+     * 'none' = explicit no-auth; 'credential' = a credential reference;
+     * 'unknown' = explicitly undeclared (resolves to state 'unknown',
+     * never admitted). An absent or empty declaration is not a mode.
+     */
+    mode: 'none' | 'credential' | 'unknown';
+    scheme?: string;
+    credential_ref?: {
+        store: 'witan';
+        id: string;
+    };
+}
 export interface WitanConfig {
     version: number;
     participants: Record<string, ParticipantConfig>;
@@ -113,5 +146,9 @@ export interface WitanConfig {
     };
     /** 共识协议 v2 配置段（可选；缺省用文档 §9 默认值）。 */
     consensus_v2?: ConsensusV2Config;
+    /** Gateway connections (S3, optional). */
+    connections?: Record<string, ConnectionConfig>;
+    /** Auth declarations referenced by connections (S3, optional). */
+    auth?: Record<string, AuthDeclaration>;
 }
 export declare const DEFAULT_CONFIG: WitanConfig;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  projectFrozenParticipant, validateCheckpoint, type Checkpoint,
+  checkResumedConnectionBinding, projectFrozenParticipant, validateCheckpoint, type Checkpoint,
 } from './checkpoint.js';
 import { QuotaScheduler } from './scheduler.js';
 
@@ -164,6 +164,43 @@ describe('projectFrozenParticipant', () => {
     } as never);
     expect(frozen.base_url).toBe('https://host/v1');
     expect(frozen.base_url_auth_stripped).toBe(true);
+  });
+
+  it('freezes gateway connection identity and refuses binding switches on resume', () => {
+    const connections = {
+      gw: { endpoint: 'http://127.0.0.1:3425', wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+    } as never;
+    const auth = {
+      'gw-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'cred-1' } },
+    } as never;
+    const frozen = projectFrozenParticipant('g', {
+      transport: 'gateway', connection: 'gw', model: 'm',
+    } as never, connections, auth);
+    expect(frozen.connection).toBe('gw');
+    expect(frozen.connection_binding).toEqual({
+      name: 'gw', endpoint: 'http://127.0.0.1:3425', wireProtocol: 'chat',
+      routeProfile: 'openai-chat-v1', scheme: 'bearer', credentialId: 'cred-1',
+    });
+    expect('api_key' in frozen).toBe(false);
+    expect(checkResumedConnectionBinding(frozen, connections, auth)).toEqual({ ok: true });
+    // Endpoint switch refuses.
+    const moved = {
+      gw: { endpoint: 'http://127.0.0.1:9999', wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+    } as never;
+    expect(checkResumedConnectionBinding(frozen, moved, auth).ok).toBe(false);
+    // Credential switch refuses.
+    const rekeyed = {
+      'gw-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'cred-2' } },
+    } as never;
+    expect(checkResumedConnectionBinding(frozen, connections, rekeyed).ok).toBe(false);
+    // Dropped connection refuses.
+    expect(checkResumedConnectionBinding(frozen, {} as never, auth).ok).toBe(false);
+    // A pre-binding checkpoint (connection but no binding) refuses fail-closed.
+    expect(checkResumedConnectionBinding({ ...frozen, connection_binding: undefined }, connections, auth).ok).toBe(false);
+    // Non-gateway participants carry neither field.
+    const plain = projectFrozenParticipant('a', { transport: 'mock' } as never);
+    expect(plain.connection).toBeUndefined();
+    expect(plain.connection_binding).toBeUndefined();
   });
 });
 

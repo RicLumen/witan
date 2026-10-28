@@ -8,6 +8,7 @@ import type { ParticipantConfig } from '../config/types.js';
 import { type EffortDiagnostic } from '../models/catalog.js';
 import type { AIProvider, ProviderStatus } from './types.js';
 import { type EvidenceCapability } from '../admission/evidence.js';
+import type { GatewayContext } from '../gateway/context.js';
 /** Own resources across every exit. A nonthrowing cleanup reporter preserves the run's outcome. */
 export declare function withProviderScope<T>(fn: () => Promise<T>, onDisposeError?: (error: AggregateError) => void): Promise<T>;
 export declare function getEffortDiagnostic(provider: AIProvider): EffortDiagnostic | undefined;
@@ -20,7 +21,7 @@ export declare function getEffortDiagnostic(provider: AIProvider): EffortDiagnos
  * effective value is bound immutably at construction; transports
  * without an encoding channel yet simply carry the diagnostic.
  */
-export declare function createProvider(id: string, cfg: ParticipantConfig, requestedEffort?: string): AIProvider;
+export declare function createProvider(id: string, cfg: ParticipantConfig, requestedEffort?: string, gatewayCtx?: GatewayContext): AIProvider;
 export interface ResolvedParticipant {
     id: string;
     provider: AIProvider;
