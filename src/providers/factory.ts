@@ -109,6 +109,7 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
         model: cfg.model ?? '',
         baseURL: cfg.base_url,
         effectiveReasoningEffort: effective,
+        receiptSource: cfg.receipt_source,
       });
       break;
     case 'mock':
@@ -190,6 +191,7 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
         client,
         incomingPath: chatRoute.incoming.path,
         effectiveReasoningEffort: effective,
+        receiptSource: cfg.receipt_source ?? 'gateway',
         checkConnection,
       });
       break;

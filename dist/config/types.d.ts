@@ -6,6 +6,7 @@
  * user's subscriptions; it is not a product constraint.
  */
 import type { ConsensusV2Config } from '../consensus/types.js';
+import type { ReceiptSource } from '../providers/types.js';
 /** How a participant's usage is billed (S0 §Quota). */
 export type QuotaBillingType = 'api' | 'subscription';
 /** Verification state of a declared subscription pool identity. */
@@ -53,6 +54,18 @@ export interface ParticipantConfig {
     api_key?: string;
     /** Gateway transport only: name of a connection in config.connections. */
     connection?: string;
+    /**
+     * Explicit receipt source declaration. An explicit value always wins
+     * over provider inference (openai-compatible: custom baseURL → 'unknown',
+     * default endpoint → 'direct'). Use 'gateway' for entries whose traffic
+     * is routed through a gateway — e.g. a magpie endpoint — where the
+     * transport alone does not prove gateway routing. The gateway transport
+     * defaults to 'gateway' without any declaration. Note the preset
+     * mechanism deliberately does not stamp this: preset origin is not
+     * persisted, so a magpie-instantiated entry needs this field set by
+     * hand for gateway ledger attribution.
+     */
+    receipt_source?: ReceiptSource;
     /** Quota hints for scheduling, e.g. free tiers. */
     quota?: SubscriptionQuota;
     /** Shared account quota ledger key. Give aliases of one account the same group. */

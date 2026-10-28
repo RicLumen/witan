@@ -235,6 +235,9 @@ export function validateConfig(config) {
         if (p.free_tier !== undefined && typeof p.free_tier !== 'boolean') {
             throw new Error(`Participant "${id}": free_tier must be a boolean`);
         }
+        if (p.receipt_source !== undefined && p.receipt_source !== 'direct' && p.receipt_source !== 'gateway' && p.receipt_source !== 'unknown') {
+            throw new Error(`Participant "${id}": receipt_source must be 'direct', 'gateway' or 'unknown', got ${String(p.receipt_source)}`);
+        }
         if (p.quota_group !== undefined && !p.quota_group.trim())
             throw new Error(`Participant "${id}": quota_group must be non-empty`);
         if (p.restricted_read !== undefined) {
