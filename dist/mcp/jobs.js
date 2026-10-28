@@ -30,6 +30,26 @@ const MAX_BUDGET_MS = 60 * 60 * 1000; // setTimeout ceiling is ~24.8d; 1h is our
 const MAX_RUNNING_JOBS = 10;
 const MAX_FINISHED_JOBS = 100;
 const TERMINAL = new Set(['completed', 'partial', 'blocked', 'failed']);
+/**
+ * S4: derive the pool-ledger key list for a run from one participant
+ * roster — `group:<name>` for grouped participants, `participant:<id>`
+ * otherwise, deduped, in roster order. The CLI Quota pools section
+ * enumerates the same way. Callers pass the PREPARATION-time roster
+ * (config participants for a fresh run, checkpoint frozen roster for
+ * a resume); the list is frozen then, never re-derived at settlement.
+ */
+function poolLedgerKeys(participants) {
+    const seen = new Set();
+    const keys = [];
+    for (const { id, quota_group } of participants) {
+        const key = quota_group !== undefined ? `group:${quota_group}` : `participant:${id}`;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        keys.push(key);
+    }
+    return keys;
+}
 export class JobManager {
     getConfig;
     jobs = new Map();
@@ -57,6 +77,17 @@ export class JobManager {
      * the job's scheduler, dropped in the same finally.
      */
     schedulers = new Map();
+    /**
+     * S4 fix (astra round 1 P1/P2): per-job pool-ledger keys frozen at
+     * preparation time — from config participants for a fresh run, from
+     * the checkpoint frozen roster for a resume. Settlement reads ONLY
+     * this list: it must never re-read the config, because a config
+     * deleted or rewritten mid-run would either throw inside the
+     * terminal finally (overwriting the real result with failed) or
+     * enumerate keys the run never used. Registered with the job's
+     * preparation, dropped in the same finally (after settleJob).
+     */
+    settlePoolKeys = new Map();
     jobStore;
     checkpointStore;
     health;
@@ -390,21 +421,18 @@ export class JobManager {
      * promise settles, the terminal snapshot is already durable.
      */
     /**
-     * Enumerate the shared ledger's pool observations exactly like the
-     * CLI Quota pools section: one key per participant (`group:<name>`
-     * for grouped participants, `participant:<id>` otherwise), deduped,
-     * skipping keys with no observation. Called only at terminal
-     * settlement (see settleJob).
+     * Project the shared ledger's pool observations for the
+     * preparation-frozen key list (see poolLedgerKeys): one observation
+     * per key, skipping keys with no observation. Called only at
+     * terminal settlement (see settleJob).
      */
-    captureQuotaPools() {
-        const config = this.getConfig();
-        const seen = new Set();
+    captureQuotaPools(keys) {
+        // Takes ONLY the preparation-frozen key list: no config read here,
+        // so a mid-run config change or loss cannot drift or throw the
+        // capture (astra round 1 P1/P2). poolObservation is a pure Map
+        // read, so capture itself cannot fail the terminal settlement.
         const pools = {};
-        for (const [id, participant] of Object.entries(config.participants)) {
-            const key = participant.quota_group !== undefined ? `group:${participant.quota_group}` : `participant:${id}`;
-            if (seen.has(key))
-                continue;
-            seen.add(key);
+        for (const key of keys) {
             const obs = this.ledger.poolObservation(key);
             if (obs !== undefined)
                 pools[key] = obs;
@@ -434,10 +462,15 @@ export class JobManager {
             // S4 MCP projection: capture pool observations BEFORE the
             // terminal record persists — after settlement the group mapping
             // is gone from the job record and the checkpoint is cleared, so
-            // this is the only moment the projection can be built. Set-once:
-            // a late second settle must not re-read the shared ledger (its
-            // pools may since reflect another job's observations).
-            job.quota_pools ??= this.captureQuotaPools();
+            // this is the only moment the projection can be built. The key
+            // list is the preparation-frozen one (never a settle-time config
+            // re-read — see settlePoolKeys). Set-once: a late second settle
+            // must not re-read the shared ledger (its pools may since reflect
+            // another job's observations). No frozen keys (job failed before
+            // preparation) means no capture: absent, never fabricated.
+            const frozenKeys = this.settlePoolKeys.get(job.id);
+            if (frozenKeys !== undefined)
+                job.quota_pools ??= this.captureQuotaPools(frozenKeys);
             if (this.persistFinishedConfirmed() && this.checkpointStore) {
                 try {
                     this.checkpointStore.delete(job.id);
@@ -466,6 +499,11 @@ export class JobManager {
                 .map(([id, participant]) => [id, participant.quota_group]));
             const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups });
             this.schedulers.set(job.id, scheduler);
+            // S4 fix (astra round 1 P1/P2): freeze the capture key list now,
+            // from the same preparation-time config the engine uses — never
+            // re-derived at settlement.
+            this.settlePoolKeys.set(job.id, poolLedgerKeys(Object.entries(config.participants)
+                .map(([id, participant]) => ({ id, quota_group: participant.quota_group }))));
             const topic = buildTopic(args);
             // Item 4 slice 3: the holder exposes this run's in-flight pending
             // so shutdown() can flush it (pause semantics). Registered before
@@ -571,6 +609,7 @@ export class JobManager {
             this.pendingHolders.delete(job.id);
             this.schedulers.delete(job.id);
             this.settleJob(job);
+            this.settlePoolKeys.delete(job.id);
         }
     }
     /**
@@ -702,6 +741,15 @@ export class JobManager {
             // current mapping is safe even if config drifted.
             const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups, initialCallsMade: cp.calls_made });
             this.schedulers.set(job.id, scheduler);
+            // S4 fix (astra round 1 P1/P2): freeze the capture key list from
+            // the checkpoint frozen roster — the resumed engine attributes
+            // calls by frozen quota_group (cfgOf reads frozenById), so the
+            // current config's mapping must not leak into the capture. Read
+            // directly (no fallback): a roster-less checkpoint fails here as
+            // a preparation failure with the checkpoint kept, never as a
+            // terminal job with fabricated-empty pools.
+            this.settlePoolKeys.set(job.id, poolLedgerKeys(cp.frozen_roster.participants
+                .map((p) => ({ id: p.id, quota_group: p.quota_group }))));
             const checkpointStore = this.checkpointStore;
             const onCheckpoint = checkpointStore ? (ncp) => {
                 if (this.writesDisabled)
@@ -809,6 +857,7 @@ export class JobManager {
             this.pendingHolders.delete(job.id);
             this.schedulers.delete(job.id);
             this.settleJob(job);
+            this.settlePoolKeys.delete(job.id);
         }
     }
 }

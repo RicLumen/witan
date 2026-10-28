@@ -66,14 +66,18 @@ export interface Job {
      * the pool observation at terminal settlement, enumerated exactly
      * like the CLI Quota pools section. Captured in settleJob before
      * the terminal record persists, so it survives checkpoint clearing
-     * and restart (the store round-trips the whole Job). Semantics:
-     * the pool state as known at settlement from the SHARED ledger — a
-     * concurrent job's newer observation for the same pool may already
-     * be reflected, and a key with no observation is omitted (same as
-     * the CLI section skipping it). A settled job with nothing observed
-     * captures {} (captured-but-empty); absent = not recorded (job
-     * still running, or a record predating this field) — never
-     * back-filled or fabricated.
+     * and restart (the store round-trips the whole Job). The KEY LIST
+     * is frozen at preparation time (fresh run: config participants;
+     * resume: checkpoint frozen roster) — settlement never re-reads
+     * config, so a mid-run config change or loss cannot drift or break
+     * the capture. Semantics: the pool state as known at settlement
+     * from the SHARED ledger — a concurrent job's newer observation for
+     * the same pool may already be reflected, and a key with no
+     * observation is omitted (same as the CLI section skipping it). A
+     * settled job with nothing observed captures {} (captured-but-
+     * empty); absent = not recorded (job still running, a record
+     * predating this field, or a job that failed before preparation
+     * froze any keys) — never back-filled or fabricated.
      */
     quota_pools?: Record<string, PoolObservation>;
 }
@@ -117,6 +121,17 @@ export declare class JobManager {
      * the job's scheduler, dropped in the same finally.
      */
     private readonly schedulers;
+    /**
+     * S4 fix (astra round 1 P1/P2): per-job pool-ledger keys frozen at
+     * preparation time — from config participants for a fresh run, from
+     * the checkpoint frozen roster for a resume. Settlement reads ONLY
+     * this list: it must never re-read the config, because a config
+     * deleted or rewritten mid-run would either throw inside the
+     * terminal finally (overwriting the real result with failed) or
+     * enumerate keys the run never used. Registered with the job's
+     * preparation, dropped in the same finally (after settleJob).
+     */
+    private readonly settlePoolKeys;
     private readonly jobStore?;
     private readonly checkpointStore?;
     private readonly health?;
@@ -183,11 +198,10 @@ export declare class JobManager {
      * promise settles, the terminal snapshot is already durable.
      */
     /**
-     * Enumerate the shared ledger's pool observations exactly like the
-     * CLI Quota pools section: one key per participant (`group:<name>`
-     * for grouped participants, `participant:<id>` otherwise), deduped,
-     * skipping keys with no observation. Called only at terminal
-     * settlement (see settleJob).
+     * Project the shared ledger's pool observations for the
+     * preparation-frozen key list (see poolLedgerKeys): one observation
+     * per key, skipping keys with no observation. Called only at
+     * terminal settlement (see settleJob).
      */
     private captureQuotaPools;
     private settleJob;
