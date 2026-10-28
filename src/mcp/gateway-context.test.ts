@@ -294,14 +294,25 @@ it('regression (astra round 1 P2): one JobManager reuses a single gateway manage
     try {
       const job1 = manager.start({ question: 'q1', effort: 'quick' });
       await until(() => !['running', 'timeout'].includes(job1.status), 30000);
-      const backdoor = manager as unknown as { gatewaySharedCache: Map<string, { manager: object }> };
+      expect(['completed', 'partial', 'blocked']).toContain(job1.status);
+      const backdoor = manager as unknown as { gatewaySharedCache: Map<string, { store: object; manager: object }> };
       expect(backdoor.gatewaySharedCache.size).toBe(1);
+      // Save store AND manager separately (astra round-2 P3): comparing
+      // the cache entry object itself is tautological — the map holds
+      // the same object by construction.
       const [shared] = [...backdoor.gatewaySharedCache.values()];
+      const hitsAfterJob1 = hits.length;
+      expect(hitsAfterJob1).toBeGreaterThan(0);
       const job2 = manager.start({ question: 'q2', effort: 'quick' });
       await until(() => !['running', 'timeout'].includes(job2.status), 30000);
+      // The second job must itself settle AND reach the upstream: a
+      // bare cumulative hits assertion could be satisfied by job1 alone.
+      expect(['completed', 'partial', 'blocked']).toContain(job2.status);
+      expect(hits.length).toBeGreaterThan(hitsAfterJob1);
       expect(backdoor.gatewaySharedCache.size).toBe(1);
-      expect([...backdoor.gatewaySharedCache.values()][0]).toBe(shared);
-      expect(hits.length).toBeGreaterThan(0);
+      const [shared2] = [...backdoor.gatewaySharedCache.values()];
+      expect(shared2.store).toBe(shared.store);
+      expect(shared2.manager).toBe(shared.manager);
     } finally {
       await manager.shutdown();
     }
