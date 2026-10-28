@@ -94,8 +94,10 @@ export interface ParticipantConfig {
   system_prompt?: string;
   /**
    * Restricted-read sandbox config (spec docs/protocols/cli-zero-tool-proof.md §5).
-   * Only the claude-code transport reads this field; on any other transport
-   * it is ignored with a load-time warning. The proxy URL carries no secret
+   * Only the claude-code transport reads this field; on codex-cli it is a
+   * load-time error (no verified read-confinement recipe exists; see
+   * docs/verification/codex-cli-restricted-read-probes.md), and on API
+   * transports it is ignored with a load-time warning. The proxy URL carries no secret
    * (host-side localhost proxy), so no ${ENV_VAR} substitution is applied.
    * Note: configuring this field does NOT admit the participant for
    * deliberation — admission still requires verified evidence (see
