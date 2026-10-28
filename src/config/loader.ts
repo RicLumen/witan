@@ -245,9 +245,9 @@ export function validateConfig(config: WitanConfig): void {
         }
       }
       // Only claude-code reads this field. A CLI transport with local file
-      // access (codex-cli) must fail closed: S7 probes proved codex-cli
-      // has no flag recipe that confines reads (read-only fences writes,
-      // not reads; see docs/verification/codex-cli-restricted-read-probes.md),
+      // access (codex-cli) must fail closed: S7 probes found no verified
+      // read-confinement recipe for it (the tested read-only recipe fences
+      // writes, not reads; see docs/verification/codex-cli-restricted-read-probes.md),
       // so warn-and-ignore would run an explicitly confinement-requesting
       // participant unconfined. API transports have no local process, so
       // the field is vacuous there and a warning suffices.

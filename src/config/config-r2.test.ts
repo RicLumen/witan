@@ -47,15 +47,32 @@ describe('S7 codex-cli restricted_read fails closed', () => {
   });
 
   it('still admits claude-code + restricted_read', async () => {
+    // Boundary: this proves loader validation does not mis-reject claude-code.
+    // It uses a MockProvider, so it is NOT evidence for real claude-code
+    // restricted-read admission (that evidence lives in the C4 probes).
     const createProvider = vi.fn(() => new MockProvider('a'));
     await deliberate('q', { ...config(), participants: { a: { transport: 'claude-code', restricted_read: rr } } } as WitanConfig, { createProvider });
     expect(createProvider).toHaveBeenCalled();
   });
 
-  it('still warns-and-ignores restricted_read on API transports', async () => {
-    const createProvider = vi.fn(() => new MockProvider('a'));
-    await deliberate('q', { ...config(), participants: { a: { transport: 'openai-compatible', base_url: 'http://127.0.0.1:9', restricted_read: rr } } } as WitanConfig, { createProvider });
-    expect(createProvider).toHaveBeenCalled();
+  it.each([
+    { transport: 'openai-compatible', extra: { base_url: 'http://127.0.0.1:9' } },
+    { transport: 'gemini-api', extra: {} },
+    { transport: 'gateway', extra: {} },
+  ])('still warns-and-ignores restricted_read on $transport', async ({ transport, extra }) => {
+    // Boundary: this proves validation passes AND the warn-and-ignore
+    // branch runs (the warning text is asserted, not just provider
+    // construction). Factory ignore for these transports is structural:
+    // the factory never reads restricted_read for them (grep-able).
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const createProvider = vi.fn(() => new MockProvider('a'));
+      await deliberate('q', { ...config(), participants: { a: { transport, ...extra, restricted_read: rr } } } as WitanConfig, { createProvider });
+      expect(createProvider).toHaveBeenCalled();
+      expect(err).toHaveBeenCalledWith(expect.stringContaining('restricted_read only takes effect for the claude-code transport'));
+    } finally {
+      err.mockRestore();
+    }
   });
 });
 
