@@ -287,9 +287,18 @@ export class CredentialStore {
                 const snapshot = JSON.parse(JSON.stringify(tx.record));
                 const run = commitQueue.then(async () => {
                     const frozen = validateCredentialRecord(snapshot);
+                    // Normalize the store-owned revision BEFORE the no-change
+                    // check (round-7 fix): the call-time snapshot carries the
+                    // revision from call time, so after an earlier commit in
+                    // the same transaction a queued snapshot of IDENTICAL
+                    // content still differs from lastCommitted by revision
+                    // alone — and would force a phantom write (same content
+                    // written twice, revision 2 then 3). The revision is not
+                    // caller content; it is assigned here, after the check.
                     // No-change check BEFORE the revision bump: the bump itself
                     // would make every commit look changed and force a spurious
                     // write of unchanged content (round-6 follow-up).
+                    frozen.revision = committedRevision;
                     if (JSON.stringify(frozen) === lastCommitted)
                         return;
                     // Fast path: a known-lost lock refuses without an IPC round

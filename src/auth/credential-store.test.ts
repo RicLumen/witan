@@ -318,6 +318,44 @@ describe('S3 credential store', () => {
     }
   });
 
+  it('same-content queued commits write only once', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      // The reviewer's round-7 probe: the second commit's call-time
+      // snapshot carries the pre-first-commit revision, so without
+      // revision normalization it looks changed and writes 'a' a
+      // second time (revision 3). Identical content must not rewrite.
+      await store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'a';
+        const p1 = tx.commit();
+        const p2 = tx.commit(); // no mutation between the two calls
+        await Promise.all([p1, p2]);
+      });
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'a' });
+      expect(store.load(ref)?.revision).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('an unawaited commit followed by return does not double-write', async () => {
+    const dir = tmpRoot();
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      await store.withExclusive(ref, async (tx) => {
+        (tx.record.value as { apiKey: string }).apiKey = 'a';
+        tx.commit(); // deliberately not awaited; the op returns now
+      });
+      expect(store.load(ref)?.value).toMatchObject({ apiKey: 'a' });
+      expect(store.load(ref)?.revision).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('three queued commits keep the middle snapshot', async () => {
     const dir = tmpRoot();
     try {
