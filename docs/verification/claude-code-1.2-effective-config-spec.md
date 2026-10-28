@@ -3,7 +3,7 @@
 > 对应规范：`docs/protocols/cli-zero-tool-proof.md`（受限读政策，机制门 1.2）。
 > 对应核查报告：`docs/verification/claude-code-restricted-read-combination-1.md`
 > （§2、§6、§9，下称 combination-1）。
-> 状态：spec（探针执行与核查报告另起 PR，不与本 spec 混在同一提交）。
+> 状态：spec（写于探针执行之前；核查报告与本 spec 同 PR 提交——原“另起 PR”要求改为同 PR 打包，顺序保证不变）。
 
 ## 1. 目标
 
@@ -67,8 +67,8 @@ combination-1 已证明（§8）：`--settings` 传入的
   配置解析结论，但哨兵文件内容必须与沙箱内一致）。
 - 后端 = 本地协议 stub（讲 Anthropic SSE，忽略认证头，只 serves 假数据），
   与 combination-1 §9 同款链路；stub 的 tool_use 为合成输入，明确标记来源。
-- 每次诊断运行前断言：`/etc/claude-code/` 不存在（本 VM 无 managed
-  settings；若存在，managed 设置成为最高优先级输入，必须先记录再探针）。
+- 探针批次启动时断言 `/etc/claude-code/` 不存在（本 VM 无 managed
+  settings），并以各日志的 managed 缺失行佐证；未做每次运行前的逐次断言，报告不得称完全按逐次断言执行（若存在，managed 设置成为最高优先级输入，必须先记录再探针）。
 - 二进制 = 仓库 `buildRestrictedArgs` 绑定的同一 claude 二进制
   （`~/workspace/bin/claude`，2.1.310），版本号 + 文件身份一并记录。
 
@@ -148,7 +148,7 @@ combination-1 已证明（§8）：`--settings` 传入的
    且 S1 阳性对照失效根因已定位（H1／H2／H3 之一有日志证据）。
 3. P3 通过：最终 MCP 配置为空有日志证据，且与工具未分发区分陈述。
 4. P4：覆盖规则文档依据与日志观测逐项对应，无未记录的冲突。
-5. 核查报告（另起 PR）完整记录：被核查配置、二进制身份、探针脚本路径、
+5. 核查报告（与本 spec 同 PR 提交）完整记录：被核查配置、二进制身份、探针脚本路径、
    原始日志摘要、每项探针的阳性对照、未覆盖项（若有）与措辞边界。
    任何一项不满足，1.2 保持部分证据，报告结论不得写“通过”。
 
