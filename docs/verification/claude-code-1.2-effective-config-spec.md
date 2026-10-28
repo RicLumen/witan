@@ -67,8 +67,7 @@ combination-1 已证明（§8）：`--settings` 传入的
   配置解析结论，但哨兵文件内容必须与沙箱内一致）。
 - 后端 = 本地协议 stub（讲 Anthropic SSE，忽略认证头，只 serves 假数据），
   与 combination-1 §9 同款链路；stub 的 tool_use 为合成输入，明确标记来源。
-- 探针批次启动时断言 `/etc/claude-code/` 不存在（本 VM 无 managed
-  settings），并以各日志的 managed 缺失行佐证；未做每次运行前的逐次断言，报告不得称完全按逐次断言执行（若存在，managed 设置成为最高优先级输入，必须先记录再探针）。
+- 主探针批次启动时检查并记录目录不存在（`exists=false`），各运行日志提供 managed 文件缺失佐证；未执行自动失败断言或逐次断言。若目录存在，managed 设置成为最高优先级输入，探针须先记录再执行。
 - 二进制 = 仓库 `buildRestrictedArgs` 绑定的同一 claude 二进制
   （`~/workspace/bin/claude`，2.1.310），版本号 + 文件身份一并记录。
 

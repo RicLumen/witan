@@ -188,7 +188,7 @@ H1 论据（P2a 合并行已证伪通用版 H1）。
 | --- | --- | --- | --- |
 | flag 高于 project | 官方优先级 ✓ | P2c 行为：flag true 胜出（设置拒绝）✓ | 日志无胜出方逐字记录（P1 通道缺失所致），胜出方依据为行为＋文档 |
 | deny 高于 allow | 官方求值顺序 ✓ | P2a 日志：deny 自各层合并 ✓；补充探针 1：deny 拒绝实际生效 ✓ | 未跑 deny-vs-allow 同目标正面对照（压倒关系仅文档＋合并证据，未做行为对撞） |
-| managed 缺席 | 官方：managed 为最高层；本 VM 无 | `/etc/claude-code/` 不存在断言＋各日志 managed 缺失行＋`MDM settings load completed in 0ms`（个别日志为 1ms） ✓ | 无（managed 缺席本身即是本环境的事实，非待证项） |
+| managed 缺席 | 官方：managed 为最高层；本 VM 无 | `/etc/claude-code/` 不存在检查记录（批次启动时 `exists=false`）＋各日志 managed 缺失行＋`MDM settings load completed in 0ms`（个别日志为 1ms） ✓ | 无（managed 缺席本身即是本环境的事实，非待证项） |
 
 **无官方文档与实测日志的冲突。** 文档称列表合并、deny 随到随用，与 P2a
 合并行一致；文档称 project allow 需信任步骤（-p 下不出现信任对话），
@@ -220,4 +220,4 @@ H1 论据（P2a 合并行已证伪通用版 H1）。
   在找到之前，1.2 保持部分证据，不得以交互式 `/permissions` 的输出冒充
   `-p` 运行的证据。
 - 1.3（服务端会话语义）另起 spec，不在本 PR 解决。
-- 本报告与 spec 同 PR 提交（流程变更说明：spec 原文要求核查报告另起 PR；因 spec 写于探针执行之前、探针按 spec 执行，顺序保证已满足，改为同 PR 打包，spec 措辞已同步修正。补充探针修正过程全文记入证据与本报告 §3）。
+- 本报告与 spec 同 PR 提交（流程变更说明：spec 原文要求核查报告另起 PR；因 spec 写于探针执行之前、探针按 spec 执行（除已披露的执行偏差：managed 检查为批次启动时检查记录，未做逐次断言），顺序保证已满足，改为同 PR 打包，spec 措辞已同步修正。补充探针修正过程全文记入证据与本报告 §3）。
