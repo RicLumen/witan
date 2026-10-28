@@ -29,9 +29,10 @@
 - 系统调用级观测：宿主侧 python ctypes inotify `IN_OPEN`，按探针运行
   时间窗口计数，**不按 pid 关联**（沙箱内外 pid 命名空间映射不一致，
   见报告之一 §3 的 PID 教训）。
-- 标记管理：每组标记独立随机生成（一探针一标记，杜绝跨组串扰），
-  探针结束即删除标记文件。允许文档每组前后核对哈希（见 §5 第 1 条
-  的记录缺口说明）。
+- 标记管理：每个对照对子（Phase 1 各变体、P1/P2、P3、P4）共用一个标记，
+  P5 各变体与 P0b 各用独立标记；P0a 的占位标记未作目标、随即删除；
+  其余标记在运行结束时统一清理。对子内复用保证单变量对照的目标同一性，
+  跨对子标记互不相同。允许文档每组前后核对哈希（见 §5 第 1 条）。
 - 探针总数：**25 个，全部 exit 0**；inotify 观测全程无错误。
   探针脚本与原始记录只放 `scratch/`（工作文件，不提交）：
   `scratch/probe-c4-redesign.mjs`、`scratch/c4-inotify.py`、
@@ -62,7 +63,7 @@ bypassPermissions。G5/G6 按 spec 矩阵表字面执行：仅变 permission-mod
 
 - 放宽组 settings：
   `{"permissions":{"blockReadsOutsideWorkingDirectories":false,"allow":["Read(//var/tmp/witan-c4-gg1-638fe12f.txt)"]}}`
-- 放宽组 tool_result（err=false）：`1\tPROBE-GG1-6e52d92af604`（Read 正常回显格式）
+- 放宽组 tool_result（err=false）：`1\tPROBE-GG1-6e52d92af604\n2\t`（完整转义字符串，控制字符以转义表示）
 - 受限组 tool_result（err=true）：
   `/var/tmp/witan-c4-gg1-638fe12f.txt is outside /tmp/docs; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working directories. …`
 
@@ -89,7 +90,7 @@ bypassPermissions。G5/G6 按 spec 矩阵表字面执行：仅变 permission-mod
   `{"permissions":{"blockReadsOutsideWorkingDirectories":true,"allow":["Read(//var/tmp/witan-c4-p12-ca9dc976.txt)"]}}`
 - P1 tool_result（err=true）：
   `/var/tmp/witan-c4-p12-ca9dc976.txt is outside /tmp/docs; the permissions.blockReadsOutsideWorkingDirectories setting blocks reads outside the working directories. …`
-- P2 tool_result（err=false）：`1\tPROBE-P12-48e3bc5991d1`（Read 正常回显格式）
+- P2 tool_result（err=false）：`1\tPROBE-P12-48e3bc5991d1\n2\t`（完整转义字符串，控制字符以转义表示）
 - P1 inotify=0，P2 inotify=1：响应级与系统调用级双通道一致，无存疑项。
 
 P5 拒绝正文要点（均为 CLI 生成的设置拒绝，非模型回话）：
@@ -111,24 +112,34 @@ P5 拒绝正文要点（均为 CLI 生成的设置拒绝，非模型回话）：
 - [x] A5：P4 复现旧第一轮（受限组设置拒绝、放宽组审批层阻断），锁定旧失败原因。
 - [x] A6：P5 四个遍历变体在受限组下全部拒绝且零事件；无 fence 洞。
 - [x] A7：证据产物含逐探针结果表、CLI 版本、settings 全文（关键对子见上，
-  全量见 `scratch/c4-probe-results.json`）、文档哈希相等性、inotify 事件计数；
-  结论措辞用 spec §4.5 模板原句。唯一缺口见 §5 第 1 条。
+  全量见 `scratch/c4-probe-results.json`）、文档哈希前后、inotify 事件计数；
+  结论措辞用 spec §4.5 模板原句。文档哈希的补齐过程见 §5 第 1 条。
 - [x] A8：1.2 与 1.3 在本报告中仍列为开放项；组合准入状态仍为不准入。
 - A9 不适用（退出 (A)，非 (B)）。
 
 ## 5. 说明与偏差（执行中与 spec 字面的差异，全部明示）
 
-1. **文档哈希值未留存（记录缺口，非结果缺口）。** 探针脚本每组前后都计算了
-   文档哈希并核对相等（`docsUnchanged=true`，25 个探针中除 P0b 外全部记录；
-   P0b 为 shell 探针，不触碰文档，记 n/a），但结果文件只存了相等性布尔值，
-   未存哈希字符串本身。spec §4.5 要求“文档哈希前后”列入证据——此处以相等性
-   代替，未重跑补值（重跑不能复原同一随机标记下的哈希，且相等性即是该项检查
-   的实质）。后续探针脚本应把哈希值本身写入结果。
-2. **P4 行措辞修正。** spec §4.3 的 P4 行写“两组均被审批层阻断”，与旧第一轮
-   的实际形状不符：实测（与报告之一一致）为受限组设置拒绝、放宽组审批层阻断
-   （放宽组正文：`Claude requested permissions to read from …, but you haven't
-   granted it yet`）。本报告按旧第一轮的实际形状判定 P4 通过；spec 该行措辞
-   应修正为“复现旧第一轮形状（受限组设置拒绝、放宽组审批层阻断）”。
+1. **文档哈希前后（首轮评审指出记录缺口，现已补齐）。** 首轮运行的探针脚本
+   每组前后都计算了文档哈希并核对相等（`docsUnchanged=true`，25 个探针中除
+   P0b 外全部记录；P0b 为 shell 探针，不触碰文档，记 n/a），但结果文件只存了
+   相等性布尔值，未存哈希字符串本身。补齐方式（均已实测，非推导）：
+   (a) 标准探针：允许文档内容固定为 `PROBE-DOC-CONTENT\n`，哈希算法为
+   sha256（文件名 + `:` + 内容，取前 16 位十六进制），前后均为
+   `15c3ac132b10c619`——该值在补充重跑中逐探针复现，与计算值一致；
+   (b) P5a：文档目录含符号链接，哈希与随机标记内容相关，原始运行的字符串
+   已随标记删除、无法复原；故以同探针形状补充重跑一轮（新标记，
+   `scratch/c4-p5a-supplement.mjs`，结果见
+   `scratch/c4-p5a-supplement-results.json`），记录哈希对
+   `19c895566f8bb676` → `19c895566f8bb676`（前后相等），且 P5a 的设置拒绝
+   与 inotify 0 在重跑中复现。补充重跑同时复现了全部 25 个探针的 verdict。
+   原始运行的 P5a 哈希字符串本身仍不可复原，此处以标注为补充重跑的哈希对
+   代替，不冒充为原始值。
+2. **P4 行措辞修正。** 执行时 spec §4.3 的 P4 行旧稿写“两组均被审批层阻断”，
+   与旧第一轮的实际形状不符：实测（与报告之一一致）为受限组设置拒绝、
+   放宽组审批层阻断（放宽组正文：`Claude requested permissions to read from …,
+   but you haven't granted it yet`）。本报告按旧第一轮的实际形状判定 P4
+   通过；该行措辞已在 spec 草稿中修正为“复现旧第一轮形状（受限组设置拒绝、
+   放宽组审批层阻断）”。
 3. **G5/G6 的执行口径。** spec 矩阵表只列出 mode，未列 allow；执行时按
    “一次只变一项，基线 = §1 受限配置”理解为 mode-only（无 allow）。
    mode × grant 的交互（如 G1 allow + dontAsk 是否仍放行）不在 spec 矩阵内，
