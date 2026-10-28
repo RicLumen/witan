@@ -23,7 +23,7 @@ import { collectV1Receipts } from '../deliberation/output.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
-import { gatewayCreateProvider } from '../gateway/create-provider.js';
+import { gatewayCreateProvider, type GatewaySharedState } from '../gateway/create-provider.js';
 import { killAllCliChildren } from '../providers/cli/base.js';
 import type { PersistenceHealth } from '../persistence/health.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
@@ -184,6 +184,13 @@ export class JobManager {
    * preparation, dropped in the same finally (after settleJob).
    */
   private readonly settlePoolKeys = new Map<string, string[]>();
+  /**
+   * S3 round-1 P2: host-level gateway credential state, shared across
+   * jobs in this process (keyed by auth dir). Per-run connections +
+   * auth are still rebound from each run's config inside
+   * gatewayCreateProvider; only the store + TokenManager are reused.
+   */
+  private readonly gatewaySharedCache = new Map<string, GatewaySharedState>();
   private readonly jobStore?: JobStore;
   private readonly checkpointStore?: CheckpointStore;
   private readonly health?: PersistenceHealth;
@@ -621,7 +628,7 @@ export class JobManager {
           // S3 follow-up: MCP jobs resolve gateway participants through
           // the same host-side context as the CLI paths (undefined for
           // connection-less configs, leaving the default factory alone).
-          createProvider: gatewayCreateProvider(config),
+          createProvider: gatewayCreateProvider(config, this.gatewaySharedCache),
           checkpointJobId: checkpointStore ? job.id : undefined,
           onCheckpoint: checkpointStore ? (cp) => {
             // Same P1-2 write-disable guard as the v1 sink below.
@@ -657,7 +664,7 @@ export class JobManager {
         onEffortDiagnostics,
         pendingHolder,
         // S3 follow-up: see the v2 call above.
-        createProvider: gatewayCreateProvider(config),
+        createProvider: gatewayCreateProvider(config, this.gatewaySharedCache),
         // Item 4 slice 1: boundary checkpoints (sync writes; a sink
         // failure fails the run per fail-stop discipline). Volatile
         // mode has no checkpoint store and never checkpoints.
@@ -871,6 +878,11 @@ export class JobManager {
       this.pendingHolders.set(job.id, pendingHolder);
       if (cp.protocol === 'v2') {
         const { deliberateV2 } = await import('../consensus/protocol.js');
+        // S3 round-1 P1: build the gateway context BEFORE engineStarted.
+        // A construction failure (e.g. an unusable auth dir) is a
+        // preparation failure — the checkpoint must be kept, not
+        // consumed as an engine failure.
+        const createProvider = gatewayCreateProvider(config, this.gatewaySharedCache);
         engineStarted = true;
         const v2 = await deliberateV2(cp.topic, config, {
           onEvent: push,
@@ -883,7 +895,7 @@ export class JobManager {
           // S3 follow-up: a resumed gateway job resolves through the
           // same host-side context (built from the CURRENT config, so
           // the frozen-binding checks still compare against it).
-          createProvider: gatewayCreateProvider(config),
+          createProvider,
         });
         throwIfAborted(signal);
         clearTimeout(budgetTimer);
@@ -898,6 +910,9 @@ export class JobManager {
 
       // v1 resume: frozen max_rounds from the checkpoint governs; the
       // current config's deliberation.max_rounds is NOT overridden.
+      // S3 round-1 P1: build the gateway context BEFORE engineStarted
+      // (see the v2 resume branch above).
+      const createProvider = gatewayCreateProvider(config, this.gatewaySharedCache);
       engineStarted = true;
       const result = await deliberate(cp.topic, config, {
         onEvent: push,
@@ -909,7 +924,7 @@ export class JobManager {
         onCheckpoint,
         pendingHolder,
         // S3 follow-up: see the v2 resume call above.
-        createProvider: gatewayCreateProvider(config),
+        createProvider,
       });
       throwIfAborted(signal);
       clearTimeout(budgetTimer);

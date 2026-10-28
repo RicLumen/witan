@@ -1,11 +1,14 @@
 /**
  * Gateway context construction (S3 production wiring, F5).
  *
- * One context per process, built from the loaded config: the
+ * One context per call, built from the loaded config: the
  * connections + auth declarations, a credential store rooted at
  * ~/.witan/auth (or WITAN_AUTH_DIR), and a token manager with the
  * codex refresher. Returns undefined when the config declares no
- * connections at all, so non-gateway configs are untouched.
+ * connections at all, so non-gateway configs are untouched. The MCP
+ * JobManager shares the store + manager across jobs (see
+ * gatewayCreateProvider's shared cache) while rebinding connections +
+ * auth per run; the CLI paths build a fresh pair per deliberate run.
  *
  * The MCP JobManager builds one per run via gatewayCreateProvider
  * (src/gateway/create-provider.ts), so a gateway participant in an

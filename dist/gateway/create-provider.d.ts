@@ -1,5 +1,23 @@
 import type { WitanConfig, ParticipantConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
+import type { CredentialStorePort } from '../auth/types.js';
+import type { TokenManager } from '../auth/token-manager.js';
+/**
+ * Host-level credential lifecycle state (S3 round-1 P2): the store +
+ * TokenManager pair. TokenManager state (in-flight refreshes, pending
+ * results, config-block windows, delivered versions) is keyed by
+ * credential, never by run — so one pair per auth dir can (and, in a
+ * long-lived host like the MCP server, must) serve every job. Separate
+ * managers would each hold their own pending result: a refresh that
+ * succeeds upstream but fails to persist would be visible to its own
+ * manager only, while another manager would judge the on-disk
+ * `refreshing` record as refresh-unknown and demand re-login,
+ * discarding a recoverable result.
+ */
+export interface GatewaySharedState {
+    store: CredentialStorePort;
+    manager: TokenManager;
+}
 /**
  * Native gateway production wiring (S3), shared by the CLI deliberate
  * paths and the MCP JobManager: when the config declares connections,
@@ -8,5 +26,17 @@ import type { AIProvider } from '../providers/types.js';
  * when no connections are declared — the default factory path is then
  * untouched, and building one has no side effects (no store is
  * created for a connection-less config).
+ *
+ * The closure forwards the loader-saved original reasoning_effort
+ * (resolveParticipants' third argument) to the factory: dropping it
+ * would make a load-time-stripped invalid value report as unset
+ * instead of requested in the effort diagnostics.
+ *
+ * When sharedCache is given (the MCP JobManager passes its own), the
+ * store + manager are reused per auth dir across jobs, while the
+ * connections + auth declarations are always rebound from the current
+ * run's config — a config change takes effect on the next run, but
+ * credential lifecycle state keeps its host-level lifetime. Without a
+ * cache (the CLI paths), each call builds a fresh pair, as before.
  */
-export declare function gatewayCreateProvider(config: WitanConfig): ((id: string, cfg: ParticipantConfig) => AIProvider) | undefined;
+export declare function gatewayCreateProvider(config: WitanConfig, sharedCache?: Map<string, GatewaySharedState>): ((id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider) | undefined;
