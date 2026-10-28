@@ -823,14 +823,21 @@ export class JobManager {
       const { validateConfig } = await import('../config/loader.js');
       throwIfAborted(signal);
       validateConfig(config);
-      const quotaGroups = Object.fromEntries(Object.entries(config.participants)
-        .filter(([, participant]) => participant.quota_group !== undefined)
-        .map(([id, participant]) => [id, participant.quota_group!]));
+      // S4 fix (astra round 2 P2): the scheduler's fallback table must
+      // ALSO come from the frozen roster. The engine's quotaOf already
+      // reads frozen quota_group, but the scheduler falls back to this
+      // table when the frozen group is undefined — passing the current
+      // mapping here would bill a frozen-ungrouped participant to a
+      // group the current config added after the checkpoint, while the
+      // capture (frozen keys) would miss those observations entirely.
+      // Frozen-ungrouped stays ungrouped: only frozen-grouped entries
+      // appear in the table.
+      const quotaGroups = Object.fromEntries(cp.frozen_roster.participants
+        .filter((participant) => participant.quota_group !== undefined)
+        .map((participant) => [participant.id, participant.quota_group!]));
       // Caller-supplied scheduler owns its seeding (slice 2): seed from
       // the checkpoint's calls_made so the call budget continues across
-      // resume instead of resetting. Frozen quota group attribution wins
-      // over quotaGroups inside the engine (quotaOf), so passing the
-      // current mapping is safe even if config drifted.
+      // resume instead of resetting.
       const scheduler = new QuotaScheduler(200, this.ledger, { signal, quotaGroups, initialCallsMade: cp.calls_made });
       this.schedulers.set(job.id, scheduler);
       // S4 fix (astra round 1 P1/P2): freeze the capture key list from
