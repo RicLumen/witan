@@ -15,6 +15,7 @@ import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus, ReceiptSource,
 } from '../types.js';
+import { assertCompleteGeneration } from './stop-reason.js';
 
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
@@ -50,7 +51,7 @@ export interface GatewayApiProviderOptions {
 interface ChatCompletionResponse {
   id?: string;
   model?: string;
-  choices?: Array<{ message?: { content?: string | null } }>;
+  choices?: Array<{ finish_reason?: string | null; message?: { content?: string | null } }>;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -112,7 +113,9 @@ export class GatewayApiProvider implements AIProvider {
     } catch {
       throw new Error('gateway upstream returned a non-JSON chat response');
     }
-    const text = parsed.choices?.[0]?.message?.content ?? '';
+    const choice = parsed.choices?.[0];
+    assertCompleteGeneration(this.transport, choice?.finish_reason);
+    const text = choice?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from gateway endpoint');
     const usage = parsed.usage;
     return {

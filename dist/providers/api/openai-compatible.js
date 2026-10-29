@@ -12,6 +12,7 @@
 import OpenAI from 'openai';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { assertCompleteGeneration } from './stop-reason.js';
 export class OpenAICompatibleProvider {
     name;
     transport = 'openai-compatible';
@@ -97,7 +98,11 @@ export class OpenAICompatibleProvider {
             }
             throw err;
         }
-        const text = result.choices[0]?.message?.content ?? '';
+        const choice = result.choices[0];
+        // length / content_filter (and max_tokens, the same limit under
+        // another name) are incomplete. The partial text is not an answer.
+        assertCompleteGeneration(this.transport, choice?.finish_reason);
+        const text = choice?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from OpenAI-compatible endpoint');
         // S0 §5 receipt: reportedModel is the response's model field as
