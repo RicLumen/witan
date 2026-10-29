@@ -7,7 +7,7 @@ import { deliberate } from '../deliberation/protocol.js';
 import { AuditLedger } from '../consensus/audit.js';
 import { CallBudget, TokenBudget, meteredCall, type CallClass, type MeteringCtx } from '../consensus/metering.js';
 import { ClaudeCodeProvider } from '../providers/cli/claude-code.js';
-import type { AIProvider, ChatMessage, ProviderStatus } from '../providers/types.js';
+import type { AIProvider, ProviderStatus } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 
 class FailingProvider implements AIProvider {

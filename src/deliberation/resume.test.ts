@@ -56,7 +56,7 @@ function scripted(texts: string, opts: { hangBobRound2?: boolean } = {}) {
       });
     } else if (id === 'carol') {
       mock = new MockProvider(id, {
-        replies: (i: number, messages) =>
+        replies: (_i: number, messages) =>
           messages[0].content.includes('核验状态') ? decideJson() : summaryJson(),
       });
     } else {
@@ -212,7 +212,6 @@ describe('v1 checkpoint resume', () => {
     const config = testConfig();
     config.deliberation = { max_rounds: 1 };
     const base = scripted('R1');
-    const created = base.created;
     const createProvider = ((id: string) => {
       const mock = base.createProvider!(id, {} as never) as MockProvider;
       if (id !== 'carol') return mock;
@@ -341,7 +340,7 @@ describe('v1 checkpoint resume', () => {
       }
       if (id === 'bob') return new MockProvider(id, { replies: ['bob-reply'], failOnCall: new Set([0]) });
       return new MockProvider(id, {
-        replies: (i: number, messages) =>
+        replies: (_i: number, messages) =>
           messages[0].content.includes('核验状态') ? decideJson() : summaryJson(),
       });
     }) as DeliberationOptions['createProvider'];

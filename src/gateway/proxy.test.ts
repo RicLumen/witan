@@ -33,7 +33,7 @@ const staticAuth = {
 
 describe('gateway HTTP entry', () => {
   it('forwards, rejects disallowed paths, and returns fixed error text upstream-down', async () => {
-    const target = createServer((req, res) => {
+    const target = createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     });
@@ -57,7 +57,7 @@ describe('gateway HTTP entry', () => {
 
   it('never sends the business request after the caller disconnects during auth', async () => {
     let hits = 0;
-    const target = createServer((req, res) => {
+    const target = createServer((_req, res) => {
       hits++;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{}');
@@ -95,26 +95,6 @@ describe('gateway HTTP entry', () => {
       expect(hits).toBe(0);
     } finally {
       releaseAuth();
-      await proxy.close();
-      await new Promise<void>((resolve, reject) => target.close((err) => (err ? reject(err) : resolve())));
-    }
-  });
-
-  it('still forwards normally when the caller stays connected', async () => {
-    // (covered by the first test; kept as a guard against over-eager aborts)
-    const target = createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    });
-    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
-    const address = target.address();
-    if (!address || typeof address === 'string') throw new Error('target failed to bind');
-    const table = compileRoutes(`http://127.0.0.1:${address.port}`, profile);
-    const proxy = await startGatewayProxy({ table, auth: staticAuth });
-    try {
-      const res = await fetch(`${proxy.url}/v1/chat`, { method: 'POST', body: '{}' });
-      expect(res.status).toBe(200);
-    } finally {
       await proxy.close();
       await new Promise<void>((resolve, reject) => target.close((err) => (err ? reject(err) : resolve())));
     }
