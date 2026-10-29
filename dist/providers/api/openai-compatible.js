@@ -99,32 +99,29 @@ export class OpenAICompatibleProvider {
             throw err;
         }
         const choice = result.choices[0];
+        const usage = result.usage;
+        // Built before the stop check so a truncated completion still
+        // carries reported usage. The partial text is not copied onto it.
+        const receipt = {
+            requestedModel: this.model,
+            reportedModel: typeof result.model === 'string' && result.model ? result.model : null,
+            usage: {
+                input: usage?.prompt_tokens,
+                output: usage?.completion_tokens,
+                cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+                reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+                basis: usage ? 'reported' : 'unknown',
+            },
+            responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
+            source: this.receiptSource ?? 'unknown',
+        };
         // length / content_filter (and max_tokens, the same limit under
         // another name) are incomplete. The partial text is not an answer.
-        assertCompleteGeneration(this.transport, choice?.finish_reason);
+        assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
         const text = choice?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from OpenAI-compatible endpoint');
-        // S0 §5 receipt: reportedModel is the response's model field as
-        // received (null when absent — never backfilled with the request
-        // name); usage fields stay undefined when the endpoint omits them.
-        const usage = result.usage;
-        return {
-            text,
-            receipt: {
-                requestedModel: this.model,
-                reportedModel: typeof result.model === 'string' && result.model ? result.model : null,
-                usage: {
-                    input: usage?.prompt_tokens,
-                    output: usage?.completion_tokens,
-                    cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
-                    reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
-                    basis: usage ? 'reported' : 'unknown',
-                },
-                responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
-                source: this.receiptSource ?? 'unknown',
-            },
-        };
+        return { text, receipt };
     }
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);

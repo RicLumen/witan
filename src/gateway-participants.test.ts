@@ -7,7 +7,7 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -273,6 +273,72 @@ describe('gateway auth degrades one participant', () => {
           resumeFrom: round1,
           checkpointJobId: 'job-1',
         })).rejects.toThrow(ResumeRefusedError);
+      });
+      expect(hits).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it('treats an unreadable credential file as no_auth and keeps resume refused', async () => {
+    const dir = tempDir();
+    const { hits, port, close } = await withUpstream(['should not be called']);
+    try {
+      const mockConfig: WitanConfig = {
+        version: 1,
+        participants: { alice: { transport: 'mock' } },
+        roles: { deliberators: ['alice'], decider: 'alice', summarizer: 'alice', verifier: 'alice' },
+        deliberation: { max_rounds: 1 },
+      };
+      const checkpoints: Checkpoint[] = [];
+      await deliberate('Q', mockConfig, {
+        createProvider: () => new MockProvider('alice', { replies: ['round', summaryJson(), verifyJson(), decideJson()] }),
+        checkpointJobId: 'job-1',
+        onCheckpoint: (cp) => checkpoints.push(JSON.parse(JSON.stringify(cp)) as Checkpoint),
+      });
+      const round1 = checkpoints.find((cp) => cp.phase === 'round:1')!;
+      const frozen = round1.frozen_roster.participants.find((p) => p.id === 'alice')!;
+      frozen.transport = 'gateway';
+      frozen.model = 'm';
+      frozen.connection = 'gw';
+      frozen.connection_binding = {
+        name: 'gw',
+        endpoint: `http://127.0.0.1:${port}`,
+        wireProtocol: 'chat',
+        routeProfile: 'openai-chat-v1',
+        scheme: 'bearer',
+        credentialId: 'bad',
+      };
+      const resumeConfig: WitanConfig = {
+        version: 1,
+        participants: { alice: { transport: 'gateway', connection: 'gw', model: 'm' } },
+        roles: mockConfig.roles,
+        deliberation: { max_rounds: 1 },
+        connections: {
+          gw: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+        },
+        auth: { 'gw-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'bad' } } },
+      };
+      await withAuthDir(dir, async () => {
+        const create = gatewayCreateProvider(resumeConfig)!;
+        const file = join(process.env.WITAN_AUTH_DIR!, 'credentials', 'bad.json');
+        mkdirSync(join(process.env.WITAN_AUTH_DIR!, 'credentials'), { recursive: true });
+        expect(() => create('alice', { transport: 'gateway', connection: 'missing', model: 'm' })).toThrow(/not declared/);
+        expect(() => create('alice', { transport: 'gateway', model: 'm' })).toThrow(/requires a "connection"/);
+        for (const write of [
+          () => { writeFileSync(file, '{"schemaVersion":1}\n', { mode: 0o600 }); chmodSync(file, 0o644); },
+          () => { writeFileSync(file, '{'); chmodSync(file, 0o600); },
+        ]) {
+          write();
+          await expect(deliberate('Q', resumeConfig, {
+            createProvider: create,
+            resumeFrom: round1,
+            checkpointJobId: 'job-1',
+          })).rejects.toThrow(ResumeRefusedError);
+          const fresh = await deliberate('Q', resumeConfig, { createProvider: create });
+          expect(fresh.status).toBe('blocked');
+          expect(fresh.degraded).toEqual([expect.objectContaining({ id: 'alice', reason: 'no_auth' })]);
+        }
       });
       expect(hits).toEqual([]);
     } finally {

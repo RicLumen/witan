@@ -13,7 +13,7 @@
 import type { GatewayClient } from '../../gateway/client.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import type {
-  AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus, ReceiptSource,
+  AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptSource,
 } from '../types.js';
 import { assertCompleteGeneration } from './stop-reason.js';
 
@@ -114,27 +114,25 @@ export class GatewayApiProvider implements AIProvider {
       throw new Error('gateway upstream returned a non-JSON chat response');
     }
     const choice = parsed.choices?.[0];
-    assertCompleteGeneration(this.transport, choice?.finish_reason);
+    const usage = parsed.usage;
+    const receipt: ProviderReceipt = {
+      requestedModel: this.model,
+      reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
+      usage: {
+        input: usage?.prompt_tokens,
+        output: usage?.completion_tokens,
+        cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+        reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+        basis: usage ? 'reported' : 'unknown',
+      },
+      responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
+      source: this.receiptSource ?? 'unknown',
+      attempts: res.attempts,
+    };
+    assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
     const text = choice?.message?.content ?? '';
     if (!text.trim()) throw new Error('Empty response from gateway endpoint');
-    const usage = parsed.usage;
-    return {
-      text,
-      receipt: {
-        requestedModel: this.model,
-        reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
-        usage: {
-          input: usage?.prompt_tokens,
-          output: usage?.completion_tokens,
-          cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
-          reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
-          basis: usage ? 'reported' : 'unknown',
-        },
-        responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
-        source: this.receiptSource ?? 'unknown',
-        attempts: res.attempts,
-      },
-    };
+    return { text, receipt };
   }
 
   async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {

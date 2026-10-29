@@ -134,6 +134,7 @@ export interface PendingStage {
     } | {
         ok: false;
         error: string;
+        receipt?: ProviderReceipt;
     };
     /**
      * v2 phase 2 only: per-voter anonymized label mapping (voter →

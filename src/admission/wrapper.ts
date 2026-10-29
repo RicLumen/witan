@@ -154,6 +154,16 @@ export function classifyRestrictedReadEnd(failure: Error | undefined, markerPres
  * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
  * and TimeoutError; anything else becomes an ordinary Error.
  */
+/**
+ * SecurityFailure outranks an abort that arrived first. Same priority
+ * as retry: a host-integrity failure must not be recorded as a pause.
+ * Any other reason keeps the first one.
+ */
+export function preferStopReason(current: Error | undefined, next: Error): Error {
+  if (next instanceof SecurityFailure && current?.name === 'AbortError') return next;
+  return current ?? next;
+}
+
 export function withCleanupSuffix(prev: Error | undefined, suffix: string): Error {
   const message = `${prev?.message ?? 'restricted-read'}; ${suffix}`;
   let out: Error;
@@ -520,7 +530,7 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   };
   let termination: Promise<void> | undefined;
   const stop = (reason: Error): Promise<void> => {
-    failure ??= reason;
+    failure = preferStopReason(failure, reason);
     // Preserve the failure class through cleanup: a cleanup failure must
     // not demote a security/setup failure, a pause (AbortError), or a
     // host timeout (TimeoutError) to an ordinary error. (Round-5 item

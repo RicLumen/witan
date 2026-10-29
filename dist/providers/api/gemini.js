@@ -88,37 +88,36 @@ export class GeminiApiProvider {
             clearTimeout(timer);
         }
         const response = result.response;
+        const usage = result.response.usageMetadata;
+        // S0 §5 receipt: the JS SDK response carries usageMetadata but no
+        // model field, so reportedModel stays null (receipt did not report
+        // one) — never backfilled with the requested name. Built before
+        // text() so a truncated candidate still settles reported usage.
+        const receipt = {
+            requestedModel: this.model,
+            reportedModel: null,
+            usage: {
+                input: usage?.promptTokenCount,
+                output: usage?.candidatesTokenCount,
+                cached: usage?.cachedContentTokenCount,
+                reasoning: usage?.thoughtsTokenCount,
+                basis: usage ? 'reported' : 'unknown',
+            },
+            source: 'direct',
+        };
         const candidates = response.candidates;
         if (candidates && candidates.length > 0) {
             // Checked before text(): the SDK returns MAX_TOKENS text and only
             // throws for a subset of filter reasons (SAFETY, RECITATION, LANGUAGE).
-            assertCompleteGeneration(this.transport, candidates[0].finishReason);
+            assertCompleteGeneration(this.transport, candidates[0].finishReason, receipt);
         }
         else if (response.promptFeedback?.blockReason) {
-            throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason);
+            throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason, receipt);
         }
         const text = response.text();
         if (!text.trim())
             throw new Error('Gemini returned empty response');
-        // S0 §5 receipt: the JS SDK response carries usageMetadata but no
-        // model field, so reportedModel stays null (receipt did not report
-        // one) — never backfilled with the requested name.
-        const usage = result.response.usageMetadata;
-        return {
-            text,
-            receipt: {
-                requestedModel: this.model,
-                reportedModel: null,
-                usage: {
-                    input: usage?.promptTokenCount,
-                    output: usage?.candidatesTokenCount,
-                    cached: usage?.cachedContentTokenCount,
-                    reasoning: usage?.thoughtsTokenCount,
-                    basis: usage ? 'reported' : 'unknown',
-                },
-                source: 'direct',
-            },
-        };
+        return { text, receipt };
     }
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);
