@@ -52,7 +52,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { abortError, currentSignal, throwIfAborted } from '../utils/cancellation.js';
 import { SecurityFailure } from './security.js';
 
@@ -389,8 +389,12 @@ export function buildSandboxScript(layout: WrapperLayout, binary: string, args: 
   return lines.join('\n');
 }
 
-/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[] {
+/**
+ * unshare argv after the binary. The binary itself is the spawn command
+ * (`spawn(unshareBin, buildUnshareArgs(...))`), not an element of this list.
+ * No pid namespace: see the file header.
+ */
+export function buildUnshareArgs(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[] {
   return [
     '--user', '--map-root-user', '--mount', '--kill-child',
     '/bin/sh', '-c', buildSandboxScript(layout, binary, args, manifest),
@@ -471,7 +475,7 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
   }
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
   const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
-  const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args, options.manifest), {
+  const child = spawn(unshareBin, buildUnshareArgs(options.layout, options.binary, options.args, options.manifest), {
     cwd: options.layout.tempDir,
     detached: process.platform !== 'win32',
     windowsHide: true,

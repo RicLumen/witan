@@ -5,9 +5,8 @@
 import { Command } from 'commander';
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { homedir } from 'node:os';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
-import { DEFAULT_CONFIG, type ParticipantConfig, type WitanConfig } from './config/types.js';
+import { DEFAULT_CONFIG } from './config/types.js';
 
 import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';

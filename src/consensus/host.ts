@@ -13,7 +13,6 @@
  */
 import { createHash } from 'node:crypto';
 import type {
-  BallotV1,
   ConsensusLevel,
   ProposalV1,
   ValidBallot,

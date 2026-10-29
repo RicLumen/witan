@@ -102,7 +102,3 @@ export function getProfile(id: string): RouteProfile {
   if (!found) throw new Error(`unknown route profile: ${id}`);
   return found;
 }
-
-export function listProfiles(): RouteProfile[] {
-  return [...PROFILES];
-}

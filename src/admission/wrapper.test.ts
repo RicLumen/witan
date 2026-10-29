@@ -161,7 +161,7 @@ describe('buildSandboxScript', () => {
     }
   });
   it('builds unshare argv with namespaces and kill-child (no pid ns: maps binds need it)', () => {
-    const args = buildUnshareArgs('/usr/bin/unshare', layout, '/usr/bin/claude', ['--print']);
+    const args = buildUnshareArgs(layout, '/usr/bin/claude', ['--print']);
     expect(args.slice(0, 4)).toEqual(['--user', '--map-root-user', '--mount', '--kill-child']);
     expect(args[4]).toBe('/bin/sh');
     expect(args[6]).toContain(`exec '/usr/bin/claude'`);

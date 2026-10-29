@@ -7,7 +7,7 @@
  * Failures are isolated per source: one bad source does not affect others.
  */
 import OpenAI from 'openai';
-import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import type { WitanConfig } from '../config/types.js';
 import type { ProviderStatus } from '../providers/types.js';
 import { createProvider } from '../providers/factory.js';
 import { catalogModelsForTransport, lookupCatalog, type CatalogEntry } from './catalog.js';
