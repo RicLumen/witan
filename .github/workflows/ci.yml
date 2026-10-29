@@ -34,59 +34,44 @@ jobs:
         # unshare can enter a user namespace but cannot mount inside it,
         # so the sandbox probe fails and the restricted-read suites skip.
         # Runners are disposable; lift the restriction for this job.
-        # The same image can still deny the sandbox's bind/remount sequence
-        # (AppArmor unconfined policy, or a profile on mount). Try the
-        # narrowest change that lets a copy of that sequence finish.
         run: |
           set -eu
-          sudo sysctl kernel.apparmor_restrict_unprivileged_userns || true
-          sudo sysctl kernel.apparmor_restrict_unprivileged_unconfined || true
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          mount --version | head -n 1
-          repro() {
-            local root home docs tmp
-            root=$(mktemp -d)
-            home="$root/home"
-            docs="$root/docs"
-            tmp="$root/tmp"
-            mkdir -p "$home" "$docs" "$tmp"
-            echo doc > "$docs/brief.md"
-            unshare --user --map-root-user --mount --kill-child /bin/sh -x -c "
-              set -eu
-              mount -t tmpfs tmpfs '$home'
-              mount --bind /usr/bin /usr/bin
-              mount -o remount,ro,bind /usr/bin
-              mkdir -p '$tmp/docs'
-              mount --bind '$docs' '$tmp/docs'
-              mount -o remount,ro,bind '$tmp/docs'
-              mount --rbind '$tmp' /tmp
-              mkdir -p /tmp/fakeproc/self /tmp/fakeproc/sys/vm
-              touch /tmp/fakeproc/self/statm
-              mount --bind /proc/\$\$/statm /tmp/fakeproc/self/statm
-              mount -t tmpfs tmpfs /proc
-              mount --rbind /tmp/fakeproc /proc
-              echo REPRO_OK
-            "
-            local rc=$?
-            rm -rf "$root"
-            return "$rc"
-          }
-          if repro; then
-            echo 'sandbox mounts ok after userns sysctl'
-          else
-            echo '--- apparmor denials after userns=0 ---'
-            sudo dmesg | grep -i apparmor | tail -n 30 || true
-            echo '--- retry with unconfined restriction off ---'
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0 || true
-            if repro; then
-              echo 'sandbox mounts ok after unconfined sysctl'
-            else
-              echo '--- retry after aa-teardown ---'
-              sudo aa-teardown || true
-              repro
-              echo 'sandbox mounts ok after aa-teardown'
-            fi
-          fi
+          unshare --user --map-root-user --mount true
+          # Same spawn the tests use. A shell repro of the mounts succeeds
+          # on this image; this prints the setup stderr when Node's spawn
+          # does not.
+          npx tsx -e '
+            import { spawn } from "node:child_process";
+            import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+            import { tmpdir } from "node:os";
+            import { join } from "node:path";
+            import { buildSandboxEnv, buildUnshareArgs, findUnshare } from "./src/admission/wrapper.ts";
+            const root = mkdtempSync(join(tmpdir(), "witan-repro-"));
+            const docsDir = join(root, "docs");
+            const tempDir = join(root, "tmp");
+            const homeDir = join(root, "home");
+            for (const d of [docsDir, tempDir, homeDir]) mkdirSync(d);
+            writeFileSync(join(docsDir, "brief.md"), "ALLOWED-DOC");
+            const layout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: "/usr/bin" };
+            const child = spawn(findUnshare(), buildUnshareArgs(layout, "/usr/bin/cat", ["/tmp/docs/brief.md"]), {
+              cwd: tempDir,
+              env: buildSandboxEnv(layout, "ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let out = "";
+            let err = "";
+            child.stdout.on("data", (c) => { out += c; });
+            child.stderr.on("data", (c) => { err += c; });
+            child.stdin.end("");
+            child.on("close", (code) => {
+              console.log("CODE", code);
+              console.log("STDOUT", JSON.stringify(out));
+              console.log("STDERR", JSON.stringify(err));
+              process.exit(code === 0 && out.includes("ALLOWED-DOC") ? 0 : 1);
+            });
+          '
       - name: Unit tests
         env:
           WITAN_REQUIRE_SANDBOX: "1"
