@@ -47,7 +47,6 @@ export interface QuotaSnapshot {
     last_call_at: Record<string, number>;
     cooldown_until: Record<string, number>;
 }
-export declare function emptyQuotaSnapshot(): QuotaSnapshot;
 export declare class FileQuotaStore {
     private readonly path;
     private readonly health?;

@@ -103,9 +103,6 @@ export class FileCheckpointStore {
         this.save(kept);
     }
 }
-export function emptyQuotaSnapshot() {
-    return { schema_version: SCHEMA_VERSION, day_counts: {}, limits: {}, pools: {}, last_call_at: {}, cooldown_until: {} };
-}
 function isCountEntry(v) {
     return isPlainObject(v) && typeof v.day === 'string' && typeof v.count === 'number';
 }

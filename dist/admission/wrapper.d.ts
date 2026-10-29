@@ -119,8 +119,12 @@ export declare function findUnshare(): string | null;
  * inside (spawn env sets HOME to the private temp dir).
  */
 export declare function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string;
-/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export declare function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
+/**
+ * unshare argv after the binary. The binary itself is the spawn command
+ * (`spawn(unshareBin, buildUnshareArgs(...))`), not an element of this list.
+ * No pid namespace: see the file header.
+ */
+export declare function buildUnshareArgs(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
 export declare function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv?: Record<string, string>): Record<string, string>;
 export declare function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult>;

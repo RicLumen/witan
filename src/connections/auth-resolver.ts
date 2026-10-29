@@ -84,12 +84,3 @@ export function resolveConnection(
   }
   return { ...base, auth: { state: 'configured', scheme, credentialRef: decl.credential_ref } };
 }
-
-export function resolveAllConnections(
-  connections: Record<string, ConnectionConfig> | undefined,
-  authDeclarations: Record<string, AuthDeclaration> | undefined,
-  opts: ResolverOptions
-): ResolvedConnection[] {
-  if (connections === undefined) return [];
-  return Object.entries(connections).map(([name, conn]) => resolveConnection(name, conn, authDeclarations, opts));
-}

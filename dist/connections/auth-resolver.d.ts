@@ -52,4 +52,3 @@ export interface ResolverOptions {
     }) => boolean;
 }
 export declare function resolveConnection(name: string, conn: ConnectionConfig, authDeclarations: Record<string, AuthDeclaration> | undefined, opts: ResolverOptions): ResolvedConnection;
-export declare function resolveAllConnections(connections: Record<string, ConnectionConfig> | undefined, authDeclarations: Record<string, AuthDeclaration> | undefined, opts: ResolverOptions): ResolvedConnection[];
