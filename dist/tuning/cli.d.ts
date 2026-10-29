@@ -19,6 +19,15 @@ export interface TuneCliOptions {
     yes?: boolean;
     /** 测试注入；默认走交互确认。 */
     confirm?: () => Promise<boolean>;
+    /** 中断整网（CLI 的 SIGINT/SIGTERM）。确认提示也会因此停下。 */
+    signal?: AbortSignal;
+    /**
+     * 调用方接管状态锁，在本函数返回之后再释放（CLI 要先收割
+     * 子进程）。未提供时，本函数在完成、失败和中断路径自己释放。
+     */
+    onLock?: (lock: {
+        release(): void;
+    }) => void;
 }
 export declare function runTuneCommand(opts: TuneCliOptions): Promise<{
     reportPath: string;

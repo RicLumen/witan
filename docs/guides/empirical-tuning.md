@@ -26,7 +26,8 @@ witan tune --tasks ./tasks.json --grid ./grid.json --out ./tuning-report
 - `--tasks`：任务集 JSON（数组），省略则用内置任务集。
 - `--grid`：网格 JSON `{maxRounds: [...], efforts: [...]}`，其中
   `efforts` 用 `null` 表示“不填档位”；省略则用轮数 1/2/3 × 默认档位。
-- `--mock`：全部参与者走 mock transport，不耗额度（冒烟用）。
+- `--mock`：全部参与者走 mock transport，不耗额度、不持状态锁（冒烟用）。
+- 真实运行与 `witan deliberate`、MCP 共用状态目录的单写者锁和 `quota.json`。锁被占用时直接退出。日配额在网格中途耗尽时，尚未开始的任务记为 blocked，不再调用模型。`WITAN_STATE_VOLATILE=1` 不落盘、不持锁，但本次进程内仍共用内存账本。
 - `-c/--config`：witan 配置文件路径（默认 `~/.witan/config.yaml`）。
 - 输出：`report.md`（人类可读表格 + 观测与建议）与 `report.json`
   （同一数据的机器可读版 + 配置快照 + 每任务原始判定）。

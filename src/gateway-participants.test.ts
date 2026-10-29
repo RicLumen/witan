@@ -345,60 +345,71 @@ ${auth}
     ]);
     try {
       await withAuthDir(dir, async () => {
-        const tasksPath = join(dir, 'tasks.json');
-        const gridPath = join(dir, 'grid.json');
-        writeFileSync(tasksPath, JSON.stringify([{ id: 't1', topic: 'q?', mustContain: ['做 X'] }]));
-        writeFileSync(gridPath, JSON.stringify({ maxRounds: [1], efforts: [null] }));
-        const usable: WitanConfig = {
-          version: 1,
-          participants: { gw: { transport: 'gateway', connection: 'local', model: 'm' } },
-          roles: { deliberators: ['gw'], decider: 'gw', summarizer: 'gw', verifier: 'gw' },
-          deliberation: { max_rounds: 1 },
-          connections: {
-            local: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'local-auth' },
-          },
-          auth: { 'local-auth': { mode: 'none' } },
-        };
-        const usableReport = await runTuneCommand({
-          tasksPath, gridPath, outDir: join(dir, 'usable'), baseConfig: usable, confirm: async () => true,
-        });
-        const usableJson = JSON.parse(readFileSync(usableReport.jsonPath, 'utf8')) as {
-          cells: { rows: { status: string; error?: string }[] }[];
-        };
-        expect(usableJson.cells[0].rows[0].status).toBe('completed');
-        expect(usableJson.cells[0].rows[0].error).toBeUndefined();
-        expect(hits.length).toBeGreaterThan(0);
-
-        const missing: WitanConfig = {
-          ...usable,
-          auth: { 'local-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'missing' } } },
-        };
-        const before = hits.length;
-        const missingReport = await runTuneCommand({
-          tasksPath, gridPath, outDir: join(dir, 'missing'), baseConfig: missing, confirm: async () => true,
-        });
-        const missingJson = JSON.parse(readFileSync(missingReport.jsonPath, 'utf8')) as {
-          cells: { rows: { status: string; error?: string }[] }[];
-        };
-        expect(missingJson.cells[0].rows[0].status).toBe('blocked');
-        expect(missingJson.cells[0].rows[0].error).toBeUndefined();
-        expect(hits).toHaveLength(before);
-
-        const authDir = join(dir, 'declined-auth');
-        const prev = process.env.WITAN_AUTH_DIR;
-        process.env.WITAN_AUTH_DIR = authDir;
+        const prevState = process.env.WITAN_STATE_DIR;
+        const prevVolatile = process.env.WITAN_STATE_VOLATILE;
+        process.env.WITAN_STATE_DIR = join(dir, 'state');
+        delete process.env.WITAN_STATE_VOLATILE;
         try {
-          await expect(runTuneCommand({
-            outDir: join(dir, 'declined'),
-            baseConfig: usable,
-            confirm: async () => false,
-          })).rejects.toThrow('aborted');
+          const tasksPath = join(dir, 'tasks.json');
+          const gridPath = join(dir, 'grid.json');
+          writeFileSync(tasksPath, JSON.stringify([{ id: 't1', topic: 'q?', mustContain: ['做 X'] }]));
+          writeFileSync(gridPath, JSON.stringify({ maxRounds: [1], efforts: [null] }));
+          const usable: WitanConfig = {
+            version: 1,
+            participants: { gw: { transport: 'gateway', connection: 'local', model: 'm' } },
+            roles: { deliberators: ['gw'], decider: 'gw', summarizer: 'gw', verifier: 'gw' },
+            deliberation: { max_rounds: 1 },
+            connections: {
+              local: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'local-auth' },
+            },
+            auth: { 'local-auth': { mode: 'none' } },
+          };
+          const usableReport = await runTuneCommand({
+            tasksPath, gridPath, outDir: join(dir, 'usable'), baseConfig: usable, confirm: async () => true,
+          });
+          const usableJson = JSON.parse(readFileSync(usableReport.jsonPath, 'utf8')) as {
+            cells: { rows: { status: string; error?: string }[] }[];
+          };
+          expect(usableJson.cells[0].rows[0].status).toBe('completed');
+          expect(usableJson.cells[0].rows[0].error).toBeUndefined();
+          expect(hits.length).toBeGreaterThan(0);
+
+          const missing: WitanConfig = {
+            ...usable,
+            auth: { 'local-auth': { mode: 'credential', scheme: 'bearer', credential_ref: { store: 'witan', id: 'missing' } } },
+          };
+          const before = hits.length;
+          const missingReport = await runTuneCommand({
+            tasksPath, gridPath, outDir: join(dir, 'missing'), baseConfig: missing, confirm: async () => true,
+          });
+          const missingJson = JSON.parse(readFileSync(missingReport.jsonPath, 'utf8')) as {
+            cells: { rows: { status: string; error?: string }[] }[];
+          };
+          expect(missingJson.cells[0].rows[0].status).toBe('blocked');
+          expect(missingJson.cells[0].rows[0].error).toBeUndefined();
+          expect(hits).toHaveLength(before);
+
+          const authDir = join(dir, 'declined-auth');
+          const prev = process.env.WITAN_AUTH_DIR;
+          process.env.WITAN_AUTH_DIR = authDir;
+          try {
+            await expect(runTuneCommand({
+              outDir: join(dir, 'declined'),
+              baseConfig: usable,
+              confirm: async () => false,
+            })).rejects.toThrow('aborted');
+          } finally {
+            if (prev === undefined) delete process.env.WITAN_AUTH_DIR;
+            else process.env.WITAN_AUTH_DIR = prev;
+          }
+          const { existsSync } = await import('node:fs');
+          expect(existsSync(authDir)).toBe(false);
         } finally {
-          if (prev === undefined) delete process.env.WITAN_AUTH_DIR;
-          else process.env.WITAN_AUTH_DIR = prev;
+          if (prevState === undefined) delete process.env.WITAN_STATE_DIR;
+          else process.env.WITAN_STATE_DIR = prevState;
+          if (prevVolatile === undefined) delete process.env.WITAN_STATE_VOLATILE;
+          else process.env.WITAN_STATE_VOLATILE = prevVolatile;
         }
-        const { existsSync } = await import('node:fs');
-        expect(existsSync(authDir)).toBe(false);
       });
     } finally {
       await close();

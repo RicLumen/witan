@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- `witan tune` 与 `witan deliberate`、MCP 共用状态锁和持久 quota 账本：网格上的模型调用计入同一 `quota.json`，锁被占用时拒绝启动，完成、失败和 SIGINT/SIGTERM 都会释放锁。日配额在网格中途耗尽时，当前任务按审议结果保留，尚未开始的任务记为 blocked 而不再调用模型。`--mock` 不记账；`WITAN_STATE_VOLATILE=1` 不落盘，但本次进程内仍共用内存账本。
 - `witan doctor` 与 `witan tune` 在配置含 gateway 参与者时使用与 deliberate 相同的 gateway context，不再因缺少 context 崩溃。doctor 按预检如实报告每个参与者的可用性。
 - gateway 参与者认证未配置或不可用（声明缺失、模式 unknown、凭证不存在等）时只降级该参与者（`no_auth`），审议按既有 quorum 规则继续或 fail-closed。resume 在调度任何调用前拒绝该不可用凭证。
 

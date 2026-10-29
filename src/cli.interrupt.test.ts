@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { StateLock } from './persistence/state-dir.js';
@@ -151,4 +152,69 @@ describe('deliberate signal handling', () => {
     expect(stdout).not.toContain('Status:');
     expect(existsSync(join(stateDir, 'lock'))).toBe(false);
   });
+});
+
+describe('tune signal handling', () => {
+  async function hangServer(): Promise<{ port: number; close: () => Promise<void> }> {
+    const sockets = new Set<Socket>();
+    const server: Server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('hang server has no port');
+    return {
+      port: address.port,
+      close: () => new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+    };
+  }
+
+  it.each([
+    ['SIGINT', 130],
+    ['SIGTERM', 143],
+  ] as const)('%s aborts the run and releases the state lock', async (signal, exitCode) => {
+    const stateDir = join(directory, 'state');
+    const hang = await hangServer();
+    try {
+      const configFile = join(directory, 'config.json');
+      writeFileSync(configFile, JSON.stringify({
+        version: 1,
+        participants: {
+          a: { transport: 'openai-compatible', model: 'm', api_key: 'sk-test', base_url: `http://127.0.0.1:${hang.port}/v1` },
+        },
+        roles: { deliberators: ['a'], summarizer: 'a', verifier: 'a', decider: 'a' },
+        deliberation: { max_rounds: 1 },
+      }));
+      const tasks = join(directory, 'tasks.json');
+      const grid = join(directory, 'grid.json');
+      writeFileSync(tasks, JSON.stringify([{ id: 't1', topic: 'q?', mustContain: ['x'] }]));
+      writeFileSync(grid, JSON.stringify({ maxRounds: [1], efforts: [null] }));
+      const run = launch(
+        ['tune', '--yes', '-c', configFile, '--tasks', tasks, '--grid', grid, '--out', join(directory, 'out')],
+        stateDir,
+      );
+      const lockPath = join(stateDir, 'lock');
+      await until(() => existsSync(lockPath));
+      process.kill(run.child.pid!, signal);
+      const code = await Promise.race([
+        run.closed,
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error(`tune did not exit after ${signal}`)), 12000)),
+      ]);
+      const { stdout, stderr } = run.output();
+      expect(code, `stdout=${stdout}\nstderr=${stderr}`).toBe(exitCode);
+      expect(stderr).toContain(`Interrupted by ${signal}; tuning aborted`);
+      expect(stderr).not.toContain('UnhandledPromiseRejection');
+      expect(stdout).not.toContain('Tuning report saved');
+      expect(existsSync(lockPath)).toBe(false);
+      const lock = StateLock.acquire(stateDir);
+      lock.release();
+    } finally {
+      await hang.close();
+    }
+  }, 20000);
 });
