@@ -964,7 +964,8 @@ export const DELIBERATE_TOOL = {
             effort: {
                 type: 'string',
                 enum: ['quick', 'standard', 'deep'],
-                description: 'quick = 1 debate round, standard = 2, deep = 3. Default: standard.',
+                description: 'Protocol v1 only: quick = 1 debate round, standard = 2, deep = 3. ' +
+                    'Default: standard. Overrides config max_rounds on v1. Protocol v2 ignores this parameter.',
             },
             max_duration_ms: {
                 type: 'number',
@@ -985,8 +986,10 @@ export const DELIBERATE_TOOL = {
 };
 export const DELIBERATION_STATUS_TOOL = {
     name: 'deliberation_status',
-    description: 'Poll a deliberation job started by deliberate. Returns the fixed-shape result ' +
-        'when finished (status completed/partial/blocked), or the current progress while running.',
+    description: 'Poll a deliberation job started by deliberate. Status is running, timeout ' +
+        '(budget elapsed; the background run continues), completed, partial, blocked, or failed. ' +
+        'If no live job exists but a valid checkpoint does, status is checkpointed ' +
+        '(a derived view, not a stored job status).',
     inputSchema: {
         type: 'object',
         properties: {

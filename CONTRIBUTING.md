@@ -4,15 +4,15 @@
 
 阅读 [README](README.md)、[架构总览](docs/architecture/overview.md)、相关[协议规范](docs/README.md)与[评审台账](docs/reviews/status.md)。当前代码和明确的证据是事实来源，不依赖开发者私有机器目录。
 
-开工前 `git fetch origin --tags`，检查工作区与远端 main，保留用户已有改动。每个云任务已有隔离环境，使用现有 checkout；除非用户要求，不另建 worktree。
+开工前 `git fetch origin --tags`，检查工作区与远端 `dev`（集成分支）以及 `main`（发布分支），保留用户已有改动。每个云任务已有隔离环境，使用现有 checkout；除非用户要求，不另建 worktree。
 
 ## 2. 两人协作与分支
 
-main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push 业务变更。开工时说明范围，避免两人改同一文件；P1、P2、P3 分别使用独立分支和提交/PR。
+`dev` 是集成分支：功能、修复和文档从最新 `dev` 开分支，PR 合入 `dev`。`main` 是稳定/发布分支，只接受 PR 合并，禁止直接提交或直接 push 业务变更；产品 Tag 打在已进入 `main` 的提交上。开工时说明范围，避免两人改同一文件；P1、P2、P3 分别使用独立分支和提交/PR。
 
-有版本分支时，功能/修复分支从 release/vX.Y 创建，完成后经 PR 合回版本分支，再经 PR 合回 main。没有版本分支时，从更新后的 main 创建工作分支。docs/chore 分支同样遵守 PR 审阅门槛，不把下一阶段混入已完成阶段。
+有版本分支时，功能/修复分支从 release/vX.Y 创建，完成后经 PR 合回版本分支，再经 PR 合回 `main`。没有版本分支、也不是往集成分支送变更时，才从更新后的 `main` 创建工作分支。日常集成走 `dev`。docs/chore 分支同样遵守 PR 审阅门槛，不把下一阶段混入已完成阶段。
 
-同步已有本地 main 采用 `git pull --ff-only`；合并冲突先检查来源，不通过重置或覆盖丢弃他人工作。涉及别人维护的模块应说明改动理由。
+同步已有本地 `dev` 或 `main` 采用 `git pull --ff-only`；合并冲突先检查来源，不通过重置或覆盖丢弃他人工作。涉及别人维护的模块应说明改动理由。
 
 ## 3. Commit 与范围
 
@@ -36,9 +36,11 @@ main 是稳定分支，只接受 PR 合并，禁止直接提交或直接 push �
 npm ci
 npm test -- --maxWorkers=2
 ./node_modules/.bin/tsc --noEmit
+npm run test:types
 npm run build
 git diff --exit-code -- dist/
 test -z "$(git ls-files --others --exclude-standard -- dist/)"
+bash scripts/check-dist.sh
 node scripts/test-mcp-client.mjs
 git diff --check
 ```
@@ -47,7 +49,7 @@ git diff --check
 
 dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Markdown 变化还应执行 `git diff --exit-code -- dist`。测试必须实际执行且统计有效，不能把零测试、跳过或历史通过数当作本轮结果。
 
-已补齐可选平台锁文件条目，指定工具链的干净安装已验证；[只读 CI](.github/workflows/ci.yml)在 PR 与 main push 执行同类检查，已在远端多次运行通过。新增源码或版本元数据时，先在工作分支构建并提交对应 dist，再用干净检出验证零产物差异。工具条件、完整 CLI 帮助检查及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
+已补齐可选平台锁文件条目，指定工具链的干净安装已验证；[只读 CI](.github/workflows/ci.yml)监听全部 `pull_request` 与全部分支 `push`（不限于 `main`）。除上面的安装、测试、`tsc --noEmit`、构建、dist 与 smoke 外，CI 还跑 `npm run test:types` 和 `scripts/check-dist.sh`，并在 `WITAN_REQUIRE_SANDBOX=1` 下跑测试：受限读沙箱探针失败即失败，不会记成跳过。新增源码或版本元数据时，先在工作分支构建并提交对应 dist，再用干净检出验证零产物差异。工具条件、完整 CLI 帮助检查及 mock/真实 E2E 的区别见[测试指南](docs/development/testing.md)。
 
 ## 6. Review 与任务书归档
 
@@ -66,7 +68,7 @@ dist 被 Git 跟踪，构建产生的有效更新随对应源码提交。纯 Mar
 
 ## 8. 本地开发与配置
 
-开发与完整回归固定验证 Node.js 24.19.0 / npm 11.9.0；锁定工具链的其他版本范围见[快速开始](docs/guides/quickstart.md)。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
+开发与完整回归固定验证 Node.js 24.19.0 / npm 11.9.0；锁定工具链的其他版本范围见[快速开始](docs/guides/quickstart.md)。包自身 `engines.node` 为 `>=22`。回归中的受控进程树测试还需要 Python 3 与 Linux/POSIX 能力。`npm run dev -- --help` 直接运行 TS 源码；`npm run build` 生成 dist，包命令入口仍为 dist/cli.js。
 
 配置默认在 `~/.witan/config.yaml`，密钥采用环境变量，本地真实账户文件和密钥不入库。init 只是模板，CLI 订阅适配器不满足当前审议准入。见[快速开始](docs/guides/quickstart.md)、[配置](docs/guides/configuration.md)及[Provider 指南](docs/guides/providers.md)。
 

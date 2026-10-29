@@ -5,11 +5,34 @@
 
 ## [Unreleased]
 
+自 `v0.6.0`（`c3d7f50`）以来合入 `dev`、尚未打产品 Tag 的用户可见变化。统一 API spec（`docs/protocols/unified-api-access.md`）仍是 draft；下面的 S0–S4 是已落地的代码切片，生产接入尚未锁定。
+
+### Added
+
+- 信息缺口回执：v1/v2 结果带 `information_gaps` / `gaps_block_conclusion`，补料后重开一局闭环（PR #41–#43）。
+- 阶段断点续跑：`checkpoints.json`、MCP `resume_deliberation`、派生状态 `checkpointed`、关闭时暂停而不是记失败。CLI 没有 `witan resume`（PR #44–#46）。
+- `witan tune`：对 v1 的轮数 × `reasoning_effort` 跑网格并写建议报告，不改现有默认值（PR #47–#48）。
+- claude-code `restricted_read`：unshare 沙箱内只暴露 Read；准入要求证据与本次实现+配置匹配。`codex-cli` 配置该字段在加载时拒绝（PR #50、#64）。
+- 尝试回执：v1 结果与 MCP 外层 `receipts`；`receipt_source` 可标 `gateway`（S1，PR #56、#61）。
+- gateway 接入：`witan models --preset magpie`（S2，PR #57）；凭据存储与 `witan auth`（import / add-api-key / status / logout）、`gateway` transport（S3，PR #59、#63）。
+- 订阅池声明、账本观测，以及 MCP 结果外层 `quota_pools`（S4，PR #58、#62）。MCP 外层同时有 `runtime_metadata`（思考强度快照，未记录为 null）。
+- `package.json` 的 `engines.node` 为 `>=22`。CI 与发布验收仍用 Node 24.19.0 / npm 11.9.0（PR #75）。
+
+### Changed
+
+- 审议准入：`toolPolicy: disabled` 按构造通过；其余 transport 必须带与本次启动匹配的受限读证据。只声明 `sandboxed` 不准入。
+- 移除未使用的 `@anthropic-ai/sdk`。`anthropic-api` 仍由工厂明确拒绝（PR #68）。
+- CI 在 Ubuntu runner 上放开非特权 user namespace、改用 GNU coreutils，并以 `WITAN_REQUIRE_SANDBOX=1` 跑测试：沙箱探针失败即失败，不再记成跳过（PR #71）。
+- 受限读子进程登记到 CLI 进程跟踪，关闭时可以回收（PR #75）。
+
 ### Fixed
 
 - `witan tune` 与 `witan deliberate`、MCP 共用状态锁和持久 quota 账本：网格上的模型调用计入同一 `quota.json`，锁被占用时拒绝启动，完成、失败和 SIGINT/SIGTERM 都会释放锁。日配额在网格中途耗尽时，当前任务按审议结果保留，尚未开始的任务记为 blocked 而不再调用模型。`--mock` 不记账；`WITAN_STATE_VOLATILE=1` 不落盘，但本次进程内仍共用内存账本。
+- `witan deliberate` 与 `witan tune` 在 SIGINT/SIGTERM 时中止运行、回收 CLI 子进程并释放状态锁，退出码为 128+信号，不把中断印成成功（PR #72、#76）。
 - `witan doctor` 与 `witan tune` 在配置含 gateway 参与者时使用与 deliberate 相同的 gateway context，不再因缺少 context 崩溃。doctor 按预检如实报告每个参与者的可用性。
 - gateway 参与者认证未配置或不可用（声明缺失、模式 unknown、凭证不存在等）时只降级该参与者（`no_auth`），审议按既有 quorum 规则继续或 fail-closed。resume 在调度任何调用前拒绝该不可用凭证。
+- `openai-compatible`、`gateway`、`gemini-api` 在 token 上限或内容过滤停因时拒绝该次回答（`IncompleteGenerationError`），截断文本不作为该参与者的完整输出；v1 记 `ok: false`，v2 记缺席。字段缺失不推断为截断（PR #73）。
+- 受限读代理不再把下游 `Host` 头转发给上游（PR #52）。
 
 ## [0.6.0] - 2026-10-24
 
