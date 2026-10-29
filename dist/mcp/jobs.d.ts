@@ -147,18 +147,12 @@ export declare class JobManager {
     persistenceAnnotation(): 'volatile' | 'failed' | undefined;
     /**
      * Persist the settled terminal set (post-eviction, insertion order).
-     * Terminal settlement is a system observation, not a caller
-     * mutation: it stands in memory even if this write fails — the
-     * store marks health failed (halting further mutations) and a
-     * restart decides from disk. After a timed-out shutdown this
-     * manager is permanently write-disabled (P1-2): the lock belongs
-     * to its successor now.
-     */
-    private persistFinished;
-    /**
-     * Item 4: like persistFinished, but reports whether the save was
-     * confirmed. A disabled writer or a failed save is NOT a success —
-     * the caller must not delete checkpoints on an unconfirmed save.
+     * Returns whether the save was confirmed. A disabled writer or a
+     * failed save is not a success — callers must not delete checkpoints
+     * on an unconfirmed save. Settlement still stands in memory if the
+     * write fails: the store marks health failed and a restart decides
+     * from disk. After a timed-out shutdown this manager is permanently
+     * write-disabled (P1-2): the lock belongs to its successor now.
      */
     private persistFinishedConfirmed;
     /** Oldest terminal jobs beyond the cap, in eviction order (memory only). */
@@ -166,15 +160,6 @@ export declare class JobManager {
     /** Permanently stop this manager (and its quota ledger) from writing. */
     private disableWrites;
     static validateStatusArgs(raw: unknown): string;
-    /**
-     * Wait for in-flight jobs and child processes. P1-2: if the deadline
-     * hits, this manager is permanently write-disabled BEFORE the
-     * caller releases the state lock — a late-settling task can then
-     * never overwrite the lock successor's snapshot. Resolves once no
-     * further disk write is possible; never rejects on timeout. The one
-     * rejection is a pause-flush failure (see below): it is reported
-     * AFTER cleanup, never instead of it.
-     */
     /**
      * Item 4 slice 3: attach a job's in-flight pending to its latest stored
      * boundary checkpoint and re-save it. No stored checkpoint or no
@@ -184,6 +169,20 @@ export declare class JobManager {
      * is bumped because this IS a new write of the record.
      */
     private flushPauseCheckpoint;
+    /**
+     * Boundary sink shared by fresh v1, fresh v2, and resume. A disabled
+     * writer leaves the previous boundary on disk (P1-2).
+     */
+    private recordCheckpoint;
+    /**
+     * Wait for in-flight jobs and child processes. P1-2: if the deadline
+     * hits, this manager is permanently write-disabled BEFORE the
+     * caller releases the state lock — a late-settling task can then
+     * never overwrite the lock successor's snapshot. Resolves once no
+     * further disk write is possible; never rejects on timeout. The one
+     * rejection is a pause-flush failure (see below): it is reported
+     * AFTER cleanup, never instead of it.
+     */
     shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
     static validateArgs(raw: unknown): DeliberateArgs;

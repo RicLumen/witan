@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { killAllCliChildren, liveCliChildCount } from '../providers/cli/base.js';
 import {
   buildSandboxEnv,
   buildSandboxScript,
@@ -360,6 +361,28 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, binaryDir: root }, proxyUrl: 'http://127.0.0.1:9' }))
         .rejects.toThrow(/must not contain covered/);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('registers the sandbox child so killAllCliChildren reaps it', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    const homeDir = join(root, 'home');
+    for (const d of [docsDir, tempDir, homeDir]) mkdirSync(d, { recursive: true });
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: '/bin' };
+    expect(liveCliChildCount()).toBe(0);
+    const pending = runRestrictedRead({ binary: '/bin/sleep', args: ['30'], layout, proxyUrl: 'http://127.0.0.1:9' });
+    try {
+      expect(liveCliChildCount()).toBe(1);
+      await killAllCliChildren();
+      const err = await pending.then(() => null, (e: unknown) => e as Error);
+      expect(err).not.toBeNull();
+      expect(err!.name).toBe('AbortError');
+      expect(liveCliChildCount()).toBe(0);
+    } finally {
+      await killAllCliChildren().catch(() => {});
       rmSync(root, { recursive: true, force: true });
     }
   }, 30000);

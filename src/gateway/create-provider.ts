@@ -4,7 +4,7 @@ import type { AIProvider } from '../providers/types.js';
 import type { CredentialStorePort } from '../auth/types.js';
 import type { TokenManager } from '../auth/token-manager.js';
 import { resolveAuthDir } from '../auth/commands.js';
-import { buildGatewayContext, type GatewayContext } from './context.js';
+import { createGatewayLifecycle, type GatewayContext } from './context.js';
 
 /**
  * Host-level credential lifecycle state (S3 round-1 P2): the store +
@@ -56,19 +56,12 @@ export function gatewayCreateProvider(
     const dir = resolveAuthDir();
     let shared = sharedCache.get(dir);
     if (shared === undefined) {
-      const ctx = buildGatewayContext(config);
-      // Unreachable when connections are non-empty (buildGatewayContext
-      // returns undefined only for connection-less configs), but keep
-      // the guard instead of asserting.
-      if (ctx === undefined) return undefined;
-      shared = { store: ctx.store, manager: ctx.manager };
+      shared = createGatewayLifecycle();
       sharedCache.set(dir, shared);
     }
     ({ store, manager } = shared);
   } else {
-    const ctx = buildGatewayContext(config);
-    if (ctx === undefined) return undefined;
-    ({ store, manager } = ctx);
+    ({ store, manager } = createGatewayLifecycle());
   }
   const ctx: GatewayContext = { connections, auth: config.auth ?? {}, store, manager };
   return (id: string, cfg: ParticipantConfig, requestedEffort?: string) =>

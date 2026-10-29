@@ -37,6 +37,12 @@ class CliCleanupError extends Error {
 }
 const liveChildren = new Set<ManagedProcess>();
 
+/** Register a child `killAllCliChildren` must reap. Returns an unregister function. */
+export function trackLiveChild(child: ManagedProcess): () => void {
+  liveChildren.add(child);
+  return () => { liveChildren.delete(child); };
+}
+
 export async function killAllCliChildren(): Promise<void> {
   const children = [...liveChildren];
   const results = await Promise.allSettled(children.map((child) => child.stop(abortError())));

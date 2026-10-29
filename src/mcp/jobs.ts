@@ -128,6 +128,22 @@ const MAX_FINISHED_JOBS = 100;
 const TERMINAL: ReadonlySet<JobStatus> = new Set(['completed', 'partial', 'blocked', 'failed']);
 
 /**
+ * Shutdown flush errors must not escape this helper. A throw here
+ * (null, a throwing message getter, or a Proxy whose getPrototypeOf
+ * trap throws) would skip the controller aborts that follow the flush.
+ */
+function flushErrorMessage(err: unknown): string {
+  try {
+    const message = err instanceof Error ? err.message
+      : typeof err === 'string' && err ? err
+      : 'unknown error';
+    return typeof message === 'string' ? message : 'unknown error';
+  } catch {
+    return 'unknown error';
+  }
+}
+
+/**
  * S4: derive the pool-ledger key list for a run from one participant
  * roster — `group:<name>` for grouped participants, `participant:<id>`
  * otherwise, deduped, in roster order. The CLI Quota pools section
@@ -227,27 +243,12 @@ export class JobManager {
 
   /**
    * Persist the settled terminal set (post-eviction, insertion order).
-   * Terminal settlement is a system observation, not a caller
-   * mutation: it stands in memory even if this write fails — the
-   * store marks health failed (halting further mutations) and a
-   * restart decides from disk. After a timed-out shutdown this
-   * manager is permanently write-disabled (P1-2): the lock belongs
-   * to its successor now.
-   */
-  private persistFinished(): void {
-    if (!this.jobStore || this.writesDisabled) return;
-    const finished = [...this.jobs.values()].filter((j) => TERMINAL.has(j.status));
-    try {
-      this.jobStore.save(finished);
-    } catch {
-      // Already recorded by health.fail inside the store.
-    }
-  }
-
-  /**
-   * Item 4: like persistFinished, but reports whether the save was
-   * confirmed. A disabled writer or a failed save is NOT a success —
-   * the caller must not delete checkpoints on an unconfirmed save.
+   * Returns whether the save was confirmed. A disabled writer or a
+   * failed save is not a success — callers must not delete checkpoints
+   * on an unconfirmed save. Settlement still stands in memory if the
+   * write fails: the store marks health failed and a restart decides
+   * from disk. After a timed-out shutdown this manager is permanently
+   * write-disabled (P1-2): the lock belongs to its successor now.
    */
   private persistFinishedConfirmed(): boolean {
     if (!this.jobStore || this.writesDisabled) return false;
@@ -284,15 +285,6 @@ export class JobManager {
   }
 
   /**
-   * Wait for in-flight jobs and child processes. P1-2: if the deadline
-   * hits, this manager is permanently write-disabled BEFORE the
-   * caller releases the state lock — a late-settling task can then
-   * never overwrite the lock successor's snapshot. Resolves once no
-   * further disk write is possible; never rejects on timeout. The one
-   * rejection is a pause-flush failure (see below): it is reported
-   * AFTER cleanup, never instead of it.
-   */
-  /**
    * Item 4 slice 3: attach a job's in-flight pending to its latest stored
    * boundary checkpoint and re-save it. No stored checkpoint or no
    * pending ⇒ no-op (the boundary checkpoint already on disk is the
@@ -319,6 +311,27 @@ export class JobManager {
     this.checkpointStore.save([...kept, { ...stored, pending, calls_made: callsMade, updated_at: new Date().toISOString() }]);
   }
 
+  /**
+   * Boundary sink shared by fresh v1, fresh v2, and resume. A disabled
+   * writer leaves the previous boundary on disk (P1-2).
+   */
+  private recordCheckpoint(job: Job, cp: Checkpoint): void {
+    const store = this.checkpointStore;
+    if (!store || this.writesDisabled) return;
+    job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
+    const kept = store.load().filter((c) => c.job_id !== job.id);
+    store.save([...kept, cp]);
+  }
+
+  /**
+   * Wait for in-flight jobs and child processes. P1-2: if the deadline
+   * hits, this manager is permanently write-disabled BEFORE the
+   * caller releases the state lock — a late-settling task can then
+   * never overwrite the lock successor's snapshot. Resolves once no
+   * further disk write is possible; never rejects on timeout. The one
+   * rejection is a pause-flush failure (see below): it is reported
+   * AFTER cleanup, never instead of it.
+   */
   shutdown(timeoutMs = 5000): Promise<void> {
     this.closing = true;
     // Item 4 slice 3 (pause semantics, working decision): running jobs
@@ -349,29 +362,7 @@ export class JobManager {
       try {
         this.flushPauseCheckpoint(job);
       } catch (err) {
-        // Item 4 slice 3 fix (astra round 2 P2, hardened round 3):
-        // normalizing the error must never throw itself — `(err as
-        // Error).message` throws on null/undefined, and even
-        // `instanceof Error` can throw on a Proxy with a throwing
-        // getPrototypeOf trap (or a throwing message getter). The
-        // normalization therefore gets its own try/catch: no thrown
-        // value, however adversarial, may escape this branch and skip
-        // the controller aborts below.
-        let message: string;
-        try {
-          message = err instanceof Error
-            ? err.message
-            : typeof err === 'string' && err
-              ? err
-              : 'unknown error';
-          // An Error subclass could carry a non-string message without
-          // throwing; the reject site below interpolates it, so pin the
-          // type here rather than trusting the declared type.
-          if (typeof message !== 'string') message = 'unknown error';
-        } catch {
-          message = 'unknown error';
-        }
-        flushErrors.push({ job: job.id, message });
+        flushErrors.push({ job: job.id, message: flushErrorMessage(err) });
       }
     }
     for (const controller of this.controllers.values()) controller.abort(new Error('Server is shutting down; job paused for resume'));
@@ -503,13 +494,7 @@ export class JobManager {
 
   /** Evict oldest finished jobs down to cap. Never touches active jobs (R01). */
   private evictFinished(): void {
-    const finished = [...this.jobs.values()]
-      .filter((j) => TERMINAL.has(j.status))
-      .sort((a, b) => (a.finishedAt ?? a.startedAt).localeCompare(b.finishedAt ?? b.startedAt));
-    while (finished.length > MAX_FINISHED_JOBS) {
-      const oldest = finished.shift()!;
-      this.jobs.delete(oldest.id);
-    }
+    for (const candidate of this.evictionCandidates()) this.jobs.delete(candidate.id);
   }
 
   /**
@@ -630,13 +615,7 @@ export class JobManager {
           // connection-less configs, leaving the default factory alone).
           createProvider: gatewayCreateProvider(config, this.gatewaySharedCache),
           checkpointJobId: checkpointStore ? job.id : undefined,
-          onCheckpoint: checkpointStore ? (cp) => {
-            // Same P1-2 write-disable guard as the v1 sink below.
-            if (this.writesDisabled) return;
-            job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
-            const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
-            checkpointStore.save([...kept, cp]);
-          } : undefined,
+          onCheckpoint: checkpointStore ? (cp) => this.recordCheckpoint(job, cp) : undefined,
         });
         throwIfAborted(signal);
         clearTimeout(budgetTimer);
@@ -669,15 +648,7 @@ export class JobManager {
         // failure fails the run per fail-stop discipline). Volatile
         // mode has no checkpoint store and never checkpoints.
         checkpointJobId: checkpointStore ? job.id : undefined,
-        onCheckpoint: checkpointStore ? (cp) => {
-          // P1-2: after a timed-out shutdown this manager must never
-          // write again (the lock belongs to its successor). Skipping
-          // leaves an older, still-valid boundary on disk.
-          if (this.writesDisabled) return;
-          job.checkpoint = { phase: cp.phase, updated_at: cp.updated_at };
-          const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
-          checkpointStore.save([...kept, cp]);
-        } : undefined,
+        onCheckpoint: checkpointStore ? (cp) => this.recordCheckpoint(job, cp) : undefined,
       });
       throwIfAborted(signal);
       clearTimeout(budgetTimer);
@@ -816,7 +787,7 @@ export class JobManager {
       job.status = 'failed';
       job.error = (err as Error).message;
       job.finishedAt = new Date().toISOString();
-      if (TERMINAL.has(job.status)) this.persistFinished();
+      this.persistFinishedConfirmed();
     }).finally(() => { this.tasks.delete(job.id); this.controllers.delete(job.id); });
   }
 
@@ -865,12 +836,7 @@ export class JobManager {
         .map((p) => ({ id: p.id, quota_group: p.quota_group }))));
 
       const checkpointStore = this.checkpointStore;
-      const onCheckpoint = checkpointStore ? (ncp: Checkpoint) => {
-        if (this.writesDisabled) return;
-        job.checkpoint = { phase: ncp.phase, updated_at: ncp.updated_at };
-        const kept = checkpointStore.load().filter((c) => c.job_id !== job.id);
-        checkpointStore.save([...kept, ncp]);
-      } : undefined;
+      const onCheckpoint = checkpointStore ? (cp: Checkpoint) => this.recordCheckpoint(job, cp) : undefined;
 
       // Item 4 slice 3: hoisted holder (same discipline as run()): the
       // resumed run's in-flight pending is pausable the same way.
