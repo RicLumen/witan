@@ -79,6 +79,21 @@ describe('preset catalog (acceptance 1, 5)', () => {
     expect(() => validatePresets(presets as never)).toThrow();
   });
 
+  it('an invalid catalog fails the presets command and preset instantiation before any output or config write', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    PRESETS.push({ id: 'bad/name', name: 'x', transport: 'mock' });
+    const p = tempConfig();
+    const before = readFileSync(p, 'utf-8');
+    try {
+      await expect(runPresetsCommand({ json: true })).rejects.toThrow(/does not match the participant-id grammar/);
+      expect(log).not.toHaveBeenCalled();
+      await expect(runModelsCommand({ config: p, preset: 'openai' })).rejects.toThrow(/does not match the participant-id grammar/);
+      expect(readFileSync(p, 'utf-8')).toBe(before);
+    } finally {
+      PRESETS.pop();
+    }
+  });
+
   it('presets --json serializes the preset data model and needs no config', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await runPresetsCommand({ json: true });

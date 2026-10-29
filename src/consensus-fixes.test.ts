@@ -16,7 +16,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { validateBallot, type BallotContext } from './consensus/host.js';
 import { deliberateV2, selectCritic, type ConsensusOptions } from './consensus/protocol.js';
 import { validateConsensusV2Config, completedResult, blockedResult } from './consensus/types.js';
-import { FakeEmbeddingProvider } from './consensus/embedding.js';
+import { FakeEmbeddingProvider } from './consensus/fake-embedding.test-helper.js';
 import { MockProvider } from './providers/mock.js';
 import type { AIProvider, ChatMessage } from './providers/types.js';
 import type { WitanConfig } from './config/types.js';

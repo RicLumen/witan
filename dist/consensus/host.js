@@ -3,7 +3,7 @@
  *
  * 逐字对应 docs/protocols/consensus-v2.md：
  * - §4.2 quorum 与分母口径（冻结 E）
- * - §5 Phase 2 票面校验、聚合（top1 主分/score 次分/多数保护>50%/K_eff）、平票检测
+ * - §5 Phase 2 票面校验、聚合（top1 主分/score 次分/多数保护>50%/K_eff）。边界平票由协议引擎就地判断。
  * - §5 Phase 3 合并映射（每人每方向只计一次权重）、代表选择规则
  * - §6 required_dissent_ids
  * - Phase 6 共识等级计算（含独立支持条件、A=0 永不授予）
@@ -218,22 +218,6 @@ export function majorityProtected(ranked, validVotes) {
             out.add(c.proposalId);
     }
     return out;
-}
-/** 平票检测：主分、次分都相同的连续组。 */
-export function detectTieGroups(ranked) {
-    const groups = [];
-    let cur = [];
-    for (const c of ranked) {
-        if (cur.length > 0 && (cur[0].top1 !== c.top1 || cur[0].score !== c.score)) {
-            if (cur.length > 1)
-                groups.push(cur);
-            cur = [];
-        }
-        cur.push(c);
-    }
-    if (cur.length > 1)
-        groups.push(cur);
-    return groups;
 }
 /**
  * quorum：|E| ≥ 2 且有效响应数 ≥ max(quorum_min, ceil(|E|/2))。

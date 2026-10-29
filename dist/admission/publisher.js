@@ -20,24 +20,6 @@
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createManifest, sha256Hex } from './manifest.js';
-/** Assemble a view's file list with role prefixes; rejects prefix/name collisions. */
-export function buildViewFiles(sections) {
-    const seen = new Set();
-    const out = [];
-    for (const section of sections) {
-        if (!section.prefix || section.prefix.includes('/') || section.prefix === '.' || section.prefix === '..') {
-            throw new Error(`invalid view prefix: ${JSON.stringify(section.prefix)}`);
-        }
-        for (const file of section.files) {
-            const name = `${section.prefix}/${file.name}`;
-            if (seen.has(name))
-                throw new Error(`duplicate view file: ${JSON.stringify(name)}`);
-            seen.add(name);
-            out.push({ name, content: file.content });
-        }
-    }
-    return out;
-}
 /** Publisher budgets (P2): a hostile or buggy supplier must not be able to make the host stage unbounded files. */
 export const MAX_PUBLISHED_FILES = 100;
 export const MAX_PUBLISHED_TOTAL_BYTES = 1024 * 1024;

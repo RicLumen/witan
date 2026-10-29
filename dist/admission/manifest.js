@@ -78,24 +78,3 @@ export function verifyCallDocs(snapshot, manifest, files) {
         return { ok: false, reason: 'call documents differ from snapshot manifest (same-call mutation)' };
     return { ok: true };
 }
-/** Resume rebuild (spec §6): persisted manifest + contents must re-hash identically, else refuse. */
-export function rebuildCallInputs(persisted, files) {
-    // Self-consistency first: a persisted entry tampered in place (id
-    // unchanged) must be rejected even though the rebuilt-from-files
-    // manifest would still match — the persisted list itself is corrupt.
-    if (manifestIdForEntries(persisted.entries) !== persisted.id) {
-        return { ok: false, reason: 'persisted manifest entries inconsistent with manifest id' };
-    }
-    let rebuilt;
-    try {
-        rebuilt = createManifest(files);
-    }
-    catch (err) {
-        return { ok: false, reason: err.message };
-    }
-    if (rebuilt.id !== persisted.id)
-        return { ok: false, reason: 'rebuilt documents do not match persisted manifest' };
-    if (rebuilt.entries.length !== persisted.entries.length)
-        return { ok: false, reason: 'manifest entry count mismatch' };
-    return { ok: true };
-}

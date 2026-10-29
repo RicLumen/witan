@@ -42,11 +42,3 @@ export declare function verifyCallDocs(snapshot: CallSnapshot, manifest: Documen
     ok: boolean;
     reason?: string;
 };
-/** Resume rebuild (spec §6): persisted manifest + contents must re-hash identically, else refuse. */
-export declare function rebuildCallInputs(persisted: DocumentManifest, files: {
-    name: string;
-    content: string;
-}[]): {
-    ok: boolean;
-    reason?: string;
-};

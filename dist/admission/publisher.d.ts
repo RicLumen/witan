@@ -1,17 +1,4 @@
 import { type DocumentManifest } from './manifest.js';
-export interface ViewSection {
-    /** Role prefix: 'own' | 'public' | 'feedback' (any non-empty segment works). */
-    prefix: string;
-    files: {
-        name: string;
-        content: string;
-    }[];
-}
-/** Assemble a view's file list with role prefixes; rejects prefix/name collisions. */
-export declare function buildViewFiles(sections: ViewSection[]): {
-    name: string;
-    content: string;
-}[];
 export interface PublishedDocs {
     dir: string;
     manifest: DocumentManifest;
