@@ -39,15 +39,3 @@ export declare class NullEmbeddingProvider implements EmbeddingProvider {
     describe(): EmbeddingSpec;
     embed(_texts: string[]): Promise<null>;
 }
-/**
- * 确定性测试替身：按预设向量返回。
- * vectors[i] 对应 texts[i]；长度不足时返回 null（模拟失败）。
- */
-export declare class FakeEmbeddingProvider implements EmbeddingProvider {
-    private readonly vectors;
-    private readonly spec;
-    readonly name = "fake";
-    constructor(vectors: number[][], spec?: EmbeddingSpec);
-    describe(): EmbeddingSpec;
-    embed(texts: string[]): Promise<number[][] | null>;
-}

@@ -52,8 +52,6 @@ export declare function rankCandidates(agg: Map<string, CandidateScore>): Ranked
  * 返回受保护的 proposal_id/direction_id 集合。
  */
 export declare function majorityProtected(ranked: RankedCandidate[], validVotes: number): Set<string>;
-/** 平票检测：主分、次分都相同的连续组。 */
-export declare function detectTieGroups(ranked: RankedCandidate[]): RankedCandidate[][];
 export interface QuorumCheck {
     ok: boolean;
     reason?: string;

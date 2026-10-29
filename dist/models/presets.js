@@ -121,6 +121,7 @@ export function presetEntry(preset) {
  * always refused (instantiation only creates new sources).
  */
 export function planInstantiation(rawFile, presetId, asName) {
+    validatePresets();
     const preset = findPreset(presetId);
     if (!preset) {
         throw new Error(`Unknown preset "${presetId}". Available presets: ${PRESETS.map((p) => p.id).join(', ')}`);
@@ -146,6 +147,7 @@ export function presetAuthLabel(preset) {
     return 'subscription login';
 }
 export async function runPresetsCommand(opts) {
+    validatePresets();
     if (opts.json) {
         // Serialize the preset data model itself: only fields that are set.
         console.log(JSON.stringify(PRESETS.map((p) => {

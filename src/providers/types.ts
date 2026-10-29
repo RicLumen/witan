@@ -81,14 +81,6 @@ export interface ProviderCallOptions {
   onCallSnapshot?: (snap: { snapshot: import('../admission/manifest.js').CallSnapshot; manifest: import('../admission/manifest.js').DocumentManifest }) => void;
 }
 
-/** Quota hints for scheduling (free tiers are thin). */
-export interface QuotaHints {
-  /** Requests per minute, if known. */
-  rpm?: number;
-  /** Requests per day, if known. */
-  rpd?: number;
-}
-
 /**
  * Receipt usage (S0 unified API access spec §5): token counts as the
  * receipt reports them. Fields are optional because a receipt may report

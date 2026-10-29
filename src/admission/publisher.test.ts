@@ -2,22 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildViewFiles, publishCallDocs } from './publisher.js';
-
-describe('buildViewFiles', () => {
-  it('prefixes sections and rejects collisions and bad prefixes', () => {
-    const files = buildViewFiles([
-      { prefix: 'own', files: [{ name: 'brief.md', content: 'a' }] },
-      { prefix: 'public', files: [{ name: 'summary.md', content: 'b' }] },
-    ]);
-    expect(files.map((f) => f.name)).toEqual(['own/brief.md', 'public/summary.md']);
-    expect(() => buildViewFiles([
-      { prefix: 'own', files: [{ name: 'x.md', content: 'a' }] },
-      { prefix: 'own', files: [{ name: 'x.md', content: 'b' }] },
-    ])).toThrow(/duplicate/);
-    expect(() => buildViewFiles([{ prefix: '../escape', files: [] }])).toThrow(/invalid view prefix/);
-  });
-});
+import { publishCallDocs } from './publisher.js';
 
 describe('publishCallDocs', () => {
   it('writes files and verifies them against the manifest', () => {

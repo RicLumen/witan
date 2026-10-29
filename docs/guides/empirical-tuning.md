@@ -26,7 +26,8 @@ witan tune --tasks ./tasks.json --grid ./grid.json --out ./tuning-report
 - `--tasks`：任务集 JSON（数组），省略则用内置任务集。
 - `--grid`：网格 JSON `{maxRounds: [...], efforts: [...]}`，其中
   `efforts` 用 `null` 表示“不填档位”；省略则用轮数 1/2/3 × 默认档位。
-- `--mock`：全部参与者走 mock transport，不耗额度（冒烟用）。
+- `--mock`：全部参与者走 mock transport，不耗额度、不持状态锁（冒烟用）。
+- 真实运行与 `witan deliberate`、MCP 共用状态目录的单写者锁和 `quota.json`。锁被占用时直接退出。日配额把某一格整轮挡死（该轮每个错误都是 Daily quota exhausted）之后，尚未开始的任务记为 blocked，不再调用模型。结果只是 `partial` 时，下一格仍会启动一次；若这一格也被整轮挡死，其后的任务才不再调用。审议者与决策者不在同一配额组时，决策者配额耗尽不会挡住下一格的审议者调用。SIGINT/SIGTERM 会中止网格、回收 CLI 子进程并释放锁。配置里的 gateway 参与者走与 deliberate 相同的 gateway context。`WITAN_STATE_VOLATILE=1` 不落盘、不持锁，但本次进程内仍共用内存账本。
 - `-c/--config`：witan 配置文件路径（默认 `~/.witan/config.yaml`）。
 - 输出：`report.md`（人类可读表格 + 观测与建议）与 `report.json`
   （同一数据的机器可读版 + 配置快照 + 每任务原始判定）。
@@ -54,8 +55,8 @@ const report = await runTuningGrid({
 console.log(renderReportMarkdown(report));
 ```
 
-`witan tune` CLI（切片 2）将把上述调用包成命令行：读任务集与网格
-配置文件，写 `report.md` + `report.json`。
+`witan tune` 已把上述调用包成命令行：读任务集与网格配置文件，写
+`report.md` + `report.json`。未注入 `ledger` 时，每格自建内存账。
 
 ## 怎么读报告
 

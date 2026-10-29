@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  checkResumedConnectionBinding, projectFrozenParticipant, validateCheckpoint, type Checkpoint,
+  checkResumedConnectionBinding, projectFrozenParticipant, validateCheckpoint,
 } from './checkpoint.js';
 import { QuotaScheduler } from './scheduler.js';
 

@@ -5,12 +5,23 @@
  * 安全门：真实模型运行前打印分发次数上界并要求确认（--yes 跳过，
  * --mock 不耗额度故不确认；非交互终端且无 --yes 时拒绝执行，
  * 避免静默烧额度）。
+ *
+ * 确认之后、第一次模型调用之前持有与 deliberate / MCP 相同的状态
+ * 锁，并把整网的调用记入同一本 quota 账本。--mock 不持锁、不记账；
+ * WITAN_STATE_VOLATILE=1 不持锁、不落盘，但本次进程内仍共用内存账本。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { QuotaLedger } from '../deliberation/scheduler.js';
+import { gatewayCreateProvider } from '../gateway/create-provider.js';
+import { ensureStateDir } from '../persistence/durable-fs.js';
+import { PersistenceHealth } from '../persistence/health.js';
+import { isVolatileOptIn, resolveStateDir, StateLock } from '../persistence/state-dir.js';
+import { FileQuotaStore } from '../persistence/stores.js';
 import { createProvider as factoryCreateProvider } from '../providers/factory.js';
 import { MockProvider } from '../providers/mock.js';
+import { abortError, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { version as witanVersion } from '../version.js';
 import { CORPUS_VERSION, TUNING_CORPUS_V1 } from './corpus.js';
 import { renderReportMarkdown } from './report.js';
@@ -75,14 +86,29 @@ export function estimateCallUpperBound(grid, taskCount, deliberatorCount) {
     const perRun = deliberatorCount * Math.max(...grid.maxRounds) + 3;
     return cells * taskCount * perRun;
 }
-async function promptConfirm(question) {
+async function promptConfirm(question, signal) {
+    throwIfAborted(signal);
     if (!process.stdin.isTTY) {
         throw new Error('refusing real-model tuning on a non-interactive terminal without --yes');
     }
     const rl = createInterface({ input: process.stdin, output: process.stdout });
+    let settled = false;
     try {
-        const answer = await new Promise((resolve) => {
-            rl.question(`${question} [y/N] `, resolve);
+        const answer = await new Promise((resolve, reject) => {
+            const onAbort = () => {
+                if (settled)
+                    return;
+                settled = true;
+                reject(abortError(signal));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            rl.question(`${question} [y/N] `, (value) => {
+                if (settled)
+                    return;
+                settled = true;
+                signal?.removeEventListener('abort', onAbort);
+                resolve(value);
+            });
         });
         return answer.trim().toLowerCase() === 'y';
     }
@@ -90,32 +116,74 @@ async function promptConfirm(question) {
         rl.close();
     }
 }
+/**
+ * --mock：不记账。volatile：进程内一本内存账，不碰状态目录。
+ * 其余：持锁并使用 durable quota.json。锁在确认通过之后才拿，
+ * 拒绝执行或配置错误不会占住写者。
+ */
+async function withTuneLedger(opts, fn) {
+    if (opts.mock)
+        return fn(undefined);
+    if (isVolatileOptIn())
+        return fn(new QuotaLedger());
+    const dir = resolveStateDir();
+    ensureStateDir(dir);
+    const lock = StateLock.acquire(dir);
+    let handedOff = false;
+    try {
+        const health = new PersistenceHealth('durable');
+        const ledger = new QuotaLedger({
+            persistence: new FileQuotaStore(join(dir, 'quota.json'), health),
+            health,
+        });
+        if (opts.onLock) {
+            opts.onLock(lock);
+            handedOff = true;
+        }
+        return await fn(ledger);
+    }
+    finally {
+        if (!handedOff)
+            lock.release();
+    }
+}
 export async function runTuneCommand(opts) {
     const tasks = opts.tasksPath ? loadTasksFile(opts.tasksPath) : TUNING_CORPUS_V1;
     const corpusVersion = opts.tasksPath ? `file:${basename(opts.tasksPath)}` : CORPUS_VERSION;
     const grid = opts.gridPath ? parseGridFile(JSON.parse(readFileSync(opts.gridPath, 'utf-8'))) : DEFAULT_GRID;
-    const createProvider = opts.mock
-        ? (id) => new MockProvider(id)
-        : factoryCreateProvider;
     if (!opts.mock && !opts.yes) {
         const upper = estimateCallUpperBound(grid, tasks.length, opts.baseConfig.roles.deliberators.length);
         const confirmed = opts.confirm ? await opts.confirm() : await promptConfirm(`Tuning grid: ${grid.maxRounds.length * grid.efforts.length} cells × ${tasks.length} tasks, ` +
-            `up to ~${upper} model calls (upper bound). Proceed?`);
+            `up to ~${upper} model calls (upper bound). Proceed?`, opts.signal);
         if (!confirmed)
             throw new Error('tune aborted by user');
     }
-    const report = await runTuningGrid({
-        tasks,
-        grid,
-        baseConfig: opts.baseConfig,
-        createProvider,
-        corpusVersion,
-        witanVersion,
+    throwIfAborted(opts.signal);
+    // Same wiring as deliberate: gateway participants need the host
+    // context. A connection-less config keeps the default factory.
+    // Built after the confirmation gate, and only once the state lock
+    // is held, so a declined or lock-blocked run does not open the
+    // credential store.
+    return withTuneLedger(opts, async (ledger) => {
+        const createProvider = opts.mock
+            ? (id) => new MockProvider(id)
+            : (gatewayCreateProvider(opts.baseConfig) ?? factoryCreateProvider);
+        const report = await withAbortSignal(opts.signal, () => runTuningGrid({
+            tasks,
+            grid,
+            baseConfig: opts.baseConfig,
+            createProvider,
+            corpusVersion,
+            witanVersion,
+            ledger,
+            signal: opts.signal,
+        }));
+        throwIfAborted(opts.signal);
+        mkdirSync(opts.outDir, { recursive: true });
+        const reportPath = join(opts.outDir, 'report.md');
+        const jsonPath = join(opts.outDir, 'report.json');
+        writeFileSync(reportPath, renderReportMarkdown(report));
+        writeFileSync(jsonPath, JSON.stringify(report, null, 2));
+        return { reportPath, jsonPath };
     });
-    mkdirSync(opts.outDir, { recursive: true });
-    const reportPath = join(opts.outDir, 'report.md');
-    const jsonPath = join(opts.outDir, 'report.json');
-    writeFileSync(reportPath, renderReportMarkdown(report));
-    writeFileSync(jsonPath, JSON.stringify(report, null, 2));
-    return { reportPath, jsonPath };
 }

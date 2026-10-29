@@ -9,7 +9,13 @@ function probeUnshare(): boolean {
   try {
     execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
-  } catch {
+  } catch (err) {
+    // Local dev skips when user namespaces are unavailable. CI sets
+    // WITAN_REQUIRE_SANDBOX=1 so a failed probe cannot pass as a skip.
+    if (process.env.WITAN_REQUIRE_SANDBOX === '1') {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`WITAN_REQUIRE_SANDBOX=1 but unshare user+mount namespaces are unavailable: ${detail}`);
+    }
     return false;
   }
 }
@@ -18,14 +24,22 @@ function probeUnshare(): boolean {
 // sandboxed (the docs dir exists only inside the sandbox), then reads the
 // published doc at the in-sandbox path. No credential needed; proves the
 // provider integration path (publish -> wrapper -> run -> cleanup) end to end.
+// Shell builtins only. Inside the sandbox /proc/self/exe names this
+// script; Ubuntu rust-coreutils would refuse cat/ls as a different binary.
 const fakeScript = `#!/bin/sh
-echo "PROMPT-START"
-cat
-echo "PROMPT-END"
-if ls /tmp/docs >/dev/null 2>&1; then echo "SANDBOXED"; else echo "DIRECT"; fi
-echo "DOCS-START"
-cat /tmp/docs/brief.md
-echo "DOCS-END"
+printf '%s\\n' "PROMPT-START"
+while IFS= read -r line || [ -n "$line" ]; do
+  printf '%s\\n' "$line"
+done
+printf '%s\\n' "PROMPT-END"
+if [ -d /tmp/docs ]; then printf '%s\\n' "SANDBOXED"; else printf '%s\\n' "DIRECT"; fi
+printf '%s\\n' "DOCS-START"
+if [ -f /tmp/docs/brief.md ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\\n' "$line"
+  done < /tmp/docs/brief.md
+fi
+printf '%s\\n' "DOCS-END"
 exit 0
 `;
 
@@ -174,13 +188,25 @@ describe.skipIf(!probeUnshare())('ClaudeCodeProvider restricted-read mode', () =
     writeFileSync(join(homeDir, 'secret.txt'), 'HOME-SECRET');
     const real = join(binDir, 'real-claude');
     writeFileSync(real, `#!/bin/sh
-echo "PROMPT-START"
-cat
-echo "PROMPT-END"
-echo "DOCS-START"
-cat /tmp/docs/brief.md
-echo "DOCS-END"
-cat ${homeDir}/secret.txt 2>/dev/null || echo "SECRET-DENIED"
+printf '%s\\n' "PROMPT-START"
+while IFS= read -r line || [ -n "$line" ]; do
+  printf '%s\\n' "$line"
+done
+printf '%s\\n' "PROMPT-END"
+printf '%s\\n' "DOCS-START"
+if [ -f /tmp/docs/brief.md ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\\n' "$line"
+  done < /tmp/docs/brief.md
+fi
+printf '%s\\n' "DOCS-END"
+if [ -r '${homeDir}/secret.txt' ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\\n' "$line"
+  done < '${homeDir}/secret.txt'
+else
+  printf '%s\\n' "SECRET-DENIED"
+fi
 exit 0
 `, 'utf8');
     chmodSync(real, 0o755);

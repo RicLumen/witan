@@ -1,0 +1,34 @@
+/**
+ * Completion stop reasons for API transports.
+ *
+ * OpenAI chat completions report `finish_reason`; Gemini reports
+ * `finishReason`, and a prompt-level `blockReason` when there is no
+ * candidate. A token-limit or content-filter stop is not a complete
+ * answer. Throwing reuses the existing per-attempt failure path
+ * (v1 records `ok: false`; v2 counts the call absent) instead of
+ * adding a protocol status. The partial text is not returned.
+ * Reported usage is attached so the attempt is still settled.
+ *
+ * A missing reason is not a failure. Compatible endpoints often omit
+ * the field; treating omission as truncation would reject complete
+ * replies.
+ *
+ * `anthropic-api` is not implemented, so nothing reads `stop_reason`.
+ * CLI stdout does not carry an equivalent field: codex JSONL exposes
+ * the agent message text, and claude `--print` is plain text.
+ */
+import type { ProviderReceipt } from '../types.js';
+export type IncompleteGenerationKind = 'token_limit' | 'content_filter';
+export declare class IncompleteGenerationError extends Error {
+    readonly kind: IncompleteGenerationKind;
+    /** Upstream value, unchanged apart from being the string that was reported. */
+    readonly stopReason: string;
+    /**
+     * Receipt for the attempt that stopped early. Carries reported usage
+     * when the endpoint sent it. Never includes the partial text.
+     */
+    readonly receipt?: ProviderReceipt;
+    constructor(transport: string, kind: IncompleteGenerationKind, stopReason: string, receipt?: ProviderReceipt);
+}
+/** Throws when the reported stop means the answer is not complete. */
+export declare function assertCompleteGeneration(transport: string, stopReason: string | null | undefined, receipt?: ProviderReceipt): void;

@@ -9,7 +9,7 @@
  * - 失败模型：每调用隔离；终态走 §3 completed/blocked/deadlock（R-25 判别 union）。
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
-import type { AIProvider, ChatMessage } from '../providers/types.js';
+import type { AIProvider } from '../providers/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import type { PendingStage } from '../deliberation/checkpoint.js';
@@ -97,4 +97,4 @@ export declare function selectCritic(d: Direction, E: string[], available: Map<s
     independent: boolean;
 };
 export declare function deliberateV2(topic: string, config: WitanConfig, opts?: ConsensusOptions): Promise<ConsensusResultV2>;
-export type { ChatMessage };
+export {};

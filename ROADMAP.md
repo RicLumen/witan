@@ -1,6 +1,6 @@
 # Witan 路线图
 
-> 核对日期：2026-10-24；P3 基于 main f7e9d57 为历史基线。产品版本以 package.json 为单一来源，发布里程碑见 CHANGELOG 的发布记录。本文是规划，不是交付承诺。
+> 核对日期：2026-10-29；P3 基于 main f7e9d57 为历史基线。产品版本以 package.json 为单一来源，发布里程碑见 CHANGELOG 的发布记录。当前集成分支是 `dev`。本文是规划，不是交付承诺。
 
 ## 已实现与有限支持
 
@@ -8,9 +8,9 @@
 | --- | --- |
 | Protocol v1 | 盲答、交叉质疑、总结、核验、决策；冻结维护 |
 | Protocol v2 | 六阶段共识、风险与确认包；仍有[逐项限制](docs/reviews/status.md) |
-| CLI/MCP | CLI 开发入口和 stdio 异步 job 已实现；终态 job / handoff / quota 持久化与重启恢复已实现（`docs/architecture/persistence.md`） |
-| 状态持久化 | 终态 job、handoff 事件日志、quota 账本落盘与重启恢复（PR #15）；运行中 job 不落盘、不恢复，审议中途断点续跑未实现 |
-| Provider | API 与 mock 可进入零工具审议；CLI 适配器存在但不满足准入；不支持原生 anthropic-api/gemini-cli |
+| CLI/MCP | CLI 开发入口和 stdio 异步 job 已实现；终态 job / handoff / quota 持久化与重启恢复已实现（`docs/architecture/persistence.md`）。另有 `witan tune` 与 `witan auth` |
+| 状态持久化 | 终态 job、handoff 事件日志、quota 账本落盘与重启恢复（PR #15）。运行中 job 不作为 running 恢复；阶段边界断点与 `resume_deliberation` 已实现（PR #44–#46） |
+| Provider | openai-compatible、gemini-api、gateway、mock 以无工具声明进入审议；claude-code 仅在 `restricted_read` 且证据匹配时准入；codex-cli 不能准入；不支持原生 anthropic-api/gemini-cli |
 | 文档治理 | P1/P2 已分别通过 PR #1/#2 合并，架构、指南、历史索引与台账已建立 |
 | 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 已在 PR 与各分支推送多次运行通过，独立 Review 按 PR 执行；v0.4.0 已按[发布流程](docs/development/release-process.md)正式发布（2026-10-23） |
 
@@ -40,10 +40,22 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 ## 尚未实现的产品工作
 
-4. 审议进行中的阶段状态机断点续跑（终态 job / handoff / quota 的持久化与重启恢复已交付，见上表「状态持久化」行与 [persistence](docs/architecture/persistence.md)）。切片 1（PR #44，已合并）、切片 2（PR #45，已合并）、切片 3（`resume_deliberation` 工具 + checkpointed 视图 + 暂停语义 + v2 pending 消费，实现完成，PR 待开；spec 见 [checkpoint-resume](docs/protocols/checkpoint-resume.md)，状态 implemented）。
+4. ~~审议进行中的阶段状态机断点续跑~~ ✅ 已实现。终态 job / handoff / quota 的持久化见上表。切片 1–3 均已合并（PR #44、#45、#46：`resume_deliberation`、checkpointed 视图、暂停语义、v2 pending）。spec 见 [checkpoint-resume](docs/protocols/checkpoint-resume.md)。CLI 仍无 `witan resume`。
 5. ~~HIL 交接流程，处理 Host 到不了的软件或实体环境。~~ ✅ 已实现（随 v0.5.0 发布；spec 见 [hil-handoff](docs/protocols/hil-handoff.md)，指南见 [handoff-and-hil](docs/guides/handoff-and-hil.md)）。
-6. 网关专用适配预设；在原生路径完善后再考虑。
+6. 网关专用适配：magpie 本地预设（S2）与 `gateway` transport / 原生认证（S3）已有代码，见下方 S0–S4。cc-switch 式聚合端点以及「生产接入已就绪」仍未锁定（统一 API spec 为 draft）。
 7. ~~模型思考强度可调：`reasoning_effort` 按 participant 预设在配置里，v1/v2 都要支持（属 provider 层配置，不改变 v1 的协议阶段与输出）。设计要点：不做归一化档位，直接透传**模型原生档位值**（如 GPT 的 xhigh）——此承诺仅限能力目录中已核实的模型/transport 组合；目录外或未核实的标为 unknown，不假装支持。witan 维护模型能力目录（含各模型原生选项，参考 cc-switch 的 model capabilities 做法；目录元数据与端点实时发现分开标注）；`witan models` 发现时带出各模型的原生选项，UI 上先选模型再选档位；换模型时校验档位有效性，无效则不发送该参数（回落 provider 默认）并报告请求值与实际生效值；命名与协议开销参数 `effort`（轮数）区分。~~ ✅ 已实现（spec PR #32；三切片 PR #33/#34/#35；随 v0.6.0 正式发布（2026-10-24）；spec 见 [reasoning-effort-runtime](docs/protocols/reasoning-effort-runtime.md)）。
-8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括上面的思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness 核心 + 初始任务集，spec 见 [empirical-tuning](docs/protocols/empirical-tuning.md) 状态 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)，PR #47 待合）；切片 2（`witan tune` CLI）进行中，分支 `feature/empirical-tuning-cli`；真实模型试点待负责人定规模。
+8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness + 初始任务集）与切片 2（`witan tune`）已合并（PR #47、#48；spec 仍为 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)）。真实模型试点的规模仍待负责人决定，默认值尚未按实测改写。
+
+## 统一 API 接入（S0–S4）
+
+契约在 [unified-api-access](docs/protocols/unified-api-access.md)，状态仍为 draft。锁定前不把下列切片说成生产接入已就绪。S5 试点规模仍在 spec 的「待用户定」里。
+
+| 切片 | 已在 `dev` 落地的内容 |
+| --- | --- |
+| S0 | 统一 API 接入契约文档（PR #55） |
+| S1 | 结构化 attempt receipts、v1 MCP `receipts`、`receipt_source: gateway`（PR #56、#61） |
+| S2 | `witan models --preset magpie`（PR #57） |
+| S3 | 凭据存储、`witan auth`、`gateway` transport、CLI/MCP gateway context；不可用认证降级为该参与者的 `no_auth`（PR #59、#63、#74） |
+| S4 | 订阅池声明字段、账本观测、MCP `quota_pools`（PR #58、#62） |
 
 每项独立确认范围并先写 Spec。源码模块化属于 P4 独立议题，不能作为整理文档的附带改动。新成员可从台账中证据明确的限制项入手，由 RicLumen 决定产品优先级与架构取舍。

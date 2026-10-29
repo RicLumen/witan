@@ -1,4 +1,5 @@
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { assertCompleteGeneration } from './stop-reason.js';
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
  * carries the upstream status, the structured code, and the actual
@@ -71,27 +72,27 @@ export class GatewayApiProvider {
         catch {
             throw new Error('gateway upstream returned a non-JSON chat response');
         }
-        const text = parsed.choices?.[0]?.message?.content ?? '';
+        const choice = parsed.choices?.[0];
+        const usage = parsed.usage;
+        const receipt = {
+            requestedModel: this.model,
+            reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
+            usage: {
+                input: usage?.prompt_tokens,
+                output: usage?.completion_tokens,
+                cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
+                reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
+                basis: usage ? 'reported' : 'unknown',
+            },
+            responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
+            source: this.receiptSource ?? 'unknown',
+            attempts: res.attempts,
+        };
+        assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
+        const text = choice?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from gateway endpoint');
-        const usage = parsed.usage;
-        return {
-            text,
-            receipt: {
-                requestedModel: this.model,
-                reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
-                usage: {
-                    input: usage?.prompt_tokens,
-                    output: usage?.completion_tokens,
-                    cached: usage?.prompt_tokens_details?.cached_tokens ?? undefined,
-                    reasoning: usage?.completion_tokens_details?.reasoning_tokens ?? undefined,
-                    basis: usage ? 'reported' : 'unknown',
-                },
-                responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
-                source: this.receiptSource ?? 'unknown',
-                attempts: res.attempts,
-            },
-        };
+        return { text, receipt };
     }
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);

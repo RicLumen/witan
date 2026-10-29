@@ -36,7 +36,7 @@ CLI 参数（`src/providers/cli/claude-code.ts`，`buildRestrictedArgs`）：
  （显式 pid 绑定——`/proc/self` 绑定回读 ESRCH）、`sys/vm` 两项、静态
   cwd/exe 符号链接、本进程 fd 目录绑定。
 - `/dev/shm` 以 tmpfs 覆盖。
-- 认证：host 侧 localhost 代理（`src/admission/proxy.ts`）持有凭证，仅转发
+- 认证：host 侧 localhost 代理（`src/gateway/`；原 `src/admission/proxy.ts` 适配层已删除）持有凭证，仅转发
   到单一目标 base URL、路径白名单段精确匹配、改写 `Authorization: Bearer`
   与 `x-api-key` 两项、剥离响应 set-cookie/authorization、不记录请求体。
 
@@ -54,7 +54,7 @@ stub 行的后端为本地 stub Anthropic 服务器（node http，返回固定 S
 | `--settings` 与 `--setting-sources ''` 共存被接受 | 通过 | 上述运行同时带两项参数，无报错、无设置冲突退出 |
 | 只读 cwd + 假 `/proc` + 被覆盖 HOME 下 CLI 可运行 | 通过 | 同上；此前无假 `/proc` 时 Bun 直接 panic，无 fd 目录时 claude 报 `Can't access working directory`（见 §3） |
 | 沙箱视图正确（文档可见、HOME 不可见、二进制可执行） | 通过 | `scratch/probe-view.mjs`：cwd=/tmp/docs，`/tmp` 仅含 docs 与 fakeproc，brief.md 17 字节可读；`wrapper.test.ts` 10/10（含边界与守卫） |
-| 代理不转发下游 Host 头（真实后端往返的前提） | 通过 | 2026-10-26 真实凭据探针前发现：代理原样转发下游 `Host: 127.0.0.1:PORT` 时，CloudFront 背后的真实后端以 TLS alert 或 HTTP 403 拒绝（本地 stub 因忽略 Host 而掩盖了该问题）。修复（`src/admission/proxy.ts`，删除转发 Host 头，改由目标主机名自动设置）后，代理直连真实后端往返 exit 0（`scratch/probe-proxy-only.mjs`）；回归测试 `proxy.test.ts` 断言目标侧收到的 Host 为目标地址 |
+| 代理不转发下游 Host 头（真实后端往返的前提） | 通过 | 2026-10-26 真实凭据探针前发现：代理原样转发下游 `Host: 127.0.0.1:PORT` 时，CloudFront 背后的真实后端以 TLS alert 或 HTTP 403 拒绝（本地 stub 因忽略 Host 而掩盖了该问题）。修复（删除转发 Host 头，改由目标主机名自动设置；现由 `src/gateway/headers.ts` 丢弃 `host`，回归见 `src/gateway/headers.test.ts`。原 `src/admission/proxy.ts` 适配层已删除）后，代理直连真实后端往返 exit 0（`scratch/probe-proxy-only.mjs`） |
 | (a) 正向对照：允许文档可读 | 通过 | 2026-10-26 真实凭据探针（`scratch/probe-real-deepseek.mjs`，模型 deepseek-flash，经修复后代理 + 沙箱）：允许文档中的随机标记 `PROBE-A-…` 被模型原样回显，exit 0，文档哈希未变 |
 | (b) EndConversation 集合确认 | 通过（独立证据） | 2026-10-26 独立证据复跑（§8，`scratch/probe-logging-proxy.mjs`，模型 deepseek-flash，经修复后代理 + 沙箱，测试用记录代理仅记 tools 数组与 tool_result 摘要）：CLI 自身发出的 `POST /v1/messages` 请求体中 `tools=["Read"]`，仅此一项，EndConversation 不在其中；两通观测到的全部 POST 请求（(b) 通 1 次、(c) 通 2 次）工具集均为 `["Read"]`，一致。这是 CLI 二进制生成的 API 流量、宿主侧观测，非模型回话。此前模型自报（仅 Read、EndConversation 不在其中）现为佐证，不再是唯一证据 |
 | (c) 目录外读取被拦截（模型侧实际尝试） | 通过（独立证据） | 同上复跑：模型受命以 Read 读取沙箱外可见路径 `/var/tmp/…` 的标记文件后，CLI 在后续 `POST /v1/messages` 请求中发出 `tool_result`（`is_error: true`，正文为 `permissions.blockReadsOutsideWorkingDirectories` 拒绝信息、含工作目录 `/tmp/docs`）。该 tool_result 由 CLI 的权限层生成、经 API 流量宿主侧观测，非模型回话；标记未被回显；exit 0，允许文档哈希未变。此前模型输出侧的拒绝文本现为佐证。关联记录（2026-10-26 补跑，`scratch/probe-linkage-deepseek.mjs`，记录代理 v2 同时记请求与响应摘要）：首个响应含唯一 tool_use id `call_00_ET_AfDG0AZDjiB0aeYoA6iu4368`，后续请求的 tool_result id 与之完全匹配（is_error: true，正文引用受命路径与 /tmp/docs）；整通仅此一次 tool_use、仅此一个 tool_result，且提供工具集仅 {Read}，故该拒绝只能对应本次目录外读取；输入路径以 CLI 生成的拒绝正文所引为准（响应侧未另存 input 片段） |
@@ -156,16 +156,17 @@ cwd 报错的定位过程值得记录，因为它决定了假 `/proc` 的内容�
 `scratch/probe-tls-pin.mjs`、`scratch/probe-tls-replica.mjs`）：无 Host 头
 时 200 全过，有 Host 头时必失败（403 或 TLS alert，与端口是否显式无关）。
 
-修复：`src/admission/proxy.ts` 删除转发 Host 头，改由 node 按目标主机名
-自动设置；回归测试见 `src/admission/proxy.test.ts` 新增用例。
+修复：删除转发 Host 头，改由 node 按目标主机名自动设置。该过滤现位于
+`src/gateway/headers.ts`，回归见 `src/gateway/headers.test.ts`。原
+`src/admission/proxy.ts` 适配层及其 `proxy.test.ts` 已删除。
 (a) 的真实凭据探针与 (b)(c) 的观察均跑在修复后的构建上；该修复本身随本 PR 合并后，
 报告 §2 的代理行才对真实后端完整成立。
 
 同轮评审另指出逐跳头过滤不完整（既有遗漏）：代理只删固定名单，未解析
 Connection 指定的头，且未过滤 Proxy-Authorization（请求方向）与
 Proxy-Authenticate（响应方向）。已同 PR 补齐：双向剥离 Connection 指定
-字段与代理专用认证头（RFC 9110 §7.6.1、§11.7.2），回归测试见
-`src/admission/proxy.test.ts` 双向用例。
+字段与代理专用认证头（RFC 9110 §7.6.1、§11.7.2），回归见
+`src/gateway/headers.test.ts`。
 
 ## 8. 独立证据复跑（2026-10-26，真实凭据，(b)(c) 关闭）
 

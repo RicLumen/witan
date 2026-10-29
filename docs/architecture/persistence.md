@@ -31,10 +31,10 @@ applies_to: release/v0.4
 
 ## 非目标
 
-- **审议中途恢复**：不做阶段级断点续跑。v1/v2 协议的阶段边界不落中间态；理由：阶段内是进行中的模型调用，部分输出的语义属于协议运行时而非事实记录，续跑会改变协议语义（票面、账本都要能从一致点重放，是 R-19 级别的独立工程）。本项的恢复语义见「恢复语义」。
+- **审议中途恢复**：本 spec 不做阶段级断点。运行中 job 仍不作为 running 落盘。阶段边界断点与 `resume_deliberation` 由后续的 [checkpoint-resume](../protocols/checkpoint-resume.md) 实现（PR #44–#46），不改本文件的终态恢复语义。
 - 跨机器共享状态、多写者并发（单写者由锁保证，见「锁与单写者」）。
 - 状态数据的加密、签名、身份认证（与 handoff spec 非目标一致；目录/文件权限见「存储布局」）。
-- CLI 一次性 `witan deliberate` 的 job 落盘（进程即用即走；但它与 server 共享 quota 纪律，见「锁与单写者」）。
+- CLI 一次性 `witan deliberate` / `witan tune` 的 job 落盘（进程即用即走；但两者与 server 共享 quota 纪律，见「锁与单写者」）。
 - 数据库引入（SQLite 等）：本项用文件存储；数据量级（单用户本地工具）不支撑引入 DB 的复杂度。
 
 ## 设计
@@ -47,7 +47,7 @@ applies_to: release/v0.4
 | --- | --- | --- |
 | `jobs.json` | `{schema_version, jobs: [...]}`，数组序 = 插入序 | 同步原子替换（见「耐久协议」） |
 | `handoffs.jsonl` | 事件流，每行一个事件、每行以 `\n` 结尾，事件带 `v: 1` | 同步 append + fsync |
-| `quota.json` | `{schema_version, day_counts, limits, last_call_at, cooldown_until}` | 同步原子替换 |
+| `quota.json` | `{schema_version, day_counts, limits, pools, last_call_at, cooldown_until}`。`pools` 是按账本键存放的订阅池观测（S4）；旧快照没有该字段时视为没有观测 | 同步原子替换 |
 | `lock` | `{pid, started_at}` | 排他创建，退出时删除 |
 
 ### 耐久协议（崩溃模型与写顺序）
@@ -168,7 +168,7 @@ running job 不落盘是刻意取舍：伪造一条「interrupted」终态记录
 
 - **同一状态目录同时只有一个写者**，由 `lock` 排他保证，MCP server 与 CLI 共用同一把锁：
   - MCP server：启动持锁、全程持有、退出释放。
-  - CLI `witan deliberate`（会消耗 quota）：启动时持锁，锁被占 ⇒ 报错退出（说明 server 正在运行、两者共享账户 quota 不能并发记账）。last-writer-wins 方案**否决**：整表覆盖会吞掉另一进程的多次记账与收紧限额，不是「少记个别计数」。
+  - CLI `witan deliberate` 与 `witan tune`（会消耗 quota）：启动时持锁，锁被占 ⇒ 报错退出（说明已有写者在运行、共享账户 quota 不能并发记账）。`tune` 在花费确认之后、第一次模型调用之前持锁，跑完整张网格；完成、失败和中断都释放。`--mock` 不记账、不持锁。`WITAN_STATE_VOLATILE=1` 不持锁、不落盘，但本次进程内的网格仍共用一本内存账。last-writer-wins 方案**否决**：整表覆盖会吞掉另一进程的多次记账与收紧限额，不是「少记个别计数」。
   - CLI `witan state export`：只读，不持锁（见「接口影响」的并发读口径）。
 - 一次性 CLI 命令的 job 不落盘（非目标），但其 quota 记账走同一 `quota.json`、同一提交纪律。
 
@@ -187,7 +187,7 @@ running job 不落盘是刻意取舍：伪造一条「interrupted」终态记录
 5. **版本门**：任一状态文件版本改为 99 → 启动拒绝、报错含文件名与版本号、文件未被改动、锁已释放。
 6. **保留政策**：预置 10,000 单 → 已有单的 `create_handoff` 重试仍返回既有单（其 job 已驱逐的情形一并测）、其 disposition/receipt 仍可追加、新建单报错且无任何一单被删；终态 job 超 100 时跨重启驱逐口径与内存一致（最旧先逐、finishedAt 并列时插入序定先后）。
 7. **模式诚实**：只读状态目录 + durable ⇒ 启动失败且报错指明原因与 volatile 的显式开启方式；`WITAN_STATE_VOLATILE=1` ⇒ 纯内存运行、全部变更响应带 `persistence: "volatile"`、状态目录无任何文件产生；运行中磁盘写满注入 ⇒ 受影响变更报错、进程进 `persistence: "failed"` 停写态（后续变更拒绝、只读可用、标注齐全），重启修复后磁盘历史可完整重放、停机期间无任何新事件写入。
-8. **锁**：第二个 server 同目录启动 ⇒ 报错退出并指明锁路径与占用 pid；server 运行中 CLI `deliberate` 同目录 ⇒ 报错退出；server 退出后锁消失、CLI 可运行且其 quota 记账被随后启动的 server 读到。
+8. **锁**：第二个 server 同目录启动 ⇒ 报错退出并指明锁路径与占用 pid；server 运行中 CLI `deliberate` 或 `tune` 同目录 ⇒ 报错退出；server 退出后锁消失、CLI 可运行且其 quota 记账被随后启动的 server 读到。
 9. **全量门禁与体量**：既有测试全绿（452 基线不回退，volatile 模式即现有内存路径）；新增持久层测试用真实临时目录跑文件实现，不以 mock 文件系统冒充；用真实体量结果（大审计账本的 v2 结果 ×100）实测整表快照字节数与单次 fsync 写延迟，记录在实现 PR 中——若单次终态写超过 100ms 再议增量方案（原 Q3 就此定案：先整表、实测说话）。
 10. **轮换与导出**：export 文件含 `max_seq_global` 与 `consistency` 标注、内容通过启动同款校验；按流程轮换后重启 ⇒ 新日志从空起、旧单 create 重试建新单/报未知（按 job 是否还在）、对归档 id 的报告被拒——与保留政策的「保证终止」明示一致，不出现静默串单。
 

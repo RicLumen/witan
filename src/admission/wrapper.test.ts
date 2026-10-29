@@ -3,12 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { killAllCliChildren, liveCliChildCount } from '../providers/cli/base.js';
 import {
   buildSandboxEnv,
   buildSandboxScript,
   buildUnshareArgs,
   classifyRestrictedReadEnd,
   findUnshare,
+  preferStopReason,
   RestrictedReadSetupError,
   runRestrictedRead,
   shellQuote,
@@ -22,11 +24,31 @@ function probeUnshare(): boolean {
   try {
     execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
-  } catch {
+  } catch (err) {
+    // Local dev skips when user namespaces are unavailable. CI sets
+    // WITAN_REQUIRE_SANDBOX=1 so a failed probe cannot pass as a skip.
+    if (process.env.WITAN_REQUIRE_SANDBOX === '1') {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`WITAN_REQUIRE_SANDBOX=1 but unshare user+mount namespaces are unavailable: ${detail}`);
+    }
     return false;
   }
 }
 const hasBackend = probeUnshare();
+
+describe('preferStopReason', () => {
+  it('replaces an abort with a later SecurityFailure and keeps any other first reason', () => {
+    const abort = new Error('cancelled');
+    abort.name = 'AbortError';
+    const security = new SecurityFailure('stdout cap');
+    expect(preferStopReason(abort, security)).toBe(security);
+    expect(preferStopReason(security, abort)).toBe(security);
+    const timeout = new Error('timed out');
+    timeout.name = 'TimeoutError';
+    expect(preferStopReason(timeout, security)).toBe(timeout);
+    expect(preferStopReason(undefined, abort)).toBe(abort);
+  });
+});
 
 describe('classifyRestrictedReadEnd (round-8 items P2-1/P2-2)', () => {
   const epipe = (message = 'restricted-read stdin error: write EPIPE'): Error => {
@@ -145,6 +167,30 @@ describe('buildSandboxScript', () => {
     expect(script).toContain(`'--tools' 'Read'`);
   });
 
+  it('does not run coreutils after the fake /proc is mounted', () => {
+    // Ubuntu rust-coreutils exits when readlink(/proc/self/exe) names
+    // another binary. The static exe symlink names the CLI, so the tail
+    // after the rbind must be shell builtins and mount(8) only.
+    const manifest = createManifest([{ name: 'brief.md', content: 'DOC' }]);
+    const script = buildSandboxScript(layout, '/usr/bin/claude', ['--print'], manifest);
+    expect(script).toContain('digest=$(sha256sum ');
+    expect(script).toContain('"${digest%% *}"');
+    expect(script).not.toContain('cut ');
+    expect(script).not.toContain('ln -sfn');
+    expect(script).toContain("rm -f '/tmp/fakeproc/self/cwd'");
+    expect(script).toContain("ln -s '/tmp/docs' '/tmp/fakeproc/self/cwd'");
+    expect(script).toContain("ln -s '/usr/bin/claude' '/tmp/fakeproc/self/exe'");
+    const marker = "--rbind '/tmp/fakeproc' /proc";
+    const pivot = script.lastIndexOf(marker);
+    expect(pivot).toBeGreaterThan(-1);
+    const tail = script.slice(pivot + marker.length);
+    for (const word of ['touch', 'ln', 'rm', 'mkdir', 'sha256sum', 'cut', 'cat', 'ls', 'readlink', 'head']) {
+      expect(tail).not.toMatch(new RegExp(`\\b${word}\\b`));
+    }
+    expect(tail).toContain(": > '/tmp/.setup-ok'");
+    expect(tail).toContain("exec '/usr/bin/claude'");
+  });
+
   it('keeps listed subtrees read-only after covering, in order', () => {
     const script = buildSandboxScript({ ...layout, keepDirs: ['/home/user/.npm-global'] }, '/usr/bin/claude', ['--print']);
     const order = ['--bind \'/home/user/.npm-global\' \'/tmp/call-tmp/.keep-0\'',
@@ -161,7 +207,7 @@ describe('buildSandboxScript', () => {
     }
   });
   it('builds unshare argv with namespaces and kill-child (no pid ns: maps binds need it)', () => {
-    const args = buildUnshareArgs('/usr/bin/unshare', layout, '/usr/bin/claude', ['--print']);
+    const args = buildUnshareArgs(layout, '/usr/bin/claude', ['--print']);
     expect(args.slice(0, 4)).toEqual(['--user', '--map-root-user', '--mount', '--kill-child']);
     expect(args[4]).toBe('/bin/sh');
     expect(args[6]).toContain(`exec '/usr/bin/claude'`);
@@ -175,7 +221,8 @@ describe('buildSandboxScript', () => {
 });
 
 // Real boundary tests: no model credential needed (trivial binaries only).
-// Skip cleanly where the backend is absent or user namespaces are disabled.
+// Skip where the backend is absent or user namespaces are disabled,
+// unless WITAN_REQUIRE_SANDBOX=1, which fails the probe instead.
 describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
   it('reads published docs but not covered home files, and sees a fresh /tmp', async () => {
     const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));
@@ -266,7 +313,9 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const homeDir = join(root, 'home');
     for (const d of [docsDir, tempDir, binDir, homeDir]) mkdirSync(d, { recursive: true });
     const script = join(binDir, 'stubborn');
-    writeFileSync(script, '#!/bin/sh\ntrap \'\' TERM\ncat\nsleep 30\n', 'utf8');
+    // No coreutils child: Ubuntu rust-coreutils refuses to run when the
+    // static /proc/self/exe names this script rather than cat/sleep.
+    writeFileSync(script, '#!/bin/sh\ntrap \'\' TERM\nwhile :; do :; done\n', 'utf8');
     chmodSync(script, 0o755);
     const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: binDir };
     const controller = new AbortController();
@@ -314,25 +363,39 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const tempDir = join(root, 'tmp');
     mkdirSync(docsDir, { recursive: true });
     mkdirSync(tempDir, { recursive: true });
-    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/bin' };
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/usr/bin' };
     mkdirSync(layout.homeDir, { recursive: true });
+    // Each probe is that utility itself. A shell that then execs ls/head/cat
+    // would fail Ubuntu's rust-coreutils check: /proc/self/exe names the
+    // shell, not the child. Direct exec matches the static exe symlink.
+    const run = (binary: string, args: string[]) => runRestrictedRead({ binary, args, layout, proxyUrl: 'http://127.0.0.1:9' });
     try {
-      const result = await runRestrictedRead({
-        binary: '/bin/sh', args: ['-c', 'ls /proc; echo ---; head -c 20 /proc/self/statm; echo; echo ---; cat /proc/sys/vm/overcommit_memory; echo ---; readlink /proc/self/cwd; readlink /proc/self/exe; echo ---; ls /proc/self'],
-        layout, proxyUrl: 'http://127.0.0.1:9',
-      });
-      expect(result.code).toBe(0);
-      const parts = result.output.split('---');
-      expect(parts[0].trim().split(/\s+/).sort()).toEqual(['self', 'sys']);
-      expect(parts[1].trim()).toMatch(/^\d+ \d+/);
-      expect(parts[2].trim()).toMatch(/^[01]$/);
-      expect(parts[3]).toContain('/tmp/docs');
-      expect(parts[3]).toContain('/bin/sh');
-      expect(parts[4].trim().split(/\s+/)).toContain('fd');
+      const listing = await run('/usr/bin/ls', ['/proc']);
+      expect(listing.code).toBe(0);
+      expect(listing.output.trim().split(/\s+/).sort()).toEqual(['self', 'sys']);
+      const statm = await run('/usr/bin/head', ['-c', '20', '/proc/self/statm']);
+      expect(statm.code).toBe(0);
+      expect(statm.output.trim()).toMatch(/^\d+ \d+/);
+      const over = await run('/usr/bin/cat', ['/proc/sys/vm/overcommit_memory']);
+      expect(over.code).toBe(0);
+      expect(over.output.trim()).toMatch(/^[01]$/);
+      const cwd = await run('/usr/bin/readlink', ['/proc/self/cwd']);
+      expect(cwd.code).toBe(0);
+      expect(cwd.output).toContain('/tmp/docs');
+      const exe = await run('/usr/bin/readlink', ['/proc/self/exe']);
+      expect(exe.code).toBe(0);
+      expect(exe.output.trim()).toBe('/usr/bin/readlink');
+      // Same temp dir again: rm -f must replace the exe symlink, not follow it.
+      const exeAgain = await run('/usr/bin/readlink', ['/proc/self/exe']);
+      expect(exeAgain.code).toBe(0);
+      expect(exeAgain.output.trim()).toBe('/usr/bin/readlink');
+      const self = await run('/usr/bin/ls', ['/proc/self']);
+      expect(self.code).toBe(0);
+      expect(self.output).toContain('fd');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  }, 30000);
+  }, 60000);
 
   it('fails closed on keepDirs that re-expose covered trees or do not exist', async () => {
     const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
@@ -353,6 +416,28 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
       await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, binaryDir: root }, proxyUrl: 'http://127.0.0.1:9' }))
         .rejects.toThrow(/must not contain covered/);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it('registers the sandbox child so killAllCliChildren reaps it', async () => {
+    const root = mkdtempSync(join('/var/tmp', 'witan-wrapper-test-'));
+    const docsDir = join(root, 'docs');
+    const tempDir = join(root, 'tmp');
+    const homeDir = join(root, 'home');
+    for (const d of [docsDir, tempDir, homeDir]) mkdirSync(d, { recursive: true });
+    const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: '/bin' };
+    expect(liveCliChildCount()).toBe(0);
+    const pending = runRestrictedRead({ binary: '/bin/sleep', args: ['30'], layout, proxyUrl: 'http://127.0.0.1:9' });
+    try {
+      expect(liveCliChildCount()).toBe(1);
+      await killAllCliChildren();
+      const err = await pending.then(() => null, (e: unknown) => e as Error);
+      expect(err).not.toBeNull();
+      expect(err!.name).toBe('AbortError');
+      expect(liveCliChildCount()).toBe(0);
+    } finally {
+      await killAllCliChildren().catch(() => {});
       rmSync(root, { recursive: true, force: true });
     }
   }, 30000);

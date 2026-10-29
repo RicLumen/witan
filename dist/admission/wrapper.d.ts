@@ -38,6 +38,12 @@ export declare function classifyRestrictedReadEnd(failure: Error | undefined, ma
  * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
  * and TimeoutError; anything else becomes an ordinary Error.
  */
+/**
+ * SecurityFailure outranks an abort that arrived first. Same priority
+ * as retry: a host-integrity failure must not be recorded as a pause.
+ * Any other reason keeps the first one.
+ */
+export declare function preferStopReason(current: Error | undefined, next: Error): Error;
 export declare function withCleanupSuffix(prev: Error | undefined, suffix: string): Error;
 export interface WrapperLayout {
     /** Host path of the published docs dir (already populated by the publisher). */
@@ -119,8 +125,12 @@ export declare function findUnshare(): string | null;
  * inside (spawn env sets HOME to the private temp dir).
  */
 export declare function buildSandboxScript(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string;
-/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export declare function buildUnshareArgs(unshareBin: string, layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
+/**
+ * unshare argv after the binary. The binary itself is the spawn command
+ * (`spawn(unshareBin, buildUnshareArgs(...))`), not an element of this list.
+ * No pid namespace: see the file header.
+ */
+export declare function buildUnshareArgs(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
 export declare function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv?: Record<string, string>): Record<string, string>;
 export declare function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult>;

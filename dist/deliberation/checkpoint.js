@@ -65,9 +65,11 @@ export function freezeConnectionBinding(name, connections, auth) {
     if (decl?.mode === 'credential' && decl.credential_ref !== undefined) {
         return { ...base, scheme: decl.scheme ?? '', credentialId: decl.credential_ref.id };
     }
-    // Unknown / missing declaration: freeze an unresolvable marker. The
-    // resume comparison below re-derives the same marker when nothing
-    // changed, and the factory refuses unknown states loudly either way.
+    // Unknown / missing declaration: freeze an unresolvable marker.
+    // Resume re-derives it and refuses (it is not a configured
+    // credential). A credential that disappears while the declaration
+    // is unchanged still matches this binding; resume then refuses
+    // when the provider reports no_auth, before any call.
     return { ...base, scheme: '', credentialId: '' };
 }
 /**
@@ -339,7 +341,7 @@ function validatePending(v) {
         // path on resume instead of failing validation.
         pending.result = v.result.ok
             ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') }
-            : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
+            : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') };
     }
     return pending;
 }

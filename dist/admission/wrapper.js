@@ -37,6 +37,15 @@
  *     and a bind of the CLI's own fd directory (Bun canonicalizes paths
  *     by readlinking /proc/self/fd/N; without it claude reports every
  *     directory as nonexistent).
+ *     self/exe is static on purpose (Bun wants the CLI path). Ubuntu's
+ *     rust-coreutils compares that path's basename with argv[0] and
+ *     exits if they differ ("Security violation"). After the tree is
+ *     mounted on /proc, the setup script therefore runs no coreutils
+ *     utility — the setup marker is a shell redirect, not `touch`.
+ *     A rust-coreutils binary exec'd as the CLI still matches (exe
+ *     names that binary). A different coreutils child would not; the
+ *     allowlist proc is kept rather than mounting a live procfs, which
+ *     would expose /proc/self/net and mountinfo.
  *     The tree is staged at /tmp/fakeproc after the /tmp rbind (see
  *     buildSandboxScript for why proc-file binds must not live under
  *     tempDir before the docs bind). /dev/shm is covered with empty tmpfs.
@@ -53,6 +62,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { trackLiveChild } from '../providers/cli/base.js';
 import { abortError, currentSignal, throwIfAborted } from '../utils/cancellation.js';
 import { SecurityFailure } from './security.js';
 /**
@@ -153,6 +163,16 @@ export function classifyRestrictedReadEnd(failure, markerPresent) {
  * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
  * and TimeoutError; anything else becomes an ordinary Error.
  */
+/**
+ * SecurityFailure outranks an abort that arrived first. Same priority
+ * as retry: a host-integrity failure must not be recorded as a pause.
+ * Any other reason keeps the first one.
+ */
+export function preferStopReason(current, next) {
+    if (next instanceof SecurityFailure && current?.name === 'AbortError')
+        return next;
+    return current ?? next;
+}
 export function withCleanupSuffix(prev, suffix) {
     const message = `${prev?.message ?? 'restricted-read'}; ${suffix}`;
     let out;
@@ -287,7 +307,11 @@ export function buildSandboxScript(layout, binary, args, manifest) {
         for (const entry of manifest.entries) {
             const target = join(staging, entry.name);
             lines.push(`test -f ${shellQuote(target)} && test ! -L ${shellQuote(target)} || exit 125`);
-            lines.push(`test "$(sha256sum ${shellQuote(target)} | cut -d' ' -f1)" = ${shellQuote(entry.sha256)} || exit 125`);
+            // First whitespace-delimited field. GNU prints "hash  name" (text)
+            // or "hash *name" (binary); rust-coreutils uses the same shape.
+            // `${var%% *}` does not depend on cut's field splitting.
+            lines.push(`digest=$(sha256sum ${shellQuote(target)})`);
+            lines.push(`test "\${digest%% *}" = ${shellQuote(entry.sha256)} || exit 125`);
         }
     }
     lines.push(`mount --rbind ${shellQuote(layout.tempDir)} /tmp`);
@@ -299,23 +323,26 @@ export function buildSandboxScript(layout, binary, args, manifest) {
     // while the explicit-pid bind reads live — and $$ is this shell's pid,
     // which the final exec preserves, so the CLI reads its own data.
     lines.push(`mkdir -p ${shellQuote(join(fakeProc, 'self'))} ${shellQuote(join(fakeProc, 'sys', 'vm'))}`);
+    // `: > file` creates the bind target without coreutils `touch`.
     for (const name of ['statm', 'maps', 'cgroup', 'stat']) {
-        lines.push(`touch ${shellQuote(join(fakeProc, 'self', name))}`);
+        lines.push(`: > ${shellQuote(join(fakeProc, 'self', name))}`);
         lines.push(`mount --bind /proc/$$/${name} ${shellQuote(join(fakeProc, 'self', name))}`);
     }
     for (const name of ['overcommit_memory', 'mmap_min_addr']) {
-        lines.push(`touch ${shellQuote(join(fakeProc, 'sys', 'vm', name))}`);
+        lines.push(`: > ${shellQuote(join(fakeProc, 'sys', 'vm', name))}`);
         lines.push(`mount --bind /proc/sys/vm/${name} ${shellQuote(join(fakeProc, 'sys', 'vm', name))}`);
     }
-    // Magic symlinks Bun/claude resolve at runtime: cwd (the CLI's working
-    // directory check fails without it: "Can't access working directory")
-    // and exe (its own binary path). Both are static here because the CLI
-    // never chdirs away from /tmp/docs and its binary path is fixed.
-    // -fn: the tempDir (and thus /tmp/fakeproc) persists across calls that
-    // share a layout, so re-linking must replace an existing symlink (which
-    // may point at a directory) rather than follow it into that directory.
-    lines.push(`ln -sfn ${shellQuote(SANDBOX_DOCS_PATH)} ${shellQuote(join(fakeProc, 'self', 'cwd'))}`);
-    lines.push(`ln -sfn ${shellQuote(binary)} ${shellQuote(join(fakeProc, 'self', 'exe'))}`);
+    // cwd (without it claude reports "Can't access working directory") and
+    // exe (Bun's own binary path). Both are static: the CLI stays in
+    // /tmp/docs and its binary path is fixed. tempDir persists across
+    // calls that share a layout, so an existing link — which may point at
+    // a directory — must be removed, not followed. `rm -f` unlinks a
+    // symlink without following it (POSIX; GNU and rust-coreutils). `ln -n`
+    // did not: rust-coreutils used to follow a symlink-to-directory.
+    lines.push(`rm -f ${shellQuote(join(fakeProc, 'self', 'cwd'))}`);
+    lines.push(`ln -s ${shellQuote(SANDBOX_DOCS_PATH)} ${shellQuote(join(fakeProc, 'self', 'cwd'))}`);
+    lines.push(`rm -f ${shellQuote(join(fakeProc, 'self', 'exe'))}`);
+    lines.push(`ln -s ${shellQuote(binary)} ${shellQuote(join(fakeProc, 'self', 'exe'))}`);
     // The fd directory: Bun canonicalizes paths (including the working
     // directory) by opening them and readlinking /proc/self/fd/N — without
     // it every such lookup fails ENOENT and claude reports the directory
@@ -327,18 +354,26 @@ export function buildSandboxScript(layout, binary, args, manifest) {
     lines.push(`mount --rbind ${shellQuote(fakeProc)} /proc`);
     lines.push('mount -t tmpfs tmpfs /dev/shm');
     lines.push(`cd ${shellQuote(SANDBOX_DOCS_PATH)}`);
-    // Setup-complete marker, touched LAST before exec: the host treats a
+    // Setup-complete marker, created LAST before exec: the host treats a
     // missing marker as a setup/verification failure (RestrictedReadSetupError),
     // never as the CLI's exit code. This kills the exit-125 collision: a
     // CLI that itself exits 125 after a successful setup is an ordinary
     // failure, because the marker is present. A CLI that deletes the marker
     // only fails itself closed (safe direction).
-    lines.push(`touch ${shellQuote(`/tmp/${SETUP_OK_MARKER}`)}`);
+    // Shell redirect, not `touch`: /proc is already the fake tree, so
+    // /proc/self/exe names the CLI. Ubuntu rust-coreutils would refuse
+    // `touch` (argv[0] basename != exe basename) and the marker would
+    // never appear — fail-closed on a default Ubuntu 26.04 userland.
+    lines.push(`: > ${shellQuote(`/tmp/${SETUP_OK_MARKER}`)}`);
     lines.push(`exec ${shellQuote(binary)} ${args.map(shellQuote).join(' ')}`.trimEnd());
     return lines.join('\n');
 }
-/** Full unshare argv: namespaces + kill-child + inner shell script (no pid ns: see header). */
-export function buildUnshareArgs(unshareBin, layout, binary, args, manifest) {
+/**
+ * unshare argv after the binary. The binary itself is the spawn command
+ * (`spawn(unshareBin, buildUnshareArgs(...))`), not an element of this list.
+ * No pid namespace: see the file header.
+ */
+export function buildUnshareArgs(layout, binary, args, manifest) {
     return [
         '--user', '--map-root-user', '--mount', '--kill-child',
         '/bin/sh', '-c', buildSandboxScript(layout, binary, args, manifest),
@@ -417,7 +452,7 @@ export async function runRestrictedRead(options) {
     }
     const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
     const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
-    const child = spawn(unshareBin, buildUnshareArgs(unshareBin, options.layout, options.binary, options.args, options.manifest), {
+    const child = spawn(unshareBin, buildUnshareArgs(options.layout, options.binary, options.args, options.manifest), {
         cwd: options.layout.tempDir,
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -469,7 +504,7 @@ export async function runRestrictedRead(options) {
     };
     let termination;
     const stop = (reason) => {
-        failure ??= reason;
+        failure = preferStopReason(failure, reason);
         // Preserve the failure class through cleanup: a cleanup failure must
         // not demote a security/setup failure, a pause (AbortError), or a
         // host timeout (TimeoutError) to an ordinary error. (Round-5 item
@@ -538,6 +573,9 @@ export async function runRestrictedRead(options) {
         void stop(timeoutErr).catch(() => { });
     }, timeoutMs) : undefined;
     signal?.addEventListener('abort', onAbort, { once: true });
+    let markFinished;
+    const finished = new Promise((resolve) => { markFinished = resolve; });
+    const releaseChild = trackLiveChild({ stop, finished });
     try {
         if (signal?.aborted)
             onAbort();
@@ -583,5 +621,7 @@ export async function runRestrictedRead(options) {
         child.stdout.destroy();
         child.stderr.destroy();
         child.unref();
+        releaseChild();
+        markFinished();
     }
 }

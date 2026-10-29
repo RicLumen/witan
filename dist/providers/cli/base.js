@@ -11,6 +11,11 @@ class CliCleanupError extends Error {
     constructor(message) { super(message); this.name = 'CliCleanupError'; }
 }
 const liveChildren = new Set();
+/** Register a child `killAllCliChildren` must reap. Returns an unregister function. */
+export function trackLiveChild(child) {
+    liveChildren.add(child);
+    return () => { liveChildren.delete(child); };
+}
 export async function killAllCliChildren() {
     const children = [...liveChildren];
     const results = await Promise.allSettled(children.map((child) => child.stop(abortError())));

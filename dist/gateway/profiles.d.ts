@@ -8,4 +8,3 @@
  */
 import type { RouteProfile } from './routes.js';
 export declare function getProfile(id: string): RouteProfile;
-export declare function listProfiles(): RouteProfile[];

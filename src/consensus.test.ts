@@ -8,7 +8,6 @@
  * - 合并后一人两票只计一次
  * - 禁自投票面作废
  * - quorum 不足 → blocked
- * - 平票检测（失败保留全部）
  * - 非法 ballot（ranked/scores 不一致）作废
  */
 import { describe, it, expect } from 'vitest';
@@ -16,7 +15,6 @@ import {
   aggregateBallots,
   checkQuorum,
   computeConsensusLevel,
-  detectTieGroups,
   majorityProtected,
   materialHash,
   rankCandidates,
@@ -194,19 +192,6 @@ describe('quorum', () => {
     expect(checkQuorum(3, 2, 2).ok).toBe(true);
     expect(checkQuorum(5, 3, 2).ok).toBe(true);
     expect(checkQuorum(5, 2, 2).ok).toBe(false);
-  });
-});
-
-describe('平票检测', () => {
-  it('主分次分都相同的连续组被检出（平票失败时保留全部）', () => {
-    const agg = new Map([
-      ['p-a', { proposalId: 'p-a', top1: 2, score: 15 }],
-      ['p-b', { proposalId: 'p-b', top1: 2, score: 15 }],
-      ['p-c', { proposalId: 'p-c', top1: 1, score: 9 }],
-    ]);
-    const groups = detectTieGroups(rankCandidates(agg));
-    expect(groups).toHaveLength(1);
-    expect(groups[0].map((c) => c.proposalId).sort()).toEqual(['p-a', 'p-b']);
   });
 });
 

@@ -28,7 +28,21 @@ jobs:
           python3 --version
       - name: Clean install
         run: npm ci
+      - name: Enable the unshare sandbox
+        # ubuntu-latest (26.04; same gate as 24.04) sets
+        # kernel.apparmor_restrict_unprivileged_userns=1, so `unshare --mount`
+        # fails and the restricted-read suites skip. The sandbox itself does
+        # not need GNU coreutils: after the fake /proc is mounted the setup
+        # script uses shell builtins, so rust-coreutils' /proc/self/exe check
+        # is not tripped.
+        run: |
+          set -eu
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --user --map-root-user --mount true
       - name: Unit tests
+        env:
+          WITAN_REQUIRE_SANDBOX: "1"
         run: npm test -- --maxWorkers=2
       - name: Types
         run: npx tsc --noEmit
