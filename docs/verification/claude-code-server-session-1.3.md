@@ -102,7 +102,7 @@ Stub 为请求内容 oracle（设计时已声明，非真实模型）：请求�
 - Call 2 的系统提示词与 Call 1 除提问本身外是否相同：已确认（补探证据）。两通 argv 完全相同，
   未传任何 system 覆盖旗标；观测到的系统提示词哈希不同，经补探定位：
   cwd 路径仅出现在顶层 `system` 字段（3 个 text 块）中，不在
-  messages/tools/metadata 中。补探（`scratch/s6-1.3-d2-syscompare-evidence.md`）进一步证明：两通 system 经各自 cwd 路径归一化为同一占位符后逐块完全相等，原始差异仅 block 2 内 1 处 cwd 路径，HOME 路径在全部 6 块中 0 次出现；阳性对照与反向对照均起效。故干扰排除清单此项确认。
+  messages/tools/metadata 中。补探（`scratch/s6-1.3-d2-syscompare-evidence.md`）进一步证明：两通 system 经各自 cwd 路径归一化为同一占位符后逐块完全相等，原始差异仅 block 2 内 1 处 cwd 路径，HOME 路径在全部 6 块中 0 次出现；阳性对照与反向对照均起效。完整对象补探（`scratch/s6-1.3-d2-fullobj-evidence.md`）消除文本比较的盲区：逐块字段名集合两通一致（block 0 为 `{text, type}`；block 1、block 2 为 `{cache_control, text, type}`），仅归一化 text 中 cwd 后完整对象 3 块全部相等，cache_control 值相同；反向对照改动 type 与 cache_control 后均不等。故干扰排除清单此项确认。
 - 无共享环境变量携带标记：每通环境从零构建，M1/U1 从未进入环境变量；
   Call 2 提示词字面不含 M1/U1。
 
@@ -230,6 +230,7 @@ messages = 1 条 user 文本＋1 条 system 空内容消息；metadata 仅含
   `scratch/s6-1.3-results.json`、`scratch/s6-1.3-run.log`、
   `scratch/s6-1.3-sysprobe.json`、`scratch/s6-1.3-debug2.json`
 - `scratch/s6-1.3-d2-syscompare-evidence.md`、`scratch/s6-1.3-d2-syscompare.mjs`、`scratch/s6-1.3-d2-syscompare.json`、`scratch/s6-1.3-d2-syscompare.log`（D2 系统提示词归一化比较补探）
+- `scratch/s6-1.3-d2-fullobj-evidence.md`、`scratch/s6-1.3-d2-fullobj.mjs`、`scratch/s6-1.3-d2-fullobj.json`、`scratch/s6-1.3-d2-fullobj.log`（D2 完整块对象比较补探，消除文本比较盲区）
 
 ## 8. 后续（三条关闭路径，均为待决策项）
 
