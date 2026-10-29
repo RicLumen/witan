@@ -17,7 +17,7 @@ applies_to: main d6f552b
 | `mock` | [确定性替身](../../src/providers/mock.ts)，无网络 | 声明 `disabled`；普通固定回复不保证满足协议 JSON schema |
 | `codex-cli` | [CLI 适配器](../../src/providers/cli/codex.ts)，可复用 CLI 登录 | 声明 `sandboxed`，不满足零工具准入；CLI 预检可用不代表可参加 v1/v2 审议 |
 | `claude-code` | [CLI 适配器](../../src/providers/cli/claude-code.ts)，CLI 自行管理认证 | 继承保守工具声明，不能证明完整隔离，审议拒绝；不承诺任意 CLI 版本均接受全部参数 |
-| `anthropic-api` | 未实现；配置校验/工厂明确拒绝 | 安装了 Anthropic SDK 不等于提供了此 transport |
+| `anthropic-api` | 未实现；配置校验/工厂明确拒绝 | 仓库不依赖 Anthropic SDK；不能从依赖推断此 transport 可用 |
 | `gemini-cli` | 未支持；配置校验/工厂明确拒绝 | 使用已实现的 `gemini-api` 或兼容协议路径 |
 
 `openai-compatible` 的兼容性是协议前提，不是对任意厂商 endpoint 的承诺。用户负责选择实际可达、授权且协议相符的端点和模型。
