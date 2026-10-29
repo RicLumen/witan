@@ -4,6 +4,7 @@
  */
 import { Command } from 'commander';
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { constants } from 'node:os';
 import { join, dirname } from 'node:path';
 import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.js';
 import { DEFAULT_CONFIG } from './config/types.js';
@@ -12,6 +13,8 @@ import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';
 import { formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic, type EffortDiagnostic } from './models/catalog.js';
+import { killAllCliChildren } from './providers/cli/base.js';
+import { throwIfAborted, withAbortSignal } from './utils/cancellation.js';
 import { stringify } from 'yaml';
 import { version } from './version.js';
 
@@ -71,6 +74,22 @@ program
     let lock: { release(): void } | undefined;
     let scheduler: InstanceType<typeof QuotaScheduler> | undefined;
     let ledger: InstanceType<typeof QuotaLedger> | undefined;
+    // Node's default SIGINT/SIGTERM exits immediately, so this async
+    // finally never runs: the state lock stays behind and detached CLI
+    // children keep running. A handler aborts the in-flight run (the
+    // same signal the engines and CLI providers already observe) and
+    // lets finally reap those children and release the lock.
+    const controller = new AbortController();
+    let interrupted: NodeJS.Signals | undefined;
+    const onSignal = (sig: NodeJS.Signals) => {
+      if (interrupted) return;
+      interrupted = sig;
+      // Fail closed before any later success path can clear it.
+      process.exitCode = 128 + constants.signals[sig];
+      controller.abort();
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
     // P2-3: lock acquisition and quota setup live INSIDE the
     // try/finally — a failure between acquire() and the old try block
     // (e.g. a corrupt quota.json) used to leak the lock.
@@ -91,7 +110,7 @@ program
     }
 
     if (protocol === 'v2') {
-      await runDeliberateV2(topic, config, opts, scheduler);
+      await runDeliberateV2(topic, config, opts, scheduler, controller.signal);
       return;
     }
 
@@ -100,7 +119,7 @@ program
     // snapshot freezes at run preparation, one line per participant;
     // the same records feed the report's configuration section.
     let effortDiags: EffortDiagnostic[] = [];
-    const result = await deliberate(topic, config, {
+    const result = await withAbortSignal(controller.signal, () => deliberate(topic, config, {
       onEvent: (e) => console.log(`  [${e}]`),
       scheduler,
       createProvider: gatewayCreateProvider(config),
@@ -108,7 +127,9 @@ program
         effortDiags = diags;
         for (const d of diags) console.log(formatEffortDiagnostic(d));
       },
-    });
+    }));
+    // An abort that landed as the run returned must not be printed as success.
+    throwIfAborted(controller.signal);
 
     console.log(`\nStatus: ${result.status}`);
     for (const s of result.stages) {
@@ -177,8 +198,19 @@ program
       writeFileSync(opts.report, renderReport(result, effortDiags));
       console.log(`Report saved to ${opts.report}`);
     }
+    } catch (err) {
+      if (!interrupted) throw err;
+      console.error(`Interrupted by ${interrupted}; deliberation aborted`);
     } finally {
-      lock?.release();
+      // Keep the handler until the lock is gone so a second signal
+      // cannot take the default exit and skip the release.
+      try {
+        await killAllCliChildren();
+      } finally {
+        lock?.release();
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+      }
     }
   });
 
@@ -379,7 +411,8 @@ async function runDeliberateV2(
   topic: string,
   config: import('./config/types.js').WitanConfig,
   opts: { output?: string; report?: string },
-  scheduler?: import('./deliberation/scheduler.js').QuotaScheduler
+  scheduler?: import('./deliberation/scheduler.js').QuotaScheduler,
+  signal?: AbortSignal,
 ): Promise<void> {
   const { deliberateV2 } = await import('./consensus/protocol.js');
   const { withProviderScope } = await import('./providers/factory.js');
@@ -389,7 +422,7 @@ async function runDeliberateV2(
   // the same records feed the report's configuration section.
   let effortDiags: EffortDiagnostic[] = [];
   const gatewayProvider = gatewayCreateProvider(config);
-  const result = await withProviderScope(() => deliberateV2(topic, config, {
+  const result = await withAbortSignal(signal, () => withProviderScope(() => deliberateV2(topic, config, {
     onEvent: (e) => console.log(`  [${e}]`),
     scheduler,
     createProvider: gatewayProvider,
@@ -397,7 +430,9 @@ async function runDeliberateV2(
       effortDiags = diags;
       for (const d of diags) console.log(formatEffortDiagnostic(d));
     },
-  }));
+  })));
+  // An abort that landed as the run returned must not be printed as success.
+  throwIfAborted(signal);
 
   console.log(`\nStatus: ${result.status}`);
   console.log(`Consensus level: ${result.consensus_level ?? '(none)'}`);
@@ -557,4 +592,9 @@ authCommand
     console.log(`Credential ${m.id} signed out locally (state: ${m.state})`);
   });
 
-program.parse();
+// parse() drops async action rejections. parseAsync surfaces them here
+// so a failed command exits non-zero with the error, not an unhandled rejection.
+program.parseAsync().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  if (!process.exitCode) process.exitCode = 1;
+});
