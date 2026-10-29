@@ -9,7 +9,7 @@
  * - 失败模型：每调用隔离；终态走 §3 completed/blocked/deadlock（R-25 判别 union）。
  */
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
-import type { AIProvider, ChatMessage } from '../providers/types.js';
+import type { AIProvider } from '../providers/types.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
@@ -24,7 +24,6 @@ import {
   type BallotV1,
   type BlockReason,
   type ConsensusActionItem,
-  type ConsensusAudit,
   type ConsensusDissent,
   type ConsensusLevel,
   type ConsensusResultV2,
@@ -56,7 +55,6 @@ import {
   checkQuorum,
   computeConsensusLevel,
   cosineSim,
-  detectTieGroups,
   majorityProtected,
   materialHash,
   rankCandidates,
@@ -778,7 +776,6 @@ function validateDissentRefs(
 function estimateAdmissionInputs(
   topic: string,
   N0: number,
-  K: number,
   kTop: number,
   revoteMax: number,
   batchGray: boolean,
@@ -909,7 +906,6 @@ export async function deliberateV2(
   // §7.3 逻辑调用硬上限（R-13：fix4/fixReview4 与 revise6/revise6Review 独立计数器）。
   // N0 comes from the frozen roster on resume (never from fresh config).
   const N0 = Math.max((resume ? resume.roles.deliberators : config.roles.deliberators).length, 2);
-  const K = c2.K_select;
   const R = c2.refine_rounds;
   const Mworst = N0;
   // R-13：候补上限 —— 每审查入口最多 (MAX_CRITIC_ATTEMPTS-1)=1 次候补；
@@ -1571,7 +1567,7 @@ export async function deliberateV2(
 
     // ---- R-01 预算准入：名义估算 + 上界，原子检查（零调用前） ----
     try {
-      const specs = estimateAdmissionInputs(topic, N0, K, c2.k_top, c2.confirm_revote_max, c2.gray_zone_batch, c2.max_pairs, R);
+      const specs = estimateAdmissionInputs(topic, N0, c2.k_top, c2.confirm_revote_max, c2.gray_zone_batch, c2.max_pairs, R);
       const { upper, nominal } = tokens.admit(specs);
       ctx.admission = { upper, nominal };
       audit.record('budget_admission', { upper, nominal, cap: c2.budget_cap_tokens, specs: specs.map((s) => ({ cls: s.cls, logicalMax: s.logicalMax, inputEst: s.inputEst })) });
@@ -2596,21 +2592,18 @@ export async function deliberateV2(
       const need = requiredDissentIds({ filteredTop1: filteredTop1Pre, winnerTop1, finalRejected, mergedIds });
       audit.record('required_dissent_ids', { winner: selId, winnerTop1, required: need });
       // R-04/R-05：dissent 覆盖 + 引用校验
-      const dissentItems = validateDissentRefs(raw.dissent ?? [], evidenceTable, deciderId, 'phase5:decider', ctx);
+      dissentItems = validateDissentRefs(raw.dissent ?? [], evidenceTable, deciderId, 'phase5:decider', ctx);
       const got = new Set(dissentItems.map((d) => d.direction_id));
       const missing = need.filter((id) => !got.has(id));
       if (missing.length > 0) {
         phases.push({ phase: 'phase5', status: 'failed', detail: `dissent missing: ${missing.join(',')}` });
         return blocked('validation_failed', `Decider dissent missing required ids: ${missing.join(', ')} (§6).`);
       }
-      (ctx as unknown as { _dissent: ConsensusDissent[] })._dissent = dissentItems;
       audit.record('dissent_validated', { count: dissentItems.length, ids: dissentItems.map((d) => d.direction_id) });
     }
     phases.push({ phase: 'phase5', status: 'ok', detail: `selected ${selectedDirectionId} (assembled by ${assembledBy})` });
 
     // M=1：host 按证据表合成 dissent（R-05：真实引用与处置依据，非固定模板）
-    dissentItems =
-      (ctx as unknown as { _dissent?: ConsensusDissent[] })._dissent ?? [];
     if (viable.length === 1) {
       const d = viable[0];
       const need = requiredDissentIds({
@@ -3112,6 +3105,3 @@ export async function deliberateV2(
   }
   }));
 }
-
-// Re-export ChatMessage type for tests that import from protocol (kept for compat).
-export type { ChatMessage };
