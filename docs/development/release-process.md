@@ -50,7 +50,7 @@ smoke 同时断言 package/CLI/MCP 版本、默认 v1、schema、预期 mock par
 使用 [PR 模板](../../.github/pull_request_template.md)，附工具版本、安装/测试日志、锁文件漂移说明、版本断言、dist 差异和风险/回退方式。
 完成独立 Review，修复与报告分开提交，重要问题复核后再合并。不可跳过 [CI](../../.github/workflows/ci.yml) 的失败步骤或自动提交产物来掩盖偏差。
 
-工作流监听全部 `pull_request` 和全部分支 `push`（不限于 main），只申请 contents:read；不使用模型密钥。官方 checkout/setup-node v7 固定到已核对的 SHA，要求 runner ≥2.327.1；使用 GitHub-hosted ubuntu-latest。测试步骤设置 `WITAN_REQUIRE_SANDBOX=1`：先放开非特权 user namespace 并改用 GNU coreutils，沙箱探针失败则该步失败，而不是跳过受限读套件。类型门包括 `npx tsc --noEmit` 与 `npm run test:types`；产物门是 `scripts/check-dist.sh`（对照一份全新 tsc 输出，再核对已跟踪的 dist）。
+工作流监听全部 `pull_request` 和全部分支 `push`（不限于 main），只申请 contents:read；不使用模型密钥。官方 checkout/setup-node v7 固定到已核对的 SHA，要求 runner ≥2.327.1；使用 GitHub-hosted ubuntu-latest。测试步骤设置 `WITAN_REQUIRE_SANDBOX=1`：先放开非特权 user namespace，沙箱探针失败则该步失败，而不是跳过受限读套件。准备脚本不依赖 GNU coreutils，默认的 rust-coreutils 即可。类型门包括 `npx tsc --noEmit` 与 `npm run test:types`；产物门是 `scripts/check-dist.sh`（对照一份全新 tsc 输出，再核对已跟踪的 dist）。
 Node/npm 固定为上面的版本。升级 Action 或工具链应单独检查兼容性，更新证据。
 新增 workflow 不等于已设置 branch protection；规则由仓库所有者另行决定。
 

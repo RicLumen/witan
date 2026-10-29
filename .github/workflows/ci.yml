@@ -31,18 +31,15 @@ jobs:
       - name: Enable the unshare sandbox
         # ubuntu-latest (26.04; same gate as 24.04) sets
         # kernel.apparmor_restrict_unprivileged_userns=1, so `unshare --mount`
-        # fails and the restricted-read suites skip. It also defaults to
-        # rust-coreutils, whose Ubuntu patch rejects a utility when
-        # /proc/self/exe names another binary — which the sandbox's fake
-        # /proc does, on purpose. These suites assume GNU coreutils.
+        # fails and the restricted-read suites skip. The sandbox itself does
+        # not need GNU coreutils: after the fake /proc is mounted the setup
+        # script uses shell builtins, so rust-coreutils' /proc/self/exe check
+        # is not tripped.
         run: |
           set -eu
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare --user --map-root-user --mount true
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-remove-essential coreutils-from-gnu coreutils-from-uutils-
-          touch --version | head -n 1 | grep -q 'GNU coreutils'
       - name: Unit tests
         env:
           WITAN_REQUIRE_SANDBOX: "1"
