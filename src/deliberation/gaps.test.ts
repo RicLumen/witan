@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { deliberate, type DeliberationOptions } from './protocol.js';
 import { parseDecision } from './output.js';
 import { MockProvider } from '../providers/mock.js';
-import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import type { WitanConfig } from '../config/types.js';
 
 function testConfig(): WitanConfig {
   return {

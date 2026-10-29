@@ -12,7 +12,6 @@ import { CALL_CLASSES } from './metering.js';
 import { materialHash } from './host.js';
 
 const HEX64 = 'a'.repeat(64);
-const HEX64B = 'b'.repeat(64);
 
 const proposalData = (direction: string) => ({
   direction,
