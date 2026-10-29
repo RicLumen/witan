@@ -12,6 +12,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
@@ -86,7 +87,17 @@ export class GeminiApiProvider {
         finally {
             clearTimeout(timer);
         }
-        const text = result.response.text();
+        const response = result.response;
+        const candidates = response.candidates;
+        if (candidates && candidates.length > 0) {
+            // Checked before text(): the SDK returns MAX_TOKENS text and only
+            // throws for a subset of filter reasons (SAFETY, RECITATION, LANGUAGE).
+            assertCompleteGeneration(this.transport, candidates[0].finishReason);
+        }
+        else if (response.promptFeedback?.blockReason) {
+            throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason);
+        }
+        const text = response.text();
         if (!text.trim())
             throw new Error('Gemini returned empty response');
         // S0 §5 receipt: the JS SDK response carries usageMetadata but no

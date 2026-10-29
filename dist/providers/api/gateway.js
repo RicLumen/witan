@@ -1,4 +1,5 @@
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { assertCompleteGeneration } from './stop-reason.js';
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
  * carries the upstream status, the structured code, and the actual
@@ -71,7 +72,9 @@ export class GatewayApiProvider {
         catch {
             throw new Error('gateway upstream returned a non-JSON chat response');
         }
-        const text = parsed.choices?.[0]?.message?.content ?? '';
+        const choice = parsed.choices?.[0];
+        assertCompleteGeneration(this.transport, choice?.finish_reason);
+        const text = choice?.message?.content ?? '';
         if (!text.trim())
             throw new Error('Empty response from gateway endpoint');
         const usage = parsed.usage;

@@ -35,4 +35,6 @@ v1 在预检前拒绝非 `disabled` Provider；v2 先解析可用性再检查工
 
 预检后的生成仍可能 401/429、超时或返回非法结构；应依据协议结果及阶段错误处理。SDK 内部隐藏重试在 OpenAI-compatible 中已关闭，走调度器时由 Witan 记录实际尝试；直接 CLI v2 的配额路径差异见[配置指南](configuration.md)。
 
+生成完成原因：`openai-compatible` 与 `gateway` 读取 chat completion 的 `finish_reason`，`gemini-api` 读取候选的 `finishReason`（没有候选时，prompt 级 `blockReason` 视为内容过滤）。token 上限（`length`、`max_tokens` / `MAX_TOKENS`）或内容过滤（`content_filter`、`SAFETY`、`RECITATION`、`LANGUAGE`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`SPII`、`IMAGE_SAFETY`）抛出 `IncompleteGenerationError`，截断文本不作为该参与者的完整回答；该次调用沿用既有失败降级（v1 记 `ok: false`，v2 记缺席），不新增协议状态。字段缺失不推断为截断。`anthropic-api` 未实现，没有 `stop_reason` 可读。`codex-cli` 的 JSONL 与 `claude-code` 的 `--print` 输出不含等价字段，因此不处理。
+
 已执行的 SDK/取消与 CLI 替身测试见[测试指南](../development/testing.md)，真实账户端到端能力以单独验证记录为准。
