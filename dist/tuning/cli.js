@@ -9,6 +9,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { gatewayCreateProvider } from '../gateway/create-provider.js';
 import { createProvider as factoryCreateProvider } from '../providers/factory.js';
 import { MockProvider } from '../providers/mock.js';
 import { version as witanVersion } from '../version.js';
@@ -94,9 +95,6 @@ export async function runTuneCommand(opts) {
     const tasks = opts.tasksPath ? loadTasksFile(opts.tasksPath) : TUNING_CORPUS_V1;
     const corpusVersion = opts.tasksPath ? `file:${basename(opts.tasksPath)}` : CORPUS_VERSION;
     const grid = opts.gridPath ? parseGridFile(JSON.parse(readFileSync(opts.gridPath, 'utf-8'))) : DEFAULT_GRID;
-    const createProvider = opts.mock
-        ? (id) => new MockProvider(id)
-        : factoryCreateProvider;
     if (!opts.mock && !opts.yes) {
         const upper = estimateCallUpperBound(grid, tasks.length, opts.baseConfig.roles.deliberators.length);
         const confirmed = opts.confirm ? await opts.confirm() : await promptConfirm(`Tuning grid: ${grid.maxRounds.length * grid.efforts.length} cells × ${tasks.length} tasks, ` +
@@ -104,6 +102,13 @@ export async function runTuneCommand(opts) {
         if (!confirmed)
             throw new Error('tune aborted by user');
     }
+    // Same wiring as deliberate: gateway participants need the host
+    // context. A connection-less config keeps the default factory.
+    // Built after the confirmation gate so a declined run does not open
+    // the credential store.
+    const createProvider = opts.mock
+        ? (id) => new MockProvider(id)
+        : (gatewayCreateProvider(opts.baseConfig) ?? factoryCreateProvider);
     const report = await runTuningGrid({
         tasks,
         grid,

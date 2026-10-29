@@ -11,6 +11,7 @@ import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ParticipantConfig, WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
+import { gatewayCreateProvider } from '../gateway/create-provider.js';
 import { createProvider as factoryCreateProvider } from '../providers/factory.js';
 import { MockProvider } from '../providers/mock.js';
 import { version as witanVersion } from '../version.js';
@@ -111,9 +112,6 @@ export async function runTuneCommand(opts: TuneCliOptions): Promise<{ reportPath
   const tasks = opts.tasksPath ? loadTasksFile(opts.tasksPath) : TUNING_CORPUS_V1;
   const corpusVersion = opts.tasksPath ? `file:${basename(opts.tasksPath)}` : CORPUS_VERSION;
   const grid = opts.gridPath ? parseGridFile(JSON.parse(readFileSync(opts.gridPath, 'utf-8')) as unknown) : DEFAULT_GRID;
-  const createProvider: (id: string, cfg: ParticipantConfig) => AIProvider = opts.mock
-    ? (id) => new MockProvider(id)
-    : factoryCreateProvider;
   if (!opts.mock && !opts.yes) {
     const upper = estimateCallUpperBound(grid, tasks.length, opts.baseConfig.roles.deliberators.length);
     const confirmed = opts.confirm ? await opts.confirm() : await promptConfirm(
@@ -122,6 +120,13 @@ export async function runTuneCommand(opts: TuneCliOptions): Promise<{ reportPath
     );
     if (!confirmed) throw new Error('tune aborted by user');
   }
+  // Same wiring as deliberate: gateway participants need the host
+  // context. A connection-less config keeps the default factory.
+  // Built after the confirmation gate so a declined run does not open
+  // the credential store.
+  const createProvider: (id: string, cfg: ParticipantConfig) => AIProvider = opts.mock
+    ? (id) => new MockProvider(id)
+    : (gatewayCreateProvider(opts.baseConfig) ?? factoryCreateProvider);
   const report = await runTuningGrid({
     tasks,
     grid,

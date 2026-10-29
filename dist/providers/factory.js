@@ -45,6 +45,32 @@ const effortDiagnostics = new WeakMap();
 export function getEffortDiagnostic(provider) {
     return effortDiagnostics.get(provider);
 }
+function gatewayAuthLabel(auth) {
+    return auth.state === 'invalid' ? `invalid (${auth.reason})` : auth.state;
+}
+/**
+ * Gateway auth that is neither configured nor an explicit no-auth
+ * declaration. The participant is real and tool-free, but it must not
+ * send: chat fails closed, and availability is no_auth — the same
+ * shape as an empty API key on the other API transports.
+ */
+function inadmissibleGatewayProvider(id, model, detail) {
+    const status = { available: false, reason: 'no_auth', detail };
+    return {
+        name: id,
+        transport: 'gateway',
+        model,
+        toolPolicy: 'disabled',
+        async chat() {
+            throwIfAborted();
+            throw new Error(detail);
+        },
+        async checkAvailability(options) {
+            throwIfAborted(currentSignal(options?.signal));
+            return status;
+        },
+    };
+}
 /**
  * Runtime resolution boundary (spec §2): EVERY provider construction
  * resolves the participant's reasoning_effort here — against the FINAL
@@ -122,8 +148,14 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
             }
             const credentialExists = (ref) => gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
             const resolved = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+            // Missing or invalid auth is this participant's outage, not a
+            // broken host. Other API transports report no_auth from
+            // checkAvailability instead of throwing out of construction;
+            // throwing here escapes resolveParticipants and kills the run.
             if (resolved.auth.state !== 'configured' && resolved.auth.state !== 'no-auth') {
-                throw new Error(`Participant "${id}": connection "${connectionName}" is not admissible (auth state ${resolved.auth.state}).`);
+                const detail = `Participant "${id}": connection "${connectionName}" is not admissible (auth state ${gatewayAuthLabel(resolved.auth)}).`;
+                provider = inadmissibleGatewayProvider(id, cfg.model, detail);
+                break;
             }
             if (resolved.wireProtocol !== 'chat') {
                 throw new Error(`Participant "${id}": transport "gateway" supports only the chat wire protocol, got "${resolved.wireProtocol}" for connection "${connectionName}".`);
