@@ -28,7 +28,19 @@ jobs:
           python3 --version
       - name: Clean install
         run: npm ci
+      - name: Enable unprivileged user namespaces
+        # GitHub-hosted Ubuntu (24.04 and the current ubuntu-latest 26.04
+        # image) sets kernel.apparmor_restrict_unprivileged_userns=1.
+        # unshare can enter a user namespace but cannot mount inside it,
+        # so the sandbox probe fails and the restricted-read suites skip.
+        # Runners are disposable; lift the restriction for this job.
+        run: |
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare --user --map-root-user --mount true
       - name: Unit tests
+        env:
+          WITAN_REQUIRE_SANDBOX: "1"
         run: npm test -- --maxWorkers=2
       - name: Types
         run: npx tsc --noEmit

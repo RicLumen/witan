@@ -22,7 +22,13 @@ function probeUnshare(): boolean {
   try {
     execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
-  } catch {
+  } catch (err) {
+    // Local dev skips when user namespaces are unavailable. CI sets
+    // WITAN_REQUIRE_SANDBOX=1 so a failed probe cannot pass as a skip.
+    if (process.env.WITAN_REQUIRE_SANDBOX === '1') {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`WITAN_REQUIRE_SANDBOX=1 but unshare user+mount namespaces are unavailable: ${detail}`);
+    }
     return false;
   }
 }
@@ -175,7 +181,8 @@ describe('buildSandboxScript', () => {
 });
 
 // Real boundary tests: no model credential needed (trivial binaries only).
-// Skip cleanly where the backend is absent or user namespaces are disabled.
+// Skip where the backend is absent or user namespaces are disabled,
+// unless WITAN_REQUIRE_SANDBOX=1, which fails the probe instead.
 describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
   it('reads published docs but not covered home files, and sees a fresh /tmp', async () => {
     const root = mkdtempSync(join(tmpdir(), 'witan-wrapper-test-'));

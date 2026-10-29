@@ -9,7 +9,13 @@ function probeUnshare(): boolean {
   try {
     execFileSync('unshare', ['--user', '--map-root-user', '--mount', 'true'], { stdio: 'ignore', timeout: 10000 });
     return true;
-  } catch {
+  } catch (err) {
+    // Local dev skips when user namespaces are unavailable. CI sets
+    // WITAN_REQUIRE_SANDBOX=1 so a failed probe cannot pass as a skip.
+    if (process.env.WITAN_REQUIRE_SANDBOX === '1') {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`WITAN_REQUIRE_SANDBOX=1 but unshare user+mount namespaces are unavailable: ${detail}`);
+    }
     return false;
   }
 }
