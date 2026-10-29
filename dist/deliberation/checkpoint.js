@@ -341,7 +341,7 @@ function validatePending(v) {
         // path on resume instead of failing validation.
         pending.result = v.result.ok
             ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') }
-            : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
+            : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') };
     }
     return pending;
 }

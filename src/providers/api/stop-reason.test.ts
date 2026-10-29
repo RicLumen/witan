@@ -70,13 +70,15 @@ describe('openai-compatible', () => {
     choices: [{ index: 0, message: { role: 'assistant', content }, ...(finish === undefined ? {} : { finish_reason: finish }) }],
   });
 
-  it('rejects a length stop and does not return the partial text', async () => {
-    stub(choice('length', PARTIAL));
+  it('rejects a length stop, keeps reported usage, and does not return the partial text', async () => {
+    stub({ ...choice('length', PARTIAL), usage: { prompt_tokens: 4, completion_tokens: 80 } });
     const err = await provider().chat([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
     const incomplete = rejection(err);
     expect(incomplete.kind).toBe('token_limit');
     expect(incomplete.stopReason).toBe('length');
     expect(incomplete.message).toContain('openai-compatible');
+    expect(incomplete.receipt?.usage).toMatchObject({ input: 4, output: 80, basis: 'reported' });
+    expect(JSON.stringify(incomplete.receipt)).not.toContain(PARTIAL);
   });
 
   it('rejects content_filter even when the body is empty', async () => {
@@ -116,12 +118,17 @@ describe('gemini-api', () => {
   });
 
   it('rejects MAX_TOKENS instead of returning the SDK text', async () => {
-    stub(candidate('MAX_TOKENS', PARTIAL));
+    stub({
+      ...candidate('MAX_TOKENS', PARTIAL),
+      usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 40 },
+    });
     const err = await provider().chat([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
     const incomplete = rejection(err);
     expect(incomplete.kind).toBe('token_limit');
     expect(incomplete.stopReason).toBe('MAX_TOKENS');
     expect(incomplete.message).toContain('gemini-api');
+    expect(incomplete.receipt?.usage).toMatchObject({ input: 5, output: 40, basis: 'reported' });
+    expect(JSON.stringify(incomplete.receipt)).not.toContain(PARTIAL);
   });
 
   it('rejects SAFETY and BLOCKLIST (the SDK still returns BLOCKLIST text)', async () => {
@@ -176,9 +183,14 @@ describe('gateway', () => {
   });
 
   it('rejects length and content_filter', async () => {
-    const length = await provider(choice('length', PARTIAL)).chat([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
+    const length = await provider({
+      ...choice('length', PARTIAL),
+      usage: { prompt_tokens: 6, completion_tokens: 70 },
+    }).chat([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
     expect(rejection(length)).toMatchObject({ kind: 'token_limit', stopReason: 'length' });
     expect((length as IncompleteGenerationError).message).toContain('gateway');
+    expect((length as IncompleteGenerationError).receipt?.usage).toMatchObject({ input: 6, output: 70, basis: 'reported' });
+    expect(JSON.stringify((length as IncompleteGenerationError).receipt)).not.toContain(PARTIAL);
     const filtered = await provider(choice('content_filter', PARTIAL)).chatWithReceipt([{ role: 'user', content: 'q' }])
       .then(() => null, (e: unknown) => e);
     expect(rejection(filtered)).toMatchObject({ kind: 'content_filter', stopReason: 'content_filter' });

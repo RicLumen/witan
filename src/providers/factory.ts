@@ -20,6 +20,7 @@ import { compileRoutes } from '../gateway/routes.js';
 import { getProfile } from '../gateway/profiles.js';
 import { managerToInjector } from '../gateway/token-injector.js';
 import type { GatewayContext } from '../gateway/context.js';
+import { AuthError } from '../auth/errors.js';
 import { checkConnectionAdmissible } from '../connections/admission.js';
 import { resolveConnection, type ResolvedAuth } from '../connections/auth-resolver.js';
 import type { AuthLease } from '../auth/token-manager.js';
@@ -164,7 +165,19 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
       if (!cfg.model) {
         throw new Error(`Participant "${id}": transport "gateway" requires a "model".`);
       }
-      const credentialExists = (ref: { store: string; id: string }) => gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
+      // Store validation failures (mode, symlink, owner, corrupt JSON) are
+      // this credential's outage. Returning false takes the no_auth stub
+      // below, so resume refuses and keeps the checkpoint instead of
+      // aborting the host. Missing connection, missing model, and a
+      // non-chat wire still throw after this lookup.
+      const credentialExists = (ref: { store: string; id: string }) => {
+        try {
+          return gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
+        } catch (err) {
+          if (err instanceof AuthError && err.code === 'AUTH_CONFIG_INVALID') return false;
+          throw err;
+        }
+      };
       const resolved = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
       // Missing or invalid auth is this participant's outage, not a
       // broken host. Other API transports report no_auth from

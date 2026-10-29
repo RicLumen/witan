@@ -7,6 +7,7 @@ import { AuditLedger } from './audit.js';
 import { CallBudget, TokenBudget, estimateTokens, meteredCall, type CallClass, type MeteringCtx } from './metering.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
+import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 
 const ctx = (): MeteringCtx => ({
   calls: new CallBudget({ phase1: 5 } as Record<CallClass, number>),
@@ -88,6 +89,41 @@ describe('meteredCall receipt recording', () => {
     expect(u.gatewayVisibility).toBe('unknown');
     expect(u.outputTokens).toBe(estimateTokens('mock reply'));
     expect(u.settled).toBe(estimateTokens('hello') + estimateTokens('mock reply'));
+  });
+
+  it('settles reported usage from a truncated completion and still returns null', async () => {
+    const c = ctx();
+    const partial = 'TRUNCATED_PARTIAL_ANSWER';
+    const provider: AIProvider = {
+      name: 'p1',
+      transport: 'openai-compatible',
+      model: 'm',
+      async chat(): Promise<string> {
+        throw new Error('chat should not be called');
+      },
+      async chatWithReceipt(): Promise<ProviderReply> {
+        throw new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', {
+          requestedModel: 'm',
+          reportedModel: 'served',
+          usage: { input: 11, output: 90, basis: 'reported' },
+          source: 'direct',
+        });
+      },
+      async checkAvailability(): Promise<ProviderStatus> {
+        return { available: true, detail: 'mock' };
+      },
+    };
+    const text = await meteredCall(c, 'phase1', 'p1', provider, 'hello', 'phase1:p1');
+    expect(text).toBeNull();
+    const u = c.usage[0];
+    expect(u.ok).toBe(false);
+    expect(u.reportedInputTokens).toBe(11);
+    expect(u.reportedOutputTokens).toBe(90);
+    expect(u.outputTokens).toBe(90);
+    expect(u.settled).toBe(11 + 90);
+    expect(u.usageSource).toBe('reported');
+    expect(u.note).not.toContain(partial);
+    expect(c.parseErrors.join('\n')).not.toContain(partial);
   });
 
   it('marks failed attempts unknown without fabricating a receipt', async () => {

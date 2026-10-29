@@ -150,7 +150,7 @@ export interface PendingStage {
   /** Per-receiver anonymized views, computed once at round start; re-issues reuse them verbatim. */
   views?: Record<string, { name: string; text: string }[]>;
   /** Settled single-call-stage result; absent = not executed. */
-  result?: { ok: true; output: string; receipt?: ProviderReceipt } | { ok: false; error: string };
+  result?: { ok: true; output: string; receipt?: ProviderReceipt } | { ok: false; error: string; receipt?: ProviderReceipt };
   /**
    * v2 phase 2 only: per-voter anonymized label mapping (voter →
    * label → proposal_id), frozen once at phase start. Ballot
@@ -634,7 +634,7 @@ function validatePending(v: unknown): PendingStage {
     // path on resume instead of failing validation.
     pending.result = v.result.ok
       ? { ok: true, output: reqStringAllowEmpty(v.result.output, 'pending.result.output'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') }
-      : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error') };
+      : { ok: false, error: reqStringAllowEmpty(v.result.error, 'pending.result.error'), receipt: optReceipt(v.result.receipt, 'pending.result.receipt') };
   }
   return pending;
 }

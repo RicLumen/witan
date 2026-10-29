@@ -10,6 +10,7 @@ import {
   buildUnshareArgs,
   classifyRestrictedReadEnd,
   findUnshare,
+  preferStopReason,
   RestrictedReadSetupError,
   runRestrictedRead,
   shellQuote,
@@ -34,6 +35,20 @@ function probeUnshare(): boolean {
   }
 }
 const hasBackend = probeUnshare();
+
+describe('preferStopReason', () => {
+  it('replaces an abort with a later SecurityFailure and keeps any other first reason', () => {
+    const abort = new Error('cancelled');
+    abort.name = 'AbortError';
+    const security = new SecurityFailure('stdout cap');
+    expect(preferStopReason(abort, security)).toBe(security);
+    expect(preferStopReason(security, abort)).toBe(security);
+    const timeout = new Error('timed out');
+    timeout.name = 'TimeoutError';
+    expect(preferStopReason(timeout, security)).toBe(timeout);
+    expect(preferStopReason(undefined, abort)).toBe(abort);
+  });
+});
 
 describe('classifyRestrictedReadEnd (round-8 items P2-1/P2-2)', () => {
   const epipe = (message = 'restricted-read stdin error: write EPIPE'): Error => {

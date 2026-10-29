@@ -10,7 +10,7 @@
  *   compatible gateway if you need a custom endpoint.
  */
 import { GoogleGenerativeAI, type GenerationConfig } from '@google/generative-ai';
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply } from '../types.js';
+import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReceipt, ProviderReply } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
@@ -104,38 +104,37 @@ export class GeminiApiProvider implements AIProvider {
       clearTimeout(timer);
     }
     const response = result.response;
-    const candidates = response.candidates;
-    if (candidates && candidates.length > 0) {
-      // Checked before text(): the SDK returns MAX_TOKENS text and only
-      // throws for a subset of filter reasons (SAFETY, RECITATION, LANGUAGE).
-      assertCompleteGeneration(this.transport, candidates[0].finishReason);
-    } else if (response.promptFeedback?.blockReason) {
-      throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason);
-    }
-    const text = response.text();
-    if (!text.trim()) throw new Error('Gemini returned empty response');
-    // S0 §5 receipt: the JS SDK response carries usageMetadata but no
-    // model field, so reportedModel stays null (receipt did not report
-    // one) — never backfilled with the requested name.
     const usage = (result.response as { usageMetadata?: {
       promptTokenCount?: number; candidatesTokenCount?: number;
       cachedContentTokenCount?: number; thoughtsTokenCount?: number;
     } }).usageMetadata;
-    return {
-      text,
-      receipt: {
-        requestedModel: this.model,
-        reportedModel: null,
-        usage: {
-          input: usage?.promptTokenCount,
-          output: usage?.candidatesTokenCount,
-          cached: usage?.cachedContentTokenCount,
-          reasoning: usage?.thoughtsTokenCount,
-          basis: usage ? 'reported' : 'unknown',
-        },
-        source: 'direct',
+    // S0 §5 receipt: the JS SDK response carries usageMetadata but no
+    // model field, so reportedModel stays null (receipt did not report
+    // one) — never backfilled with the requested name. Built before
+    // text() so a truncated candidate still settles reported usage.
+    const receipt: ProviderReceipt = {
+      requestedModel: this.model,
+      reportedModel: null,
+      usage: {
+        input: usage?.promptTokenCount,
+        output: usage?.candidatesTokenCount,
+        cached: usage?.cachedContentTokenCount,
+        reasoning: usage?.thoughtsTokenCount,
+        basis: usage ? 'reported' : 'unknown',
       },
+      source: 'direct',
     };
+    const candidates = response.candidates;
+    if (candidates && candidates.length > 0) {
+      // Checked before text(): the SDK returns MAX_TOKENS text and only
+      // throws for a subset of filter reasons (SAFETY, RECITATION, LANGUAGE).
+      assertCompleteGeneration(this.transport, candidates[0].finishReason, receipt);
+    } else if (response.promptFeedback?.blockReason) {
+      throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason, receipt);
+    }
+    const text = response.text();
+    if (!text.trim()) throw new Error('Gemini returned empty response');
+    return { text, receipt };
   }
 
   async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {

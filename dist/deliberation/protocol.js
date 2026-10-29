@@ -1,5 +1,6 @@
 import { validateConfig } from '../config/loader.js';
 import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
@@ -9,6 +10,10 @@ import { isAdmissibleProvider } from '../admission/evidence.js';
 import { verifyCallDocs } from '../admission/manifest.js';
 import { SecurityFailure } from '../admission/security.js';
 import { callWithReceipt } from '../providers/types.js';
+/** Receipt of a truncated completion, if this failure carried one. The text stays off the record. */
+function failureReceipt(err) {
+    return err instanceof IncompleteGenerationError ? err.receipt : undefined;
+}
 function participantPrompt(base) {
     return [DELIBERATOR_PROMPT, base].filter(Boolean).join('\n\n');
 }
@@ -513,11 +518,13 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 const msg = err instanceof QuotaExceededError
                     ? `quota: ${err.message}`
                     : err.message?.slice(0, 300) ?? 'unknown error';
+                const receipt = failureReceipt(err);
+                const failed = { ok: false, error: msg, ...(receipt ? { receipt } : {}) };
                 // An abort-cancelled call is NOT a settled failure: never record it.
                 if (!signal?.aborted)
-                    recordPending(id, { ok: false, error: msg });
+                    recordPending(id, failed);
                 emit(`round ${round}: ${id} failed (${msg.slice(0, 80)})`);
-                return { participant: id, ok: false, error: msg };
+                return { participant: id, ...failed };
             }
         }));
         const successes = results.filter((r) => r.ok && r.text);
@@ -566,6 +573,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             }
             else {
                 summaryMarkdown = '';
+                summaryReceipt = sumPending.result.receipt;
                 summaryStatus = 'failed';
                 parseErrors.push(`summarizer failed: ${sumPending.result.error}`);
             }
@@ -600,7 +608,10 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 if (err instanceof SecurityFailure)
                     throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
-                setPending({ phase: 'summarize', result: { ok: false, error: msg } });
+                const receipt = failureReceipt(err);
+                setPending({ phase: 'summarize', result: { ok: false, error: msg, ...(receipt ? { receipt } : {}) } });
+                summaryReceipt = receipt;
+                summaryMarkdown = '';
                 summaryStatus = 'failed';
                 parseErrors.push(`summarizer failed: ${msg}`);
             }
@@ -650,6 +661,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                     issues: [],
                     verifiedConclusion: '',
                     rawText: '',
+                    ...(verPending.result.receipt ? { receipt: verPending.result.receipt } : {}),
                 };
                 parseErrors.push(`verifier failed: ${verPending.result.error}`);
                 stages.push({ stage: 'verify', status: 'failed', detail: 'verifier call failed' });
@@ -684,13 +696,15 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 if (err instanceof SecurityFailure)
                     throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
-                setPending({ phase: 'verify', result: { ok: false, error: msg } });
+                const receipt = failureReceipt(err);
+                setPending({ phase: 'verify', result: { ok: false, error: msg, ...(receipt ? { receipt } : {}) } });
                 verification = {
                     status: 'unknown',
                     verifier: roster.verifier.id,
                     issues: [],
                     verifiedConclusion: '',
                     rawText: '',
+                    ...(receipt ? { receipt } : {}),
                 };
                 parseErrors.push(`verifier failed: ${msg}`);
                 stages.push({ stage: 'verify', status: 'failed', detail: 'verifier call failed' });
@@ -718,8 +732,10 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             decisionText = decPending.result.output;
             decisionReceipt = decPending.result.receipt;
         }
-        else
+        else {
             decisionError = decPending.result.error;
+            decisionReceipt = decPending.result.receipt;
+        }
     }
     else {
         // Spec §6 resume gate (see the round gate above).
@@ -746,7 +762,8 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             if (err instanceof SecurityFailure)
                 throw err;
             decisionError = err.message?.slice(0, 200) ?? 'unknown error';
-            setPending({ phase: 'decide', result: { ok: false, error: decisionError } });
+            decisionReceipt = failureReceipt(err);
+            setPending({ phase: 'decide', result: { ok: false, error: decisionError, ...(decisionReceipt ? { receipt: decisionReceipt } : {}) } });
         }
     }
     if (decisionText !== undefined) {
@@ -779,6 +796,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             dissent: [],
             approvedActions: [],
             rawText: '',
+            ...(decisionReceipt ? { receipt: decisionReceipt } : {}),
         };
         parseErrors.push(`decider failed: ${decisionError}`);
         stages.push({ stage: 'decide', status: 'failed' });

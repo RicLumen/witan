@@ -19,9 +19,10 @@
  *
  * R-24：meteredCall 经 QuotaScheduler 做共享配额账本排队/记账。
  */
-import type { AIProvider, ChatMessage } from '../providers/types.js';
+import type { AIProvider, ChatMessage, ProviderReceipt } from '../providers/types.js';
 import { callWithReceipt } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
+import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -338,6 +339,40 @@ export async function meteredCall(
       ...(opts.connectionRef ? { connectionRef: opts.connectionRef } : {}),
     };
     mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
+    const applyReceipt = (r: ProviderReceipt, outputText?: string): void => {
+      usage.requestedModel = r.requestedModel;
+      usage.reportedModel = r.reportedModel;
+      usage.gatewayVisibility = r.source;
+      if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
+      if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
+      // S1 round-1 P2-3: external usage numbers enter the budget only
+      // when finite and non-negative; an invalid side falls back to
+      // the estimate and is audited, never silently clipped or charged.
+      const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+      const invalidSides: string[] = [];
+      const take = (side: 'input' | 'output' | 'cached' | 'reasoning', value: unknown): number | undefined => {
+        if (value === undefined) return undefined;
+        if (!valid(value)) { invalidSides.push(side); return undefined; }
+        return value;
+      };
+      const repInput = r.usage.basis === 'reported' ? take('input', r.usage.input) : undefined;
+      const repOutput = r.usage.basis === 'reported' ? take('output', r.usage.output) : undefined;
+      const repCached = r.usage.basis === 'reported' ? take('cached', r.usage.cached) : undefined;
+      const repReasoning = r.usage.basis === 'reported' ? take('reasoning', r.usage.reasoning) : undefined;
+      if (repInput !== undefined) usage.reportedInputTokens = repInput;
+      if (repOutput !== undefined) usage.reportedOutputTokens = repOutput;
+      if (repCached !== undefined) usage.reportedCachedTokens = repCached;
+      if (repReasoning !== undefined) usage.reportedReasoningTokens = repReasoning;
+      if (invalidSides.length > 0) {
+        mctx.audit.record('receipt_usage_invalid', { cls, provider: providerId, what, sides: invalidSides });
+      }
+      // No output text means the attempt did not yield an answer
+      // (truncated completion). Settle the reported output, or zero
+      // when the endpoint omitted it — never estimate from discarded text.
+      usage.outputTokens = repOutput ?? (outputText !== undefined ? estimateTokens(outputText) : 0);
+      usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
+        : repInput !== undefined || repOutput !== undefined ? 'mixed' : outputText !== undefined ? 'estimated' : 'unknown';
+    };
     try {
       const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
       // Round-3 item 4: abortable() settles with AbortError as soon as
@@ -367,36 +402,7 @@ export async function meteredCall(
         // S0 §5: receipt fields land on the usage record. Reported
         // usage wins for settlement; anything missing falls back to
         // the estimate (never zero-filled, never fabricated).
-        const r = reply.receipt;
-        usage.requestedModel = r.requestedModel;
-        usage.reportedModel = r.reportedModel;
-        usage.gatewayVisibility = r.source;
-        if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
-        if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
-        // S1 round-1 P2-3: external usage numbers enter the budget only
-        // when finite and non-negative; an invalid side falls back to
-        // the estimate and is audited, never silently clipped or charged.
-        const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
-        const invalidSides: string[] = [];
-        const take = (side: 'input' | 'output' | 'cached' | 'reasoning', value: unknown): number | undefined => {
-          if (value === undefined) return undefined;
-          if (!valid(value)) { invalidSides.push(side); return undefined; }
-          return value;
-        };
-        const repInput = r.usage.basis === 'reported' ? take('input', r.usage.input) : undefined;
-        const repOutput = r.usage.basis === 'reported' ? take('output', r.usage.output) : undefined;
-        const repCached = r.usage.basis === 'reported' ? take('cached', r.usage.cached) : undefined;
-        const repReasoning = r.usage.basis === 'reported' ? take('reasoning', r.usage.reasoning) : undefined;
-        if (repInput !== undefined) usage.reportedInputTokens = repInput;
-        if (repOutput !== undefined) usage.reportedOutputTokens = repOutput;
-        if (repCached !== undefined) usage.reportedCachedTokens = repCached;
-        if (repReasoning !== undefined) usage.reportedReasoningTokens = repReasoning;
-        if (invalidSides.length > 0) {
-          mctx.audit.record('receipt_usage_invalid', { cls, provider: providerId, what, sides: invalidSides });
-        }
-        usage.outputTokens = repOutput ?? estimateTokens(text);
-        usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
-          : repInput !== undefined || repOutput !== undefined ? 'mixed' : 'estimated';
+        applyReceipt(reply.receipt, text);
       } catch (err) {
         // abortable() throws synchronously when the signal is already
         // aborted, before the observer's microtask ran. Drain microtasks
@@ -422,9 +428,11 @@ export async function meteredCall(
       return text;
     } catch (err) {
       usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
-      // A failure before any receipt leaves the source unknown; a
-      // failure after a receipt (e.g. output overrun) keeps it. A
-      // gateway upstream failure still carries its send count.
+      // A truncated completion has no answer text, but the endpoint
+      // already reported usage. Settle that. Other failures before a
+      // receipt stay unknown. A gateway upstream failure still carries
+      // its send count.
+      if (err instanceof IncompleteGenerationError && err.receipt) applyReceipt(err.receipt);
       if (err instanceof GatewayUpstreamError) usage.upstreamAttempts = err.attempts;
       usage.usageSource ??= 'unknown';
       usage.gatewayVisibility ??= 'unknown';

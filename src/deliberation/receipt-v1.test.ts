@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { deliberate, type DeliberationOptions } from './protocol.js';
 import { collectV1Receipts, formatReceipt } from './output.js';
 import { MockProvider } from '../providers/mock.js';
+import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import type { AIProvider, ProviderReply, ProviderStatus } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
 import type { Checkpoint } from './checkpoint.js';
@@ -139,6 +140,40 @@ describe('v1 receipt capture', () => {
     expect(entries.some((e) => e.stage === 'summarize')).toBe(true);
     expect(entries.some((e) => e.stage === 'verify')).toBe(true);
     expect(entries.some((e) => e.stage === 'decide')).toBe(true);
+  });
+
+  it('keeps a truncated attempt receipt and leaves the partial text out of the result', async () => {
+    const partial = 'TRUNCATED_PARTIAL_ANSWER';
+    const config = testConfig();
+    config.roles = { deliberators: ['alice'], decider: 'alice', summarizer: 'alice', verifier: 'alice' };
+    config.participants = { alice: { transport: 'mock' } };
+    config.deliberation = { max_rounds: 1 };
+    const result = await deliberate('topic', config, {
+      createProvider: () => ({
+        name: 'alice',
+        transport: 'mock',
+        model: 'alice-req',
+        toolPolicy: 'disabled' as const,
+        async chat() { return ''; },
+        async chatWithReceipt(): Promise<ProviderReply> {
+          throw new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', {
+            requestedModel: 'alice-req',
+            reportedModel: 'served-alice',
+            usage: { input: 4, output: 80, basis: 'reported' },
+            source: 'direct',
+          });
+        },
+        async checkAvailability(): Promise<ProviderStatus> {
+          return { available: true, detail: 'mock' };
+        },
+      }),
+    });
+    const response = result.rounds[0].responses[0];
+    expect(response.ok).toBe(false);
+    expect(response.text).toBeUndefined();
+    expect(response.receipt?.usage).toEqual({ input: 4, output: 80, basis: 'reported' });
+    expect(collectV1Receipts(result).some((e) => e.usage.output === 80)).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(partial);
   });
 
   it('formats receipts with mismatch flags and never renders unknown as zero', () => {

@@ -38,6 +38,12 @@ export declare function classifyRestrictedReadEnd(failure: Error | undefined, ma
  * class. Covers SecurityFailure, RestrictedReadSetupError, AbortError
  * and TimeoutError; anything else becomes an ordinary Error.
  */
+/**
+ * SecurityFailure outranks an abort that arrived first. Same priority
+ * as retry: a host-integrity failure must not be recorded as a pause.
+ * Any other reason keeps the first one.
+ */
+export declare function preferStopReason(current: Error | undefined, next: Error): Error;
 export declare function withCleanupSuffix(prev: Error | undefined, suffix: string): Error;
 export interface WrapperLayout {
     /** Host path of the published docs dir (already populated by the publisher). */
