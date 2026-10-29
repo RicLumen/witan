@@ -96,12 +96,23 @@ describe('runTuneCommand', () => {
     const dir = mkdtempSync(join(tmpdir(), 'witan-tune-'));
     const gridPath = join(dir, 'grid.json');
     writeFileSync(gridPath, JSON.stringify({ maxRounds: [1], efforts: [null] }));
-    const { reportPath } = await runTuneCommand({
-      gridPath,
-      outDir: join(dir, 'out'),
-      baseConfig: baseConfig(),
-      confirm: async () => true,
-    });
-    expect(readFileSync(reportPath, 'utf-8')).toMatch('# 实测调优报告');
+    const prevDir = process.env.WITAN_STATE_DIR;
+    const prevVolatile = process.env.WITAN_STATE_VOLATILE;
+    process.env.WITAN_STATE_DIR = join(dir, 'state');
+    delete process.env.WITAN_STATE_VOLATILE;
+    try {
+      const { reportPath } = await runTuneCommand({
+        gridPath,
+        outDir: join(dir, 'out'),
+        baseConfig: baseConfig(),
+        confirm: async () => true,
+      });
+      expect(readFileSync(reportPath, 'utf-8')).toMatch('# 实测调优报告');
+    } finally {
+      if (prevDir === undefined) delete process.env.WITAN_STATE_DIR;
+      else process.env.WITAN_STATE_DIR = prevDir;
+      if (prevVolatile === undefined) delete process.env.WITAN_STATE_VOLATILE;
+      else process.env.WITAN_STATE_VOLATILE = prevVolatile;
+    }
   }, 60000);
 });

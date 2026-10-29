@@ -44,7 +44,10 @@ export interface TuningTaskRow {
      */
     parseErrorCount: number;
     actionItemsEmpty: boolean;
-    /** 仅 error 行有：运行异常信息。 */
+    /**
+     * error 行：运行异常。blocked 行：仅当日配额耗尽后未再调用模型
+     * 时带上配额原因。完成行与审议自身返回的 blocked 不填。
+     */
     error?: string;
 }
 /** 单个格点的汇总。 */

@@ -291,16 +291,47 @@ program
     const { runTuneCommand } = await import('./tuning/cli.js');
     const config = loadConfig(opts.config);
     validateConfig(config);
-    const { reportPath, jsonPath } = await runTuneCommand({
-      tasksPath: opts.tasks,
-      gridPath: opts.grid,
-      outDir: opts.out,
-      baseConfig: config,
-      mock: opts.mock,
-      yes: opts.yes,
-    });
-    console.log(`Tuning report saved to ${reportPath}`);
-    console.log(`Tuning JSON saved to ${jsonPath}`);
+    // Same interrupt contract as deliberate: Node's default handler
+    // would exit before the async finally, leaving the state lock and
+    // any detached CLI children behind. Abort the grid, reap children,
+    // then release the lock.
+    const controller = new AbortController();
+    let interrupted: NodeJS.Signals | undefined;
+    const onSignal = (sig: NodeJS.Signals) => {
+      if (interrupted) return;
+      interrupted = sig;
+      process.exitCode = 128 + constants.signals[sig];
+      controller.abort();
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    let lock: { release(): void } | undefined;
+    try {
+      const { reportPath, jsonPath } = await runTuneCommand({
+        tasksPath: opts.tasks,
+        gridPath: opts.grid,
+        outDir: opts.out,
+        baseConfig: config,
+        mock: opts.mock,
+        yes: opts.yes,
+        signal: controller.signal,
+        onLock: (held) => { lock = held; },
+      });
+      throwIfAborted(controller.signal);
+      console.log(`Tuning report saved to ${reportPath}`);
+      console.log(`Tuning JSON saved to ${jsonPath}`);
+    } catch (err) {
+      if (!interrupted) throw err;
+      console.error(`Interrupted by ${interrupted}; tuning aborted`);
+    } finally {
+      try {
+        await killAllCliChildren();
+      } finally {
+        lock?.release();
+        process.off('SIGINT', onSignal);
+        process.off('SIGTERM', onSignal);
+      }
+    }
   });
 
 program
