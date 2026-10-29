@@ -6,7 +6,7 @@ package-lock.json 的顶层及根包版本必须同步，dist 继续被跟踪。
 
 ## 1. 准备候选版本与变更
 
-从最新 main 创建独立分支，确认工作区干净、相关缺陷范围和 [Review 台账](../reviews/status.md)。负责人确认 SemVer 值；任何版本变更均在 PR 中审阅。
+发布候选从最新 `main` 创建独立分支。日常功能与修复的集成在 `dev`，晋升到 `main` 之后才走本节。确认工作区干净、相关缺陷范围和 [Review 台账](../reviews/status.md)。负责人确认 SemVer 值；任何版本变更均在 PR 中审阅。
 保持现有依赖范围；锁文件修复须在无 node_modules 的目录中生成，逐项检查依赖版本漂移。
 
 如需修改版本，在分支执行（以负责人确认的值替换变量）：
@@ -20,7 +20,7 @@ npm run build
 
 ## 2. 在干净检出验收
 
-使用 Node.js **24.19.0**、npm **11.9.0**，以及 Python 3/Linux。不要对有未保存本地依赖的日常 checkout 盲目执行 npm ci。
+使用 Node.js **24.19.0**、npm **11.9.0**，以及 Python 3/Linux。包自身 `engines.node` 为 `>=22`，24.19.0 满足该声明。不要对有未保存本地依赖的日常 checkout 盲目执行 npm ci。
 在候选提交的另一份干净 checkout 中运行：
 
 ```bash
@@ -30,9 +30,11 @@ python3 --version
 npm ci
 npm test -- --maxWorkers=2
 npx tsc --noEmit
+npm run test:types
 npm run build
 git diff --exit-code -- dist/
 test -z "$(git ls-files --others --exclude-standard -- dist/)"
+bash scripts/check-dist.sh
 node dist/cli.js --help
 node dist/cli.js deliberate --help
 node dist/cli.js mcp --help
@@ -48,7 +50,7 @@ smoke 同时断言 package/CLI/MCP 版本、默认 v1、schema、预期 mock par
 使用 [PR 模板](../../.github/pull_request_template.md)，附工具版本、安装/测试日志、锁文件漂移说明、版本断言、dist 差异和风险/回退方式。
 完成独立 Review，修复与报告分开提交，重要问题复核后再合并。不可跳过 [CI](../../.github/workflows/ci.yml) 的失败步骤或自动提交产物来掩盖偏差。
 
-工作流监听 pull_request 和 main push，只申请 contents:read；不使用模型密钥。官方 checkout/setup-node v7 固定到已核对的 SHA，要求 runner ≥2.327.1；使用 GitHub-hosted ubuntu-latest。
+工作流监听全部 `pull_request` 和全部分支 `push`（不限于 main），只申请 contents:read；不使用模型密钥。官方 checkout/setup-node v7 固定到已核对的 SHA，要求 runner ≥2.327.1；使用 GitHub-hosted ubuntu-latest。测试步骤设置 `WITAN_REQUIRE_SANDBOX=1`：先放开非特权 user namespace 并改用 GNU coreutils，沙箱探针失败则该步失败，而不是跳过受限读套件。类型门包括 `npx tsc --noEmit` 与 `npm run test:types`；产物门是 `scripts/check-dist.sh`（对照一份全新 tsc 输出，再核对已跟踪的 dist）。
 Node/npm 固定为上面的版本。升级 Action 或工具链应单独检查兼容性，更新证据。
 新增 workflow 不等于已设置 branch protection；规则由仓库所有者另行决定。
 

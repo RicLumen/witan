@@ -12,18 +12,18 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 | --- | --- |
 | Protocol v1 | 已实现盲答、交叉质疑、总结、核验、决策；冻结维护；completed/partial/blocked 三态 |
 | Protocol v2 | 已实现六阶段共识与结构化行动包；仍有预算、审计及部分协议校验的已知限制，见[台账](docs/reviews/status.md) |
-| CLI 与 MCP | init/doctor/models/deliberate/mcp 已实现；MCP 为 stdio 异步 job，不提供持久任务存储 |
-| Provider | 审议可用路径为 openai-compatible、gemini-api 与 mock；CLI 适配器存在，但当前不能通过零工具审议准入 |
+| CLI 与 MCP | init/doctor/presets/models/deliberate/tune/state/auth/mcp 已实现。MCP 为 stdio 异步 job。终态 job、handoff、quota 与阶段断点默认落盘；运行中 job 不作为 running 恢复。`WITAN_STATE_VOLATILE=1` 不落盘 |
+| Provider | openai-compatible、gemini-api、gateway 与 mock 以 `toolPolicy: disabled` 进入审议。claude-code 仅在 `restricted_read` 且证据与本次实现+配置匹配时准入。codex-cli 声明 `sandboxed`，但该 read-only 配方不构成已验证的读约束，配置 `restricted_read` 会在加载时拒绝，不能入审议 |
 | 默认 embedding | 保守 null adapter，不接真实 embedding 模型，默认不执行语义合并 |
 | 端到端证据 | 现有离线回归可验证；保留的真实模型记录是 partial，不能宣称真实 E2E 全面通过 |
 | 配置与交接 | Provider presets、`witan models` 模型发现/多选、Host 行动交接与回执对账已实现（PR #6–#12） |
-| 规划能力 | 通用 Executor、阶段持久化、HIL 和网关专用适配尚未实现 |
+| 规划能力 | 通用 Executor 尚未实现。阶段断点续跑、HIL、gateway transport 与 magpie 预设已有实现；统一 API spec 仍是 draft，不据此宣称生产接入就绪 |
 
 架构边界见[总览](docs/architecture/overview.md)，准确 transport 矩阵见[Provider 指南](docs/guides/providers.md)，未来安排见 [ROADMAP](ROADMAP.md)。
 
 ## 最小使用路径
 
-1. 使用已验证的 Node.js 24.19.0 / npm 11.9.0，在干净检出运行 `npm ci`。完整回归还需要 Python 3 和 Linux；工具链范围与安装步骤见[快速开始](docs/guides/quickstart.md)。
+1. `package.json` 的 `engines.node` 为 `>=22`。完整回归仍使用已验证的 Node.js 24.19.0 / npm 11.9.0，在干净检出运行 `npm ci`。完整回归还需要 Python 3 和 Linux；工具链范围与安装步骤见[快速开始](docs/guides/quickstart.md)。
 2. 在仓库根运行 `npm run build`，再运行 `node dist/cli.js --help`。源码开发可用 `npm run dev -- --help`。
 3. 按快速开始使用两名 mock 做离线检查，或按[配置指南](docs/guides/configuration.md)准备真实 API 配置。`node dist/cli.js init` 只生成起始模板，默认 CLI 角色和模型需要替换或核对，不能直接当作可用服务。
 

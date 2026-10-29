@@ -64,8 +64,8 @@ participants:
 配置该字段后，该 participant 的每次调用都在 unshare 沙箱内运行，只读
 调用方提供的文档（默认空文档目录，提示词本身经 stdin 传入）。配置不等于
 准入：审议使用前仍需通过证据准入（见[受限读证明规范](../protocols/cli-zero-tool-proof.md)）。
-该字段在非 claude-code transport 上会被忽略并打印警告；不要误以为配了
-就有沙箱保护。
+`codex-cli` 配这个字段会在加载时直接报错（没有已验证的读约束配方）。
+其他非 claude-code transport 会忽略它并打印警告；不要误以为配了就有沙箱保护。
 
 ## 轮数与入口差异
 
@@ -83,10 +83,10 @@ participants:
 
 | 入口 | 当前调度路径 |
 | --- | --- |
-| 直接 CLI v1 | 新建 scheduler，配额组传给调度器；本次进程内有效 |
-| MCP v1/v2 | JobManager 注入共享 QuotaLedger 与配额组映射，同一 MCP 进程内跨 job 共享 |
-| 直接 CLI v2 | CLI 未注入 scheduler；meteredCall 无 scheduler 时直接调用 provider，不能依赖这条入口兑现 RPM/RPD 或 quota_group |
+| 直接 CLI v1 / v2 | 持有与 MCP 相同的状态锁，并把调用记入同一本 `quota.json` 账本 |
+| MCP v1/v2 | JobManager 注入这本账本与配额组映射，同一进程内跨 job 共享；重启后当日计数仍在 |
+| `witan tune` | 与 deliberate / MCP 同一把锁、同一本账本。`--mock` 不持锁、不记账 |
 
-最后一项由 [CLI](../../src/cli.ts)、[v2 编排](../../src/consensus/protocol.ts)和[meteredCall](../../src/consensus/metering.ts)静态核对，本次未另作真实端点限流验证。进程之间、重启之后没有持久化共享账本；分布式限额不能由当前实现保证。
+`WITAN_STATE_VOLATILE=1` 不落盘、不持锁，但本次进程内仍共用内存账本。这是单机单写者账本，不是分布式限额。v2 的 token 估算仍不是账单硬上界。
 
 对于已走调度器的入口，每次实际生成尝试均计次数，失败及重试也计入；预检模型枚举不计生成次数。v1 的 `callsMade` 和 v2 的逻辑调用统计不能假定具有相同口径，v2 token/usage 台账限制见[评审台账](../reviews/status.md)。

@@ -12,7 +12,7 @@ applies_to: P3-R2 based on main b85664e, Node 24.19.0 / npm 11.9.0
 
 开发与完整回归推荐使用 Node.js 24 LTS；依赖采用 npm。本次云环境验证使用 Node.js 24.19.0、npm 11.9.0、Python 3.12.14。完整回归中受控进程树测试还需要 Python 3 和 Linux/POSIX 能力。
 
-锁定的 Vite 7.3.1 与 Vitest 4.0.18 的 `engines.node` 交集为 `^20.19.0 || ^22.12.0 || >=24.0.0`。该范围来自依赖声明；除上述 Node 24.19.0 外，本轮未逐一运行其他版本，不能把它简写为“Node.js ≥20”。本节说明开发和测试工具链要求，不据此另行声明 CLI 的最低运行版本。
+锁定的 Vite 7.3.1 与 Vitest 4.0.18 的 `engines.node` 交集为 `^20.19.0 || ^22.12.0 || >=24.0.0`。该范围来自依赖声明；除上述 Node 24.19.0 外，本轮未逐一运行其他版本，不能把它简写为“Node.js ≥20”。本节说明开发和测试工具链要求。包自身的安装声明是 `package.json` 的 `engines.node: >=22`（运行时需要 `AbortSignal.any`）；它不等于上面的 Vitest 交集，也不代替已验证工具链 Node 24.19.0 / npm 11.9.0。
 
 P3 使用 npm 补齐 49 个可选平台锁文件条目，没有改变已有依赖版本。在干净检出、无既有 node_modules 的目录中，使用 **Node 24.19.0 / npm 11.9.0** 运行：
 
@@ -66,6 +66,6 @@ node dist/cli.js deliberate "检查合议调用链" --protocol v1 \
 
 ## 接入真实 Provider
 
-`node dist/cli.js init` 在默认用户配置位置生成起始 YAML；已有文件时保留原文件。起始配置只是模板：其中 CLI 角色不能通过当前零工具审议准入，默认模型也未替用户验证。使用前按[配置指南](configuration.md)和[Provider 矩阵](providers.md)配置可用 API transport、模型和环境变量。
+`node dist/cli.js init` 在默认用户配置位置生成起始 YAML；已有文件时保留原文件。起始配置只是模板：其中的 codex-cli 角色没有受限读 binding，不能进入审议，默认模型也未替用户验证。使用前按[配置指南](configuration.md)和[Provider 矩阵](providers.md)配置可用 API transport、模型和环境变量。
 
 CLI 用 `--protocol v1|v2` 显式选协议；不传时仍为 v1。MCP 启动和 Host 侧安装见 [MCP 集成](mcp-integration.md)，研发质量门见[测试指南](../development/testing.md)。

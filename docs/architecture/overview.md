@@ -39,7 +39,7 @@ Host 负责向 Witan 提供必要上下文；只给路径不等于传入文件�
 
 ## 审议与执行权限
 
-v1 在可用性检查前要求 `toolPolicy: disabled`；v2 在 Provider 可用性解析之后检查工具声明。CLI transport 在 v2 中可能先运行 `--version` 预检，但不会因此获得模型生成准入。Codex CLI 的 `sandboxed` 以及 Claude Code 的保守 `unknown` 声明均不满足审议要求。不能把空目录、只读参数或订阅登录当作零工具证明。
+v1 在可用性预检之前做受限读准入：`toolPolicy: disabled` 按构造通过，否则要有与本次实现+配置匹配的证据，失败则该参与者降级排除。v2 先做可用性预检（CLI 可能跑到 `--version`），再检查证据，失败则整场 blocked。codex-cli 的 `sandboxed` 声明没有受限读 binding，不准入；未配置 `restricted_read` 的 claude-code 同样不准入。不能把空目录、只读参数或订阅登录当作准入证明。
 
 API transport 当前不发送模型工具参数；自定义适配器也必须明确声明工具策略。该边界约束 Witan 的调用方式，不保证外部端点实现、模型回答或账户始终可用。详情见 [Provider 指南](../guides/providers.md)。
 
@@ -47,7 +47,7 @@ API transport 当前不发送模型工具参数；自定义适配器也必须明
 
 v1 返回 `completed/partial/blocked`；v2 返回 `completed/blocked/deadlock`，两者结构不相同。MCP 把 job 生命周期包在协议结果外；v2 `deadlock` 在 job 层归为 `partial`，原生状态保留在 `status_v2` 与 `v2_result`。不要仅检查顶层是否返回了 JSON。
 
-MCP job、配额账本和结果缓存都位于进程内，重启不恢复。软期限 `max_duration_ms` 到期只标 `timeout`，后台继续；EOF/信号关闭走独立的取消与资源清理路径，见 [MCP 集成](../guides/mcp-integration.md)。
+终态 job、handoff、quota 与阶段断点默认落盘，重启可恢复；运行中 job 不作为 running 恢复。`WITAN_STATE_VOLATILE=1` 不落盘。软期限 `max_duration_ms` 到期只标 `timeout`，后台继续；EOF/信号关闭走独立的取消与资源清理路径，见 [MCP 集成](../guides/mcp-integration.md)。
 
 ## 已验证范围与限制
 

@@ -14,7 +14,7 @@ applies_to: release/v0.4
 
 1. 这是新功能还是修 bug？修 bug 直接改现有文件；新功能走下面全套。
 2. 代码该放哪？先查 [组件与实现入口](../architecture/components.md) 的表，找不到位置就问，**不要自己发明新的顶层目录**。
-3. 分支从哪开？有版本分支时从 `release/vX.Y` 开，没有时从更新后的 main 开。
+3. 分支从哪开？日常集成从最新 `dev` 开，PR 合回 `dev`。有版本分支时从 `release/vX.Y` 开。发布候选从 `main` 开。
 
 ## 1. 写 Spec
 

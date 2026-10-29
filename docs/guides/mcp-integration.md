@@ -2,8 +2,8 @@
 type: guide
 status: draft
 owner: RicLumen
-last_verified_at: 2026-10-19
-applies_to: P3-R2 based on main b85664e, MCP 2024-11-05 tools-only stdio
+last_verified_at: 2026-10-29
+applies_to: dev, MCP 2024-11-05 tools-only stdio
 ---
 
 # MCP 集成与异步任务
@@ -26,7 +26,7 @@ codex mcp add witan -- node "$PWD/dist/cli.js" mcp -c "$HOME/.witan/config.yaml"
 
 [server.ts](../../src/mcp/server.ts) 是 tools-only stdio 实现，声明协议版本 `2024-11-05`。报文为换行分隔 JSON-RPC 2.0，日志走 stderr，工具业务结果位于 `result.content[0].text` 的 JSON 文本中；工具失败使用 `isError`，报文错误使用 JSON-RPC error。它不是 HTTP 服务。
 
-握手顺序：`initialize` → `notifications/initialized` → `tools/list` → `tools/call`。工具名为 `deliberate`、`deliberation_status` 和 `resume_deliberation`（断点续跑，见下）。
+握手顺序：`initialize` → `notifications/initialized` → `tools/list` → `tools/call`。审议工具为 `deliberate`、`deliberation_status`、`resume_deliberation`（断点续跑，见下）。交接与人工委派为 `create_handoff`、`add_host_action`、`report_disposition`、`report_receipt`、`handoff_status`、`create_human_assignment`、`close_human_assignment`（语义见[交接与 HIL](handoff-and-hil.md)）。
 
 | deliberate 参数 | 约束与当前语义 |
 | --- | --- |
@@ -42,18 +42,20 @@ codex mcp add witan -- node "$PWD/dist/cli.js" mcp -c "$HOME/.witan/config.yaml"
 
 ## 生命周期和结果
 
-job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之后可轮询到真实终态。活动任务含 running/timeout，最多 10 个；完成缓存最多 100 个，旧的完成任务会淘汰。job 与账本均在内存中，退出后不恢复。
+job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之后可轮询到真实终态。活动任务含 running/timeout，最多 10 个；完成缓存最多 100 个，旧的完成任务会淘汰。
 
-所有轮询状态具有 `job_id/status/progress/started_at/finished_at` 基础字段；`finished_at` 未结束时为 null。
+默认持久：终态 job 写入 `jobs.json`（重启后恢复，上限 100），handoff 写入 `handoffs.jsonl`，quota 写入 `quota.json`，阶段断点写入 `checkpoints.json`。运行中 job 不作为 `running` 落盘；进程退出后内存里的 running/timeout 记录不在。优雅关闭会把进行中 job 刷成断点并暂停，而不是记失败。`WITAN_STATE_VOLATILE=1` 不落盘，进程结束即丢失。
+
+内存中的 job 具有 `job_id/status/progress/started_at/finished_at`，以及外层 `runtime_metadata`（思考强度快照，未记录为 null）和 `quota_pools`（结算时的池观测；未记录为 null，结算后无观测为 `{}`）。`finished_at` 未结束时为 null。停写或 volatile 时响应可带 `persistence`。派生的 `checkpointed` 视图只有 `job_id/status/protocol/phase/updated_at`（以及同样的 `persistence`），没有 progress 或结论字段。
 
 | 分支 | 额外返回内容 |
 | --- | --- |
 | 未取得协议结果 | 只有基础进度字段，不能假定已有 conclusion |
 | job 执行失败 | 基础字段及 `error`，状态 `failed` |
-| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、information_gaps、gaps_block_conclusion |
-| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、完整 `v2_result`，不强行变为 v1 形状 |
+| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、receipts、information_gaps、gaps_block_conclusion |
+| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、完整 `v2_result`，不强行变为 v1 形状；外层没有单独的 `receipts` |
 
-v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。业务终态为 completed/partial/blocked/failed；Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
+v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。其中终态是 completed/partial/blocked/failed；`timeout` 不是终态。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
 ## 断点续跑与 checkpointed 视图
 
@@ -65,6 +67,6 @@ v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadloc
 
 stdin EOF、SIGINT、SIGTERM 会进入关闭：拒绝新任务、把进行中 job 的断点（含阶段内已结算调用的 pending）刷盘暂停、取消业务上下文并等待受管调用和进程树清理。暂停的 job 不失败，重启后可 `resume_deliberation` 续跑；被取消的调用不记入 pending，续跑时重发。JobManager 有 5 秒关闭期限，server 有 8 秒宽限及最终 CLI 清理；关闭超时后写盘被停写态拦下，旧边界仍是合法恢复点；无法按期清理时记录错误并失败退出。不要把有限期限设计写成对任意外部程序绝无残留的保证。
 
-JobManager 为 v1/v2 注入共享配额账本，跨同一服务内 job 计 RPM/RPD；这不提供跨进程持久账本，也不把 v2 启发式 token 计量变成真实 usage。原生 v2 结果保留的测试与限流遗留项见[问题台账](../reviews/status.md)。
+JobManager 为 v1/v2 注入与 CLI `deliberate` / `tune` 相同的配额账本：默认计入 `quota.json`，跨进程共享当日 RPM/RPD；`WITAN_STATE_VOLATILE=1` 只在本进程内存记账。这不把 v2 启发式 token 计量变成真实 usage。原生 v2 结果保留的测试与限流遗留项见[问题台账](../reviews/status.md)。
 
 实际受控 stdio、非法报文和关闭测试见 [mcp-r2.test.ts](../../src/mcp/mcp-r2.test.ts)。[test-mcp-client.mjs](../../scripts/test-mcp-client.mjs) 已改为可跨 cwd 的 mock smoke，检查版本、schema、默认 v1 和预期 partial；当前仅支持 Linux/procfs，请求限时 3 秒、主体总期限 20 秒，finally 清理最多另用 2.5 秒。版本预检和 MCP 均按独立进程组清理；最终成功须等待 stdout 完整结束、进程退出和清理完成。额外响应/通知、未知或重复 ID、非法 JSON、无换行的非空尾部均按严格 smoke 策略失败，不能用较早的合法响应覆盖。每个 stdout/stderr 上限为 64 KiB；清理错误会随首个主错误一并报告。这些是客户端检查期限，不是服务端 max_duration_ms；主动 setsid 脱离进程组不在回收承诺内。历史 Codex 集成结论只对当时范围有效，真实模型的 [partial 记录](../../validation/README.md)也仍保留。

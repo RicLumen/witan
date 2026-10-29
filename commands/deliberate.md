@@ -12,8 +12,10 @@ description: 发起一场 witan 多模型合议（convene a multi-model delibera
 /deliberate [--effort quick|standard|deep] [--protocol v1|v2] <问题>
 ```
 
-- `$ARGUMENTS` 里解析：可选 `--effort`（默认 `standard`；`quick`=1 轮便宜，`deep`=3 轮最贵）、`--protocol`（默认 `v2`，六阶段共识协议；`v1` 为老版辩论流程）。
+- `$ARGUMENTS` 里解析：可选 `--effort`、`--protocol`（本命令默认 `v2`，六阶段共识协议；`v1` 为辩论流程）。
 - 剩下全部文字即为合议问题。如果 `$ARGUMENTS` 为空或只有 flag、没有问题，**先问用户**要合议什么，不要自己编一个问题去跑。
+- **v2 忽略 `--rounds`，也忽略这里的 `--effort`。** v2 的阶段预算来自配置 `consensus_v2`（例如 `refine_rounds`），不读 `deliberation.max_rounds`。给 v2 传 `--rounds` 只会改配置里的轮数字段，协议不用它。参与者的 `reasoning_effort` 是另一个字段，v1/v2 都按 provider 通道编码，与本命令的 `--effort` 无关。
+- **仅 v1：** `--effort` 必须显式变成 `--rounds`：`quick` → `--rounds 1`，`standard` → `--rounds 2`，`deep` → `--rounds 3`。不传 `--rounds` 时用配置 `deliberation.max_rounds`，缺省为 **3**（`DEFAULT_CONFIG`），不是 2。MCP 的 v1 `effort=standard` 会覆盖成 2 轮；省略 CLI `--rounds` 不会得到那一档。
 
 这里的默认 v2 是 Host 命令的选择；直接使用 CLI 或 MCP 时，未指定 `protocol` 仍默认 v1。协议规范和实现入口见[文档导航](../docs/README.md)。
 
@@ -25,7 +27,7 @@ description: 发起一场 witan 多模型合议（convene a multi-model delibera
 witan deliberate --protocol <v2|v1> --output /tmp/witan-<时间戳>.json "<问题>"
 ```
 
-`--effort` 映射：`quick` 加 `--rounds 1`，`standard` 不加（用配置默认 2 轮），`deep` 加 `--rounds 3`。
+v2 不要加 `--rounds`。仅当 `--protocol v1` 且用户给了 `--effort` 时，按上一节加上对应的 `--rounds`。
 如需留档，加 `--report /tmp/witan-<时间戳>.md`。注意：`--output` 不是可选的——人话输出与 Markdown 报告暂不含缺口字段，缺口判定必须读 `--output` 的完整 JSON；每局用不同的时间戳文件，原局结果不要覆盖。
 
 2. witan CLI 会直接输出合议报告。拿到结果后，用**人话**向用户汇报，不要贴原始 JSON：
@@ -40,4 +42,5 @@ witan deliberate --protocol <v2|v1> --output /tmp/witan-<时间戳>.json "<问�
 ## 注意事项
 
 - 这是**手动触发**：不要在任何自动流程里调用本命令。只有用户打出 `/deliberate` 才开会。
+- `witan deliberate` 收到 SIGINT 或 SIGTERM 会中止本局、回收 CLI 子进程并释放状态锁，以 128+信号退出，不把中断当成成功。`witan tune` 使用同一中断契约。
 - 问题越具体、约束给得越清楚，合议质量越高。如果用户的问题含糊，先追问一句再开跑，比跑完返工便宜。
