@@ -1441,9 +1441,10 @@ export async function deliberateV2(
       // Pre-scheduling credential boundary (mirrors v1): a frozen
       // participant whose credential no longer resolves refuses the
       // whole resume BEFORE any call is scheduled (never charge first,
-      // fail later). Availability is NOT re-probed: membership comes
-      // from the frozen roster, so a post-crash outage cannot change
-      // the participant set mid-deliberation.
+      // fail later). Availability is NOT re-probed for outages:
+      // membership comes from the frozen roster, so a post-crash outage
+      // cannot change the participant set. Gateway is the exception
+      // below — its check is local credential admission, not a probe.
       const create: (id: string, cfg: ParticipantConfig, requestedEffort?: string) => AIProvider =
         opts.createProvider ?? createProvider;
       const providers = new Map<string, AIProvider>();
@@ -1487,7 +1488,16 @@ export async function deliberateV2(
           } : undefined,
           api_key: current.api_key,
         };
-        providers.set(p.id, create(p.id, cfg, p.reasoning_effort));
+        const provider = create(p.id, cfg, p.reasoning_effort);
+        // Local credential admission only (see the comment above). An
+        // inadmissible gateway credential refuses resume before any call.
+        if (p.transport === 'gateway') {
+          const status = await provider.checkAvailability();
+          if (!status.available) {
+            throw new ResumeRefusedError(`checkpoint: gateway participant "${p.id}" is not admissible (${status.detail ?? status.reason ?? 'no_auth'}); refusing resume`);
+          }
+        }
+        providers.set(p.id, provider);
       }
       // Spec §6 resume gate: re-verify evidence for every frozen-roster
       // participant against the rebuilt provider BEFORE any scheduling.

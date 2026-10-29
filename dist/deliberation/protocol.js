@@ -245,6 +245,16 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             };
             const provider = create(p.id, cfg, p.reasoning_effort);
             owned.add(provider);
+            // Gateway admission reads local credential state, not the network.
+            // An inadmissible credential refuses the resume before any call
+            // (same boundary as a missing api_key). Other transports are not
+            // re-probed: a post-crash outage must not change the roster.
+            if (p.transport === 'gateway') {
+                const status = await provider.checkAvailability();
+                if (!status.available) {
+                    throw new ResumeRefusedError(`checkpoint: gateway participant "${p.id}" is not admissible (${status.detail ?? status.reason ?? 'no_auth'}); refusing resume`);
+                }
+            }
             providers.set(p.id, provider);
         }
         // Spec §6 resume gate: re-verify evidence for every frozen-roster

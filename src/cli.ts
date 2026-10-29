@@ -223,7 +223,7 @@ program
     const config = loadConfig(opts.config);
     const ids = [...new Set(Object.keys(config.participants))];
     await withProviderScope(async () => {
-      const resolved = await resolveParticipants(ids, config.participants);
+      const resolved = await resolveParticipants(ids, config.participants, gatewayCreateProvider(config));
       console.log('Availability is preflight only — a passing check does not guarantee');
       console.log('login, subscription tier, or generation quota at call time.\n');
       for (const r of resolved) {

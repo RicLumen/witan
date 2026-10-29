@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `witan doctor` 与 `witan tune` 在配置含 gateway 参与者时使用与 deliberate 相同的 gateway context，不再因缺少 context 崩溃。doctor 按预检如实报告每个参与者的可用性。
+- gateway 参与者认证未配置或不可用（声明缺失、模式 unknown、凭证不存在等）时只降级该参与者（`no_auth`），审议按既有 quorum 规则继续或 fail-closed。resume 在调度任何调用前拒绝该不可用凭证。
+
 ## [0.6.0] - 2026-10-24
 
 发布记录：签注 Tag `v0.6.0` 指向 main 提交 `c3d7f50`（其 main CI Run 40012340700 为 success）；GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.6.0 。未发布 npm 包。
