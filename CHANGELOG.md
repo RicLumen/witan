@@ -22,11 +22,12 @@
 
 - 审议准入：`toolPolicy: disabled` 按构造通过；其余 transport 必须带与本次启动匹配的受限读证据。只声明 `sandboxed` 不准入。
 - 移除未使用的 `@anthropic-ai/sdk`。`anthropic-api` 仍由工厂明确拒绝（PR #68）。
-- CI 在 Ubuntu runner 上放开非特权 user namespace、改用 GNU coreutils，并以 `WITAN_REQUIRE_SANDBOX=1` 跑测试：沙箱探针失败即失败，不再记成跳过（PR #71）。
+- CI 在 Ubuntu runner 上放开非特权 user namespace，并以 `WITAN_REQUIRE_SANDBOX=1` 跑测试：沙箱探针失败即失败，不再记成跳过（PR #71）。不再为沙箱测试改换 GNU coreutils。
 - 受限读子进程登记到 CLI 进程跟踪，关闭时可以回收（PR #75）。
 
 ### Fixed
 
+- 受限读 unshare 沙箱在 Ubuntu 26.04 默认的 rust-coreutils 上不再 fail-closed。假 `/proc/self/exe` 指向 CLI 时，rust-coreutils 会拒绝名字不同的工具；准备脚本在假 `/proc` 挂上之后不再调用 coreutils（标记用 shell 重定向），校验和与符号链接也不再依赖 GNU `cut` 与 `ln -n`。
 - `witan tune` 与 `witan deliberate`、MCP 共用状态锁和持久 quota 账本：网格上的模型调用计入同一 `quota.json`，锁被占用时拒绝启动，完成、失败和 SIGINT/SIGTERM 都会释放锁。日配额在网格中途耗尽时，当前任务按审议结果保留，尚未开始的任务记为 blocked 而不再调用模型。`--mock` 不记账；`WITAN_STATE_VOLATILE=1` 不落盘，但本次进程内仍共用内存账本。
 - `witan deliberate` 与 `witan tune` 在 SIGINT/SIGTERM 时中止运行、回收 CLI 子进程并释放状态锁，退出码为 128+信号，不把中断印成成功（PR #72、#76）。
 - `witan doctor` 与 `witan tune` 在配置含 gateway 参与者时使用与 deliberate 相同的 gateway context，不再因缺少 context 崩溃。doctor 按预检如实报告每个参与者的可用性。
