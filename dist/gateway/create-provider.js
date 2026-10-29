@@ -1,6 +1,6 @@
 import { createProvider as factoryCreate } from '../providers/factory.js';
 import { resolveAuthDir } from '../auth/commands.js';
-import { buildGatewayContext } from './context.js';
+import { createGatewayLifecycle } from './context.js';
 /**
  * Native gateway production wiring (S3), shared by the CLI deliberate
  * paths and the MCP JobManager: when the config declares connections,
@@ -32,22 +32,13 @@ export function gatewayCreateProvider(config, sharedCache) {
         const dir = resolveAuthDir();
         let shared = sharedCache.get(dir);
         if (shared === undefined) {
-            const ctx = buildGatewayContext(config);
-            // Unreachable when connections are non-empty (buildGatewayContext
-            // returns undefined only for connection-less configs), but keep
-            // the guard instead of asserting.
-            if (ctx === undefined)
-                return undefined;
-            shared = { store: ctx.store, manager: ctx.manager };
+            shared = createGatewayLifecycle();
             sharedCache.set(dir, shared);
         }
         ({ store, manager } = shared);
     }
     else {
-        const ctx = buildGatewayContext(config);
-        if (ctx === undefined)
-            return undefined;
-        ({ store, manager } = ctx);
+        ({ store, manager } = createGatewayLifecycle());
     }
     const ctx = { connections, auth: config.auth ?? {}, store, manager };
     return (id, cfg, requestedEffort) => factoryCreate(id, cfg, requestedEffort, ctx);

@@ -53,6 +53,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { trackLiveChild } from '../providers/cli/base.js';
 import { abortError, currentSignal, throwIfAborted } from '../utils/cancellation.js';
 import { SecurityFailure } from './security.js';
 
@@ -584,6 +585,9 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     void stop(timeoutErr).catch(() => {});
   }, timeoutMs) : undefined;
   signal?.addEventListener('abort', onAbort, { once: true });
+  let markFinished!: () => void;
+  const finished = new Promise<void>((resolve) => { markFinished = resolve; });
+  const releaseChild = trackLiveChild({ stop, finished });
   try {
     if (signal?.aborted) onAbort();
     else {
@@ -620,5 +624,7 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     if (timer) clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy(); child.unref();
+    releaseChild();
+    markFinished();
   }
 }

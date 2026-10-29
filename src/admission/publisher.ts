@@ -21,30 +21,6 @@ import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createManifest, sha256Hex, type DocumentManifest } from './manifest.js';
 
-export interface ViewSection {
-  /** Role prefix: 'own' | 'public' | 'feedback' (any non-empty segment works). */
-  prefix: string;
-  files: { name: string; content: string }[];
-}
-
-/** Assemble a view's file list with role prefixes; rejects prefix/name collisions. */
-export function buildViewFiles(sections: ViewSection[]): { name: string; content: string }[] {
-  const seen = new Set<string>();
-  const out: { name: string; content: string }[] = [];
-  for (const section of sections) {
-    if (!section.prefix || section.prefix.includes('/') || section.prefix === '.' || section.prefix === '..') {
-      throw new Error(`invalid view prefix: ${JSON.stringify(section.prefix)}`);
-    }
-    for (const file of section.files) {
-      const name = `${section.prefix}/${file.name}`;
-      if (seen.has(name)) throw new Error(`duplicate view file: ${JSON.stringify(name)}`);
-      seen.add(name);
-      out.push({ name, content: file.content });
-    }
-  }
-  return out;
-}
-
 export interface PublishedDocs {
   dir: string;
   manifest: DocumentManifest;

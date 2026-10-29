@@ -30,10 +30,15 @@ export interface GatewayContext {
   manager: TokenManager;
 }
 
+/** Store + token manager for one auth dir. Does not read connections. */
+export function createGatewayLifecycle(): Pick<GatewayContext, 'store' | 'manager'> {
+  const store = new CredentialStore(resolveAuthDir());
+  const manager = new TokenManager(store, { refreshers: { codex: new CodexRefresher() } });
+  return { store, manager };
+}
+
 export function buildGatewayContext(config: WitanConfig): GatewayContext | undefined {
   const connections = config.connections;
   if (connections === undefined || Object.keys(connections).length === 0) return undefined;
-  const store = new CredentialStore(resolveAuthDir());
-  const manager = new TokenManager(store, { refreshers: { codex: new CodexRefresher() } });
-  return { connections, auth: config.auth ?? {}, store, manager };
+  return { connections, auth: config.auth ?? {}, ...createGatewayLifecycle() };
 }

@@ -7,4 +7,6 @@ export interface GatewayContext {
     store: CredentialStorePort;
     manager: TokenManager;
 }
+/** Store + token manager for one auth dir. Does not read connections. */
+export declare function createGatewayLifecycle(): Pick<GatewayContext, 'store' | 'manager'>;
 export declare function buildGatewayContext(config: WitanConfig): GatewayContext | undefined;

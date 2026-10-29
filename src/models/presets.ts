@@ -157,6 +157,7 @@ export interface Instantiation {
  * always refused (instantiation only creates new sources).
  */
 export function planInstantiation(rawFile: RawConfigFile, presetId: string, asName?: string): Instantiation {
+  validatePresets();
   const preset = findPreset(presetId);
   if (!preset) {
     throw new Error(`Unknown preset "${presetId}". Available presets: ${PRESETS.map((p) => p.id).join(', ')}`);
@@ -182,6 +183,7 @@ export function presetAuthLabel(preset: ProviderPreset): string {
 }
 
 export async function runPresetsCommand(opts: { json?: boolean }): Promise<void> {
+  validatePresets();
   if (opts.json) {
     // Serialize the preset data model itself: only fields that are set.
     console.log(JSON.stringify(PRESETS.map((p) => {

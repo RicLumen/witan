@@ -18,6 +18,12 @@ export interface CliProviderOptions {
     /** Defaults to 10 minutes; 0 disables the request deadline. */
     timeoutMs?: number;
 }
+interface ManagedProcess {
+    stop: (reason: Error) => Promise<void>;
+    finished: Promise<unknown>;
+}
+/** Register a child `killAllCliChildren` must reap. Returns an unregister function. */
+export declare function trackLiveChild(child: ManagedProcess): () => void;
 export declare function killAllCliChildren(): Promise<void>;
 export declare function liveCliChildCount(): number;
 export declare abstract class CliProviderBase implements AIProvider {

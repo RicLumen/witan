@@ -136,7 +136,7 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 
 ### 3. 认证代理通用化
 
-- 从 `admission/proxy.ts` 抽出通用认证/网关模块；保留精确路径白名单、
+- 通用认证/网关在 `src/gateway/`（`admission/proxy.ts` 适配层已删除）；保留精确路径白名单、
   固定目标与头过滤（Host / Connection 命名头 / Proxy-Authorization 双向过滤）。
 - 新增：按上游选择认证头、路径转换（如 Codex 路径替换、agy
   `/v1internal:*` 方法映射）、动态取凭据接口。

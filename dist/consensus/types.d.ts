@@ -108,22 +108,6 @@ export interface CriticOutput {
     }[];
     verdict?: 'pass' | 'needs_fix';
 }
-/** Phase 6 确认动作（confirmation-v1）。 */
-export interface ConfirmationV1 {
-    vote: 'accept' | 'reject' | 'abstain';
-    risk_refs?: string[];
-    new_risks?: {
-        text: string;
-        severity: Severity;
-    }[];
-    /** Phase 6 信息缺口（与 v1 decider JSON 同一 wire schema；id 由 host 在汇总时分配）。 */
-    information_gaps?: {
-        question: string;
-        why_needed: string;
-        suggested_source?: string;
-    }[];
-    gaps_block_conclusion?: boolean;
-}
 /** 灰区裁决输出。 */
 export type GrayVerdict = 'same' | 'different' | 'uncertain';
 /** decider 授权输出。 */
@@ -156,8 +140,6 @@ export interface DeciderSelectOutput {
      */
     risk_decisions?: RiskDecisionInput[];
 }
-/** 运行状态（§3）。 */
-export type ConsensusStatus = 'completed' | 'blocked' | 'deadlock';
 /** 共识等级（§3）。 */
 export type ConsensusLevel = 'unanimous' | 'supermajority' | 'plurality_decider' | null;
 /** 阻塞原因枚举（§3）。 */

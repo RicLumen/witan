@@ -925,10 +925,8 @@ export async function deliberateV2(
   if (restored) calls.restore(restored.calls);
   const tokens = new TokenBudget(c2.budget_cap_tokens);
   if (restored) tokens.restore(restored.tokens);
-  // A caller-supplied scheduler owns its own seeding: its caller must
-  // pass initialCallsMade (slice 3's JobManager wiring is the tracked
-  // follow-up for this obligation); only an engine-built scheduler
-  // seeds here.
+  // A caller-supplied scheduler owns its own seeding (JobManager passes
+  // initialCallsMade); only an engine-built scheduler seeds here.
   const scheduler = opts.scheduler ?? new QuotaScheduler(200, undefined, resume ? { initialCallsMade: resume.calls_made } : {});
   // Frozen participant lookup (resume only): request config comes from
   // the checkpoint, never from current config — same rule as v1.

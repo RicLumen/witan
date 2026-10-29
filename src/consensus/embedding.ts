@@ -45,22 +45,3 @@ export class NullEmbeddingProvider implements EmbeddingProvider {
     return null;
   }
 }
-
-/**
- * 确定性测试替身：按预设向量返回。
- * vectors[i] 对应 texts[i]；长度不足时返回 null（模拟失败）。
- */
-export class FakeEmbeddingProvider implements EmbeddingProvider {
-  readonly name = 'fake';
-  constructor(
-    private readonly vectors: number[][],
-    private readonly spec: EmbeddingSpec = { model: 'fake-test-v1', maxInputChars: 8000, truncation: 'head' }
-  ) {}
-  describe(): EmbeddingSpec {
-    return this.spec;
-  }
-  async embed(texts: string[]): Promise<number[][] | null> {
-    if (texts.length > this.vectors.length) return null;
-    return this.vectors.slice(0, texts.length);
-  }
-}
