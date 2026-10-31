@@ -46,6 +46,6 @@ MCP 对 v1 做[外层封装](../guides/mcp-integration.md)，字段名为 `actio
 
 ## 配额与验证边界
 
-v1 通过共享调度模块对实际生成请求尝试计数，失败尝试和重试也占用预算；预检模型列表不计生成次数。同账户别名需指定 `quota_group`。共享账本的寿命取决于调用上下文，独立 CLI 进程之间不共享账户状态。
+v1 通过共享调度模块对实际生成请求尝试计数，失败尝试和重试也占用预算；预检模型列表不计生成次数。同账户别名需指定 `quota_group`。直接 CLI 与 MCP 把调用记入同一本持久 `quota.json`（见[配置指南](../guides/configuration.md)）。
 
 验证入口：[基础协议测试](../../src/witan.test.ts)、[隐藏复核回归](../../.review-slice12-r2.test.ts)、[严格输出测试](../../src/deliberation/output-r2.test.ts)、[调度测试](../../src/deliberation/scheduler-r2.test.ts)。逐问题证据和有限支持范围见[评审台账](../reviews/status.md)。
