@@ -8,14 +8,14 @@ applies_to: main d6f552b, Protocol v1
 
 # Protocol v1：辩论与决策
 
-本页按当前[协议实现](../../src/deliberation/protocol.ts)和[输出类型/解析器](../../src/deliberation/output.ts)整理行为。v1 冻结维护，与 [Protocol v2](consensus-v2.md)共存；产品版本和协议版本是两套编号。
+本页按当前[协议实现](../../src/deliberation/protocol.ts)和[输出类型/解析器](../../src/deliberation/output.ts)整理行为。v1 与 [Protocol v2](consensus-v2.md) 都继续维护；产品版本和协议版本是两套编号。
 
 ## 输入与阶段
 
 输入为非空 `topic`、`WitanConfig` 和可选调用配置。配置必须包含有效参与者、角色与 1..10 的轮数；直接内核入口也先校验。可用性解析只接纳无工具 Provider。
 
 1. **首轮盲答**：各 deliberator 只读取题目与本次提示。
-2. **后续交叉质疑**：每次重建请求，只加入上一轮其他人的成功回答，不带自己的旧答或更早历史；轮间等待当前轮全部调用返回。
+2. **后续交叉质疑**：每次重建请求，只加入上一轮的成功回答，包括接收者自己的上一轮回答（标明是自己的，用来对照改变了什么）以及其他人的回答。更早轮次不进入。轮间等待当前轮全部调用返回。省略 `max_rounds` 时默认 2 轮；显式配置与 CLI `--rounds` 仍覆盖，范围 1..10。
 3. **总结**：summarizer 提出候选行动，并校验结构。
 4. **核验**：verifier 输出结构化状态、issues 与可选修正总结。
 5. **决策**：decider 读取辩论、总结和完整核验信息，输出最终批准行动。

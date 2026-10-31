@@ -16,15 +16,19 @@ export const BLIND_ROUND_PROMPT = (topic: string) => `研讨话题：${topic}
 
 这是第一轮盲答：你看不到其他模型的观点。请独立给出你的分析，不用考虑别人会怎么说。`;
 
-export const CROSS_EXAM_PROMPT = (topic: string, others: { name: string; text: string }[]) => {
-  const othersText = others.map((o) => `--- ${o.name} 的观点 ---\n${o.text}`).join('\n\n');
+export const CROSS_EXAM_PROMPT = (topic: string, previous: { name: string; text: string; own?: boolean }[]) => {
+  const blocks = previous.map((o) =>
+    o.own
+      ? `--- 你自己上一轮的观点（${o.name}） ---\n${o.text}`
+      : `--- ${o.name} 的观点 ---\n${o.text}`
+  ).join('\n\n');
   return `研讨话题：${topic}
 
-以下是其他模型在上一轮的观点（已匿名化处理）：
+以下是上一轮的观点。标明「你自己」的是你上一轮的回答，用来对照你改变了什么；其余是其他模型的观点（已匿名化）。更早轮次的发言不在这里。
 
-${othersText}
+${blocks || '（上一轮没有可引用的发言）'}
 
-请回应：你同意哪些、反对哪些？有没有他们忽略的关键点或犯的错误？如果被说服了，明确说明你改变了什么看法以及为什么。`;
+请回应：对照你自己上一轮的观点，你改变了什么、为什么？你同意其他人哪些、反对哪些？有没有他们忽略的关键点或犯的错误？如果被说服了，明确说明你改变了什么看法以及为什么。`;
 };
 
 export const SUMMARIZER_PROMPT = `你是中立的总结者。你没有参与辩论，你的任务是忠实综合所有观点。

@@ -7,6 +7,12 @@
 
 ### Fixed
 
+- v2 省略 `K_select` 时默认为 `min(3, n−1)`（n 为 deliberator 人数）。3 人首选票循环不再把每个方向都送去精修。显式配置的 `K_select` 不变。
+- v2 没有可用 embedding（未配置，或编码返回失败）且候选池不超过 3、入围至少 2 个时，把全部成对一次交给 decider 判断是否相同。`dedup_strict=true` 仍然直接 blocked。候选池超过 3 个、只有 1 个入围，或长度策略无法完成，仍保守不合并。
+- v2 行动项可带可选 `verification`（如何确认做完）。缺省时字段不出现；给出但不是非空字符串则该行动无效。
+- v1 交叉质疑包含接收者自己的上一轮回答（标明是自己的），更早轮次仍然不进入。
+- v1 省略 `max_rounds` 时默认 2 轮。显式配置和 `--rounds` 仍覆盖。MCP `effort` 的 1/2/3 映射不变。
+- CLI 人话输出和 Markdown 报告打印信息缺口与 `gapsBlockConclusion`。v1 同时打印核验 issues。v2 同时打印仍开放的 major/blocker 风险、异议，以及确认票计数和理由。
 - v1 匿名标签整场固定。交叉质疑、后几轮，以及总结、核验、决策看到的辩论稿都用同一套观点A/B/…；真实 id 只出现在结果的 `participantLabels`（MCP 为 `participant_labels`）和断点里。旧断点没有这份映射时，续跑为剩余的模型可见文本重新分配。
 - v1 不再因为 summarizer 的格式失败清掉 decider 已经批准的行动。是否清空只看 decider 自己的解析、核验是否为 `unknown`，以及 `gapsBlockConclusion`。summarizer 的错误仍留在 `parseErrors`，运行仍是 partial。核验失败（`failed`）降为 partial 的规则不变。
 - v2 多方向收敛时，最终行动包由 host 从所选方向的精修行动原样组装。decider 只选方向、写理由、回应异议，不再改写行动包，因此批评者已经确认的风险处理不会因为换稿而失效。

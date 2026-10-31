@@ -210,6 +210,21 @@ describe('v2 断点校验', () => {
     expect(cp.phase).toBe('phase6');
   });
 
+  it('action verification is optional and must be a non-empty string', () => {
+    const stamp = (state: Record<string, unknown>, verification: string) => {
+      const item = { ...action('a-01'), verification };
+      (state.snapshot as { action_items: unknown[] }).action_items = [item];
+      (state.finalPkg as { actions: unknown[] }).actions = [structuredClone(item)];
+      state.material_hash = materialHash(1, state.snapshot);
+    };
+    const ok = stateFor('phase5');
+    stamp(ok, '看命中率');
+    expect(() => validateCheckpoint(envelope('phase5', ok))).not.toThrow();
+    const bad = stateFor('phase5');
+    stamp(bad, '  ');
+    expect(() => validateCheckpoint(envelope('phase5', bad))).toThrow(/verification/);
+  });
+
   it('phase2 断点缺 validBallots 拒绝', () => {
     const s = stateFor('phase2');
     delete s.validBallots;

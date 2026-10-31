@@ -54,6 +54,15 @@ describe('validateCheckpoint', () => {
       },
     });
     expect(cp.pending?.responses?.b.ok).toBe(false);
+    const withOwn = validateCheckpoint({
+      ...base(),
+      pending: { phase: 'round:2', views: { a: [{ name: '观点A', text: 'mine', own: true }, { name: '观点B', text: 'theirs', own: false }] } },
+    });
+    expect(withOwn.pending?.views?.a[0]).toMatchObject({ own: true, text: 'mine' });
+    expect(() => validateCheckpoint({
+      ...base(),
+      pending: { phase: 'round:2', views: { a: [{ name: '观点A', text: 'mine', own: 'yes' }] } },
+    })).toThrow(/own/);
     const single = validateCheckpoint({ ...base(), pending: { phase: 'decide', result: { ok: false, error: 'decider down' } } });
     expect(single.pending?.result).toEqual({ ok: false, error: 'decider down' });
   });

@@ -127,9 +127,11 @@ export interface PendingStage {
     /** Per-participant settled round outputs (success and genuine failure). Absent = not executed. */
     responses?: Record<string, PendingRoundResponse>;
     /** Per-receiver anonymized views, computed once at round start; re-issues reuse them verbatim. */
+    /** `own` marks the recipient's own previous-round reply. Absent on checkpoints frozen before that field existed. */
     views?: Record<string, {
         name: string;
         text: string;
+        own?: boolean;
     }[]>;
     /** Settled single-call-stage result; absent = not executed. */
     result?: {

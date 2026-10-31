@@ -4,10 +4,10 @@
  *   Round 1 (blind) → Rounds 2..N (cross-examination) → summarize → verify → decide
  *
  * Isolation contract (R02): every round's request is built FRESH from an
- * explicit allowlist — the topic plus (from round 2 on) the other
- * participants' previous-round responses. No conversation history is carried
- * over. A participant never sees its own previous text, and never sees
- * anything older than the immediately previous round.
+ * explicit allowlist — the topic plus (from round 2 on) the immediately
+ * previous round, including the recipient's own previous reply so "what
+ * did you change" is grounded. No conversation history is carried over,
+ * and nothing older than that round is included.
  *
  * Anonymity scope (R12): each deliberator gets one anonymous tag for the
  * whole run (观点A/B/…, shuffled once at start and restored from the
@@ -29,7 +29,7 @@
  * (marked, never faked); summarizer absent → decider covers (marked as
  * fallback); decider absent → structured block before any spend.
  */
-import type { ParticipantConfig, WitanConfig } from '../config/types.js';
+import { type ParticipantConfig, type WitanConfig } from '../config/types.js';
 import type { AIProvider } from '../providers/types.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler } from './scheduler.js';

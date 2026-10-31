@@ -37,7 +37,7 @@ function scripted(create: (id: string, cfg: ParticipantConfig) => MockProvider):
 }
 
 describe('deliberation protocol', () => {
-  it('R02: round requests are built fresh — no own text, no stale rounds', async () => {
+  it('R02: round requests are fresh — own previous reply only, no older rounds', async () => {
     const config = testConfig();
     config.deliberation = { max_rounds: 3 };
     config.roles.deliberators = ['alice', 'bob', 'carol'];
@@ -69,26 +69,31 @@ describe('deliberation protocol', () => {
       expect(req).toMatch(/MARKER-TOPIC/);
     }
 
-    // Rounds 2-3: request contains ONLY previous round's others — no own
-    // text, no older rounds.
+    // Rounds 2-3: immediately previous round only, including the
+    // recipient's own reply. Older rounds stay out.
     for (const [id, m] of mocks) {
       for (let r = 1; r < 3; r++) {
         const req = JSON.stringify(m.calls[r].messages);
-        // Own current-round marker must not appear (we check by absence of own id marker)
+        expect(req).toMatch(/你自己上一轮/);
         expect(req).not.toContain(`REPLY-${id}-round${r + 1}`);
-        // Older rounds must not appear either (round numbers are 1-based in marker)
-        for (let older = 1; older <= r; older++) {
-          // previous round only: round == r (marker is r+1 for call index r... careful)
-        }
-        // The only REPLY markers allowed are from the immediately previous round, other participants
         const markers = [...req.matchAll(/REPLY-(alice|bob|carol)-round(\d+)-UNIQUE/g)];
-        for (const [, pid, roundNum] of markers) {
-          expect(pid).not.toBe(id); // never own text
-          expect(Number(roundNum)).toBe(r); // only immediately previous round (marker round == call index of previous)
+        const own = markers.filter((match) => match[1] === id);
+        expect(own).toHaveLength(1);
+        expect(Number(own[0][2])).toBe(r);
+        const others = markers.filter((match) => match[1] !== id);
+        expect(others.length).toBeGreaterThan(0);
+        for (const [, , roundNum] of markers) {
+          expect(Number(roundNum)).toBe(r);
         }
-        expect(markers.length).toBeGreaterThan(0);
       }
     }
+  });
+
+  it('omitted max_rounds defaults to 2', async () => {
+    const config = testConfig();
+    delete config.deliberation;
+    const result = await deliberate('topic', config, scripted((id) => new MockProvider(id)));
+    expect(result.rounds).toHaveLength(2);
   });
 
   it('R04: verifier unavailable → verification skipped and marked, not faked', async () => {
@@ -258,7 +263,12 @@ describe('deliberation protocol', () => {
     expect(round2).toContain(bobLabel);
     expect(round3).toContain(bobLabel);
     expect(round2).toContain('TEXT-bob-0');
-    expect(round2).not.toContain('TEXT-alice');
+    expect(round2).toContain('TEXT-alice-0');
+    expect(round2).not.toContain('TEXT-bob-1');
+    expect(round3).toContain('TEXT-alice-1');
+    expect(round3).toContain('TEXT-bob-1');
+    expect(round3).not.toContain('TEXT-alice-0');
+    expect(round3).not.toContain('TEXT-bob-0');
     expect(round2).not.toMatch(/### (alice|bob|carol)/);
     for (const id of ['sam', 'vera', 'dee']) {
       const text = mocks.get(id)!.calls[0].messages[0].content;

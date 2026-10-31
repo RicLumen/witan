@@ -77,11 +77,11 @@ function ADVOCATE_OUTPUT_FORMAT(direction: string): string {
   return `要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
   "direction": "${direction}",
-  "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"]}],
+  "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": ["风险ID"], "verification": "如何确认这项做完（可选，没有就不写这个字段）"}],
   "risk_handling": [{"risk_id": "风险ID", "handling": "如何处理/缓解", "linked_actions": ["a-01"]}],
   "new_risks": [{"text": "你在细化中发现的新风险", "severity": "blocker|major|minor"}]
 }
-行动 ID 在本方向内唯一（a-01, a-02…）。risk_handling 必须覆盖上方"已知风险"中的每一条
+行动 ID 在本方向内唯一（a-01, a-02…）。verification 可选：给出时写如何确认该项做完；不给就省略该字段。risk_handling 必须覆盖上方"已知风险"中的每一条
 阻断风险；new_risks 没有发现时给空数组（合法）。只输出 JSON 代码块。`;
 }
 

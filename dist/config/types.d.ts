@@ -176,4 +176,6 @@ export interface WitanConfig {
     /** Auth declarations referenced by connections (S3, optional). */
     auth?: Record<string, AuthDeclaration>;
 }
+/** v1 rounds when `deliberation.max_rounds` is omitted. Explicit config and `--rounds` still win. */
+export declare const DEFAULT_MAX_ROUNDS = 2;
 export declare const DEFAULT_CONFIG: WitanConfig;

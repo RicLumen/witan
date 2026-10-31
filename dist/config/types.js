@@ -5,6 +5,8 @@
  * (provider + model) can fill any role. The default below reflects one
  * user's subscriptions; it is not a product constraint.
  */
+/** v1 rounds when `deliberation.max_rounds` is omitted. Explicit config and `--rounds` still win. */
+export const DEFAULT_MAX_ROUNDS = 2;
 export const DEFAULT_CONFIG = {
     version: 1,
     participants: {
@@ -23,5 +25,5 @@ export const DEFAULT_CONFIG = {
         summarizer: 'gpt-main',
         verifier: 'gemini-free',
     },
-    deliberation: { max_rounds: 3 },
+    deliberation: { max_rounds: DEFAULT_MAX_ROUNDS },
 };

@@ -182,6 +182,9 @@ export interface WitanConfig {
   auth?: Record<string, AuthDeclaration>;
 }
 
+/** v1 rounds when `deliberation.max_rounds` is omitted. Explicit config and `--rounds` still win. */
+export const DEFAULT_MAX_ROUNDS = 2;
+
 export const DEFAULT_CONFIG: WitanConfig = {
   version: 1,
   participants: {
@@ -200,5 +203,5 @@ export const DEFAULT_CONFIG: WitanConfig = {
     summarizer: 'gpt-main',
     verifier: 'gemini-free',
   },
-  deliberation: { max_rounds: 3 },
+  deliberation: { max_rounds: DEFAULT_MAX_ROUNDS },
 };

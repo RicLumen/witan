@@ -6,7 +6,7 @@
 
 | 范围 | 当前状态 |
 | --- | --- |
-| Protocol v1 | 盲答、交叉质疑、总结、核验、决策；冻结维护 |
+| Protocol v1 | 盲答、交叉质疑、总结、核验、决策；与 v2 共存，继续维护 |
 | Protocol v2 | 六阶段共识、风险与确认包；仍有[逐项限制](docs/reviews/status.md) |
 | CLI/MCP | CLI 开发入口和 stdio 异步 job 已实现；终态 job / handoff / quota 持久化与重启恢复已实现（`docs/architecture/persistence.md`）。另有 `witan tune` 与 `witan auth` |
 | 状态持久化 | 终态 job、handoff 事件日志、quota 账本落盘与重启恢复（PR #15）。运行中 job 不作为 running 恢复；阶段边界断点与 `resume_deliberation` 已实现（PR #44–#46） |
