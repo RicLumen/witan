@@ -12,6 +12,13 @@
  * 所有聚合由 host 计算，不由模型自报（§2 P4）。
  */
 import { createHash } from 'node:crypto';
+/** Markdown lines for a v2 confirmation ballot list. */
+export function confirmationVoteLines(votes) {
+    return votes.map((v) => {
+        const note = v.submitted_vote === v.vote ? '' : ` (submitted ${v.submitted_vote}; gaps block the conclusion)`;
+        return `- ${v.voter}: ${v.vote}${note} — ${v.reason}`;
+    });
+}
 /** 确定性 JSON 序列化（键排序），用于哈希。 */
 export function canonicalize(value) {
     if (value === null || typeof value !== 'object')

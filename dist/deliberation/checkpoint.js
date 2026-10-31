@@ -496,6 +496,19 @@ export function validateV1CheckpointState(v, phase, maxRounds) {
         if (typeof e !== 'string')
             fail('v1 state.parseErrors must be string[]');
     }
+    if (v.participantLabels !== undefined) {
+        if (!isObj(v.participantLabels))
+            fail('v1 state.participantLabels must be an object');
+        const seen = new Set();
+        for (const [id, label] of Object.entries(v.participantLabels)) {
+            if (!id || typeof label !== 'string' || !label.trim()) {
+                fail('v1 state.participantLabels must map a participant id to a non-empty label');
+            }
+            if (seen.has(label))
+                fail(`v1 state.participantLabels has duplicate label "${label}"`);
+            seen.add(label);
+        }
+    }
     for (let i = 0; i < v.degraded.length; i++) {
         const d = v.degraded[i];
         if (!isObj(d) || typeof d.id !== 'string' || !d.id ||
@@ -785,7 +798,7 @@ export function validateV2CheckpointState(v, phase) {
         ['selectedDirectionId', 4], ['decisionRationale', 4], ['finalPkg', 4],
         ['dissentItems', 4], ['mergedIds', 4], ['snapshot', 4], ['material_hash', 4], ['materialVersion', 4],
         ['confirmRound', 5], ['revotesUsed', 5], ['finalA', 5], ['respondents', 5],
-        ['accepts', 5], ['level', 5], ['authorized', 5],
+        ['accepts', 5], ['confirmVotes', 5], ['level', 5], ['authorized', 5],
     ];
     for (const [field, minIdx] of FUTURE_FIELDS) {
         if (phaseIdx < minIdx && v[field] !== undefined) {
@@ -1091,6 +1104,24 @@ export function validateV2CheckpointState(v, phase) {
             fail('v2 state.accepts must not exceed respondents');
         if (v.respondents > frozenE.length)
             fail('v2 state.respondents must not exceed frozenE.length');
+        if (v.confirmVotes !== undefined) {
+            if (!Array.isArray(v.confirmVotes))
+                fail('v2 state.confirmVotes must be an array');
+            const seenVoters = new Set();
+            for (let i = 0; i < v.confirmVotes.length; i++) {
+                const vote = v.confirmVotes[i];
+                const reason = isObj(vote) && typeof vote.reason === 'string' ? vote.reason : '';
+                if (!isObj(vote) || typeof vote.voter !== 'string' || !frozenE.includes(vote.voter) ||
+                    (vote.vote !== 'accept' && vote.vote !== 'reject' && vote.vote !== 'abstain') ||
+                    (vote.submitted_vote !== 'accept' && vote.submitted_vote !== 'reject' && vote.submitted_vote !== 'abstain') ||
+                    !reason.trim() || [...reason].length > 100 || typeof vote.gaps_block_conclusion !== 'boolean') {
+                    fail(`v2 state.confirmVotes[${i}] must be { voter, vote, submitted_vote, reason (1–100 chars), gaps_block_conclusion }`);
+                }
+                if (seenVoters.has(vote.voter))
+                    fail(`v2 state.confirmVotes has duplicate voter "${vote.voter}"`);
+                seenVoters.add(vote.voter);
+            }
+        }
         if (!['unanimous', 'supermajority', 'plurality_decider'].includes(v.level)) {
             fail('v2 state.level must be unanimous|supermajority|plurality_decider (a null level never reaches final_validation)');
         }

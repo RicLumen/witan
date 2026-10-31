@@ -84,7 +84,12 @@ describe('R08/R20 strict structured output', () => {
     expect(result.status).toBe('partial');
     expect(result.stages.find((entry) => entry.stage === stage)?.status).not.toBe('ok');
     expect(result.parseErrors.length).toBeGreaterThan(0);
-    expect(result.actionItems).toEqual([]);
+    if (id === 's') {
+      expect(result.actionItems).toEqual([expect.objectContaining({ title: 'Implement', owner: 'executor' })]);
+      expect(result.parseErrors.some((e) => e.startsWith('summarizer'))).toBe(true);
+    } else {
+      expect(result.actionItems).toEqual([]);
+    }
     const evidence = id === 's' ? result.summaryMarkdown : id === 'v' ? result.verification.rawText : result.decision.rawText;
     expect(evidence).toBe(fenced(raw));
   });

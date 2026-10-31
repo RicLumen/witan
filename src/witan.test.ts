@@ -229,6 +229,60 @@ describe('deliberation protocol', () => {
     expect(result.actionItems).toEqual([]);
     expect(result.parseErrors.length).toBeGreaterThan(0);
   });
+
+  it('keeps one anonymous label per deliberator for the whole run', async () => {
+    const config = testConfig();
+    config.participants = {
+      alice: { transport: 'mock' }, bob: { transport: 'mock' }, carol: { transport: 'mock' },
+      sam: { transport: 'mock' }, vera: { transport: 'mock' }, dee: { transport: 'mock' },
+    };
+    config.roles = { deliberators: ['alice', 'bob', 'carol'], summarizer: 'sam', verifier: 'vera', decider: 'dee' };
+    config.deliberation = { max_rounds: 3 };
+    const mocks = new Map<string, MockProvider>();
+    const result = await deliberate('topic', config, {
+      createProvider: (id) => {
+        const replies = id === 'sam' ? [summaryJson([])]
+          : id === 'vera' ? [verifyJson(true)]
+          : id === 'dee' ? [decideJson([])]
+          : (i: number) => `TEXT-${id}-${i}`;
+        const provider = new MockProvider(id, { replies });
+        mocks.set(id, provider);
+        return provider;
+      },
+    });
+    expect(Object.keys(result.participantLabels).sort()).toEqual(['alice', 'bob', 'carol']);
+    expect(new Set(Object.values(result.participantLabels)).size).toBe(3);
+    const bobLabel = result.participantLabels.bob;
+    const round2 = mocks.get('alice')!.calls[1].messages[0].content;
+    const round3 = mocks.get('alice')!.calls[2].messages[0].content;
+    expect(round2).toContain(bobLabel);
+    expect(round3).toContain(bobLabel);
+    expect(round2).toContain('TEXT-bob-0');
+    expect(round2).not.toContain('TEXT-alice');
+    expect(round2).not.toMatch(/### (alice|bob|carol)/);
+    for (const id of ['sam', 'vera', 'dee']) {
+      const text = mocks.get(id)!.calls[0].messages[0].content;
+      expect(text).toContain(`### ${bobLabel}`);
+      expect(text).not.toMatch(/### (alice|bob|carol)/);
+      expect(text).not.toContain(JSON.stringify(result.participantLabels));
+    }
+  });
+
+  it('keeps decider actions when only the summarizer JSON fails', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    const action = { title: 'Ship', detail: 'Do the thing', owner: 'executor', verification: 'Check it' };
+    const result = await deliberate('topic', config, scripted((id) => {
+      if (id === 'carol') return new MockProvider(id, { replies: ['总结坏了，没有 JSON', decideJson([action])] });
+      if (id === 'alice') return new MockProvider(id, { replies: ['alice round', verifyJson(true)] });
+      return new MockProvider(id, { replies: ['bob round'] });
+    }));
+    expect(result.summaryStatus).toBe('partial');
+    expect(result.status).toBe('partial');
+    expect(result.parseErrors.some((e) => e.startsWith('summarizer'))).toBe(true);
+    expect(result.verification.status).toBe('passed');
+    expect(result.actionItems).toEqual([expect.objectContaining({ title: 'Ship', owner: 'executor' })]);
+  });
 });
 
 describe('output parsing', () => {

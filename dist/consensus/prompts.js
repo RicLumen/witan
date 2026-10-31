@@ -190,16 +190,12 @@ ${filteredList}
 - 每个 dissent 项的 strongest_argument_ref 必须是上方证据中真实存在的引用，
   且必须归属被回应的方向（引用其他方向的论点视为无效），引用须来自其他模型的投票理由，
   不得引用你自己的发言；无投票理由时可回退引用该方向 proposal 的 goal/key_actions 字段（须注明"回退引用"）。
+- 你只选择方向、写 decision_rationale、回应异议。最终行动包由 host 从你所选方向已经精修的行动原样组装；不要改写行动、结论或信心。
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
   "selected_direction_id": "方向ID",
   "decision_rationale": "选择理由（≥50字，回应被否决方向最强论点）",
-  "final_action_package": {
-    "conclusion": "结论正文",
-    "action_items": [{"id": "a-01", "text": "行动描述", "owner": "executor", "risk_refs": []}],
-    "confidence": "high|medium|low"
-  },
   "dissent": [
     {"direction_id": "d-02", "strongest_argument_ref": "ev:d-02:reason:1", "rejected_because": "回应其最强论点的处置理由"}
   ],
@@ -267,10 +263,13 @@ ${risks}
 - 如在包中首次发现新问题，可在 new_risks 中登记（severity 只能是 blocker|major|minor）；
 - risk_refs 引用你表态所依据的风险 ID（可空）。
 - 如关键信息缺失（简报或材料不足以支撑结论），在 information_gaps 中列出缺口而非猜测，并将 gaps_block_conclusion 置 true（结论不可信）；缺口不成立时返回空数组，不要为凑数编缺口。
+- accept 且 gaps_block_conclusion 为 true 时，host 按弃权计票（不计赞成）。
+- reason 必填，1–100 字，说明你为什么投这一票。
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
   "vote": "accept|reject|abstain",
+  "reason": "一句话理由（1–100字）",
   "risk_refs": ["风险ID"],
   "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}],
   "information_gaps": [{"question": "缺失的信息（问句）", "why_needed": "为什么缺了它结论不可信", "suggested_source": "建议取材方向（可选）"}],

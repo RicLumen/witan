@@ -18,7 +18,7 @@ import { type FrozenConnectionBinding } from '../connections/admission.js';
 import type { ResolvedConnection } from '../connections/auth-resolver.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
-import type { ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
+import type { ConfirmationVote, ConsensusActionItem, ConsensusDissent, ConsensusV2Config, FinalPackageSnapshot, ProposalEnvelope, RiskRecord, ValidBallot } from '../consensus/types.js';
 import type { RankedCandidate } from '../consensus/host.js';
 import type { AttemptUsage } from '../consensus/metering.js';
 import type { InformationGap, RoundResult, StageStatus, VerificationResult } from './output.js';
@@ -171,6 +171,12 @@ export interface V1CheckpointState {
         detail?: string;
     }[];
     startedAt: string;
+    /**
+     * id → anonymous tag, assigned once for the run. Absent on checkpoints
+     * written before the map existed; resume then assigns a fresh map for
+     * remaining model-facing text. Present maps are reused verbatim.
+     */
+    participantLabels?: Record<string, string>;
 }
 /** v2 direction in checkpoint (serialized) form: authorSet is a string[] on disk, a Set in memory. */
 export interface V2DirectionSnapshot {
@@ -280,6 +286,11 @@ export interface V2CheckpointState {
     level?: 'unanimous' | 'supermajority' | 'plurality_decider';
     /** Present (possibly null) on a phase6 checkpoint: null = level granted without an authorize call. */
     authorized?: 'authorize' | 'refuse' | 'undecidable' | null;
+    /**
+     * Final-round confirmation ballots. Absent on checkpoints written before
+     * the field existed; resume then reports an empty list.
+     */
+    confirmVotes?: ConfirmationVote[];
 }
 interface CheckpointBase {
     schema_version: 1;

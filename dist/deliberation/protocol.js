@@ -18,15 +18,27 @@ function failureReceipt(err) {
 function participantPrompt(base) {
     return [DELIBERATOR_PROMPT, base].filter(Boolean).join('\n\n');
 }
-/** Fresh per-round, per-recipient alias mapping (R12). */
-function anonymize(texts, excludeId) {
-    const others = texts.filter((t) => t.participant !== excludeId);
-    // Fresh shuffle per call so position carries no identity signal.
-    for (let i = others.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [others[i], others[j]] = [others[j], others[i]];
+/** 0 → 观点A, 25 → 观点Z, 26 → 观点AA. */
+function anonymousLabel(index) {
+    let n = index + 1;
+    let suffix = '';
+    while (n > 0) {
+        n -= 1;
+        suffix = String.fromCharCode(65 + (n % 26)) + suffix;
+        n = Math.floor(n / 26);
     }
-    return others.map((t, i) => ({ name: `观点${String.fromCharCode(65 + i)}`, text: t.text }));
+    return `观点${suffix}`;
+}
+/** One shuffle for the whole run. The same id keeps the same tag everywhere models look. */
+function assignAnonymousLabels(ids) {
+    const order = [...ids];
+    for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [order[i], order[j]] = [order[j], order[i]];
+    }
+    const labels = {};
+    order.forEach((id, i) => { labels[id] = anonymousLabel(i); });
+    return labels;
 }
 export async function deliberate(topic, config, opts = {}) {
     validateConfig(config);
@@ -91,6 +103,11 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     const restored = resume ? validateV1CheckpointState(resume.state, resume.phase, resume.max_rounds) : undefined;
     const startedAt = restored?.startedAt ?? new Date().toISOString();
     const parseErrors = restored ? [...restored.parseErrors] : [];
+    // Stable for the run. Restored when the checkpoint has it; otherwise
+    // assigned once the roster is known (legacy checkpoints have no map).
+    let participantLabels = restored?.participantLabels
+        ? { ...restored.participantLabels }
+        : {};
     const stages = restored ? [...restored.stages] : [];
     const rounds = restored ? [...restored.rounds] : [];
     let summaryMarkdown = restored?.summaryMarkdown ?? '';
@@ -181,6 +198,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         actionItems: [],
         informationGaps: [],
         gapsBlockConclusion: false,
+        participantLabels,
         parseErrors,
         callsMade: scheduler.callsMade,
         startedAt,
@@ -359,8 +377,23 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             degraded: [...degraded],
             participants: frozenParticipants,
         };
+        participantLabels = assignAnonymousLabels(roster.deliberators.map((d) => d.id));
         emitCheckpointFor('preflight');
     }
+    const deliberatorIds = roster.deliberators.map((d) => d.id);
+    if (!deliberatorIds.every((id) => participantLabels[id])) {
+        participantLabels = assignAnonymousLabels(deliberatorIds);
+    }
+    const labelOf = (id) => {
+        const label = participantLabels[id];
+        if (!label)
+            throw new Error(`deliberation: no anonymous label for ${id}`);
+        return label;
+    };
+    const anonymizedView = (texts, excludeId) => texts
+        .filter((t) => t.participant !== excludeId)
+        .map((t) => ({ name: labelOf(t.participant), text: t.text }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const quotaOf = (id) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
     // Current config, not the frozen roster: a deadline is operational,
     // like a credential, and resume should pick up a corrected value.
@@ -435,6 +468,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 parseErrors: [...parseErrors],
                 degraded: degraded.map((d) => ({ ...d })),
                 startedAt,
+                participantLabels: { ...participantLabels },
             },
             calls_made: scheduler.callsMade,
             topic: effectiveTopic,
@@ -472,7 +506,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         // them verbatim instead of re-shuffling. Blind rounds need none.
         const views = blind
             ? undefined
-            : (roundPending?.views ?? Object.fromEntries(roster.deliberators.map(({ id }) => [id, anonymize(prevTexts, id)])));
+            : (roundPending?.views ?? Object.fromEntries(roster.deliberators.map(({ id }) => [id, anonymizedView(prevTexts, id)])));
         setPending({
             phase: `round:${round}`,
             responses: { ...(roundPending?.responses ?? {}) },
@@ -525,7 +559,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             // round's OTHER participants' responses only. No history.
             const roundPrompt = blind
                 ? BLIND_ROUND_PROMPT(effectiveTopic)
-                : CROSS_EXAM_PROMPT(effectiveTopic, views[id] ?? anonymize(prevTexts, id));
+                : CROSS_EXAM_PROMPT(effectiveTopic, views[id] ?? anonymizedView(prevTexts, id));
             const messages = [{ role: 'user', content: roundPrompt }];
             const sysPrompt = participantPrompt(cfgOf(id)?.system_prompt);
             try {
@@ -587,7 +621,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         stages.push({ stage: 'rounds', status: rounds.some((r) => r.responses.some((x) => !x.ok)) ? 'partial' : 'ok' });
     }
     const transcript = rounds.map((r) => `## Round ${r.round}${r.blind ? ' (blind)' : ''}\n` +
-        r.responses.filter((x) => x.ok).map((x) => `### ${x.participant}\n${x.text}`).join('\n\n')).join('\n\n');
+        r.responses.filter((x) => x.ok).map((x) => `### ${labelOf(x.participant)}\n${x.text}`).join('\n\n')).join('\n\n');
     // ---- 3. Summarize ----
     throwIfAborted(signal);
     const summarizeSkipped = resume && (resume.phase === 'summarize' || resume.phase === 'verify');
@@ -746,6 +780,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     throwIfAborted(signal);
     emit('deciding');
     let decision;
+    let decisionValid = false;
     // Information gaps (spec: information-gaps): captured from the decider's
     // structured output; gap-format problems are audited separately and never
     // affect the decision's own validity (see parseDecision's gapErrors).
@@ -798,6 +833,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     }
     if (decisionText !== undefined) {
         const parsed = readDecision(decisionText);
+        decisionValid = parsed.valid;
         decision = {
             decider: roles.decider,
             decidedBy: roster.decider.id,
@@ -851,13 +887,15 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         verification,
         decision,
         // R07: ONLY decider-approved actions. Never the summarizer draft.
-        // A conclusion blocked by information gaps yields no actions either.
-        actionItems: parseErrors.length === 0 && verification.status !== 'unknown' && !gapsBlockConclusion ? decision.approvedActions : [],
+        // Clearing depends on the decider's own parse and on verifier unknown
+        // (or a gaps block). A summarizer format failure stays in parseErrors
+        // and keeps the run partial, but it does not zero a parsed decision.
+        actionItems: decisionValid && verification.status !== 'unknown' && !gapsBlockConclusion ? decision.approvedActions : [],
+        participantLabels,
         informationGaps,
         gapsBlockConclusion,
-        // Gap-format problems are appended here, AFTER status/actionItems were
-        // computed from the decision's own parseErrors: they are audited, but
-        // must not downgrade the decision or zero its actions.
+        // Gap-format problems are appended here, after status and actionItems.
+        // They are audited, but must not downgrade the decision or zero its actions.
         parseErrors: [...parseErrors, ...decisionGapErrors],
         callsMade: scheduler.callsMade,
         startedAt,

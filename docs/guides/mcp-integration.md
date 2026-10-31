@@ -52,7 +52,7 @@ job 初始为 `running`。`max_duration_ms` 到期则中止运行，状态成为
 | --- | --- |
 | 未取得协议结果 | 只有基础进度字段，不能假定已有 conclusion |
 | job 执行失败 | 基础字段及 `error`，状态 `failed` |
-| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、receipts、information_gaps、gaps_block_conclusion |
+| v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、`participant_labels`（id → 整场匿名标签；模型在运行中只看到标签）、stages、calls_made、parse_errors、verification_status、receipts、information_gaps、gaps_block_conclusion |
 | v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、外层 `receipts`（`collectV2Receipts`，与结果里的 `usage` 账本同一批记录；旧结果没有 `usage` 时为 `[]`）、完整 `v2_result`，不强行变为 v1 形状 |
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。终态是 completed/partial/blocked/failed/`timeout`。`timeout` 表示 `max_duration_ms` 已中止运行，没有协议结果，断点已删除，不能靠再轮询等到结论。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。

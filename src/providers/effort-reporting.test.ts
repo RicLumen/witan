@@ -62,7 +62,7 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     expect(Object.keys(out).sort()).toEqual([
       ...baseKeys, 'action_items', 'calls_made', 'conclusion', 'confidence', 'dissent',
       'gaps_block_conclusion', 'information_gaps',
-      'parse_errors', 'participants', 'protocol', 'receipts', 'stages', 'topic', 'verification_status',
+      'parse_errors', 'participant_labels', 'participants', 'protocol', 'receipts', 'stages', 'topic', 'verification_status',
     ].sort());
     expect(out.runtime_metadata).toEqual(META);
     expect(out.quota_pools).toBeNull(); // job literal carries no settlement capture
@@ -326,7 +326,7 @@ async function startCaptureServer(opts: { delayMs?: number } = {}): Promise<Capt
         } else if (text.includes('[witan-v2:phase-4-critic]')) {
           content = json({ blocking_unresolved: [], new_risks: [], verdict: 'pass' });
         } else if (text.includes('[witan-v2:phase-6-confirm]')) {
-          content = json({ vote: 'accept', risk_refs: [], new_risks: [] });
+          content = json({ vote: 'accept', risk_refs: [], new_risks: [], reason: '确认该行动包可执行' });
         } else if (who === 'dave') {
           content = json({ conclusion: 'Summary conclusion.', candidates: [ACTION] });
         } else if (who === 'eve') {
@@ -411,7 +411,7 @@ describe('config → generation integration (acceptance §9)', () => {
     // S1 extends the set with summarizer + summaryReceipt (receipt ledger).
     expect(Object.keys(result).sort()).toEqual([
       'actionItems', 'callsMade', 'decision', 'degraded', 'finishedAt', 'gapsBlockConclusion',
-      'informationGaps', 'parseErrors', 'participants', 'rounds', 'startedAt', 'stages',
+      'informationGaps', 'parseErrors', 'participantLabels', 'participants', 'rounds', 'startedAt', 'stages',
       'status', 'summarizer', 'summaryMarkdown', 'summaryReceipt', 'summaryStatus', 'topic', 'verification',
     ].sort());
     const beforeV1 = JSON.stringify(result);
@@ -450,7 +450,7 @@ describe('config → generation integration (acceptance §9)', () => {
     // plurality_decider path set it. jobToResult leaves the object
     // untouched, by identity.
     expect(Object.keys(result).sort()).toEqual([
-      'action_items', 'audit', 'authorized', 'callsMade', 'confidence', 'confirmation', 'consensus_level',
+      'action_items', 'audit', 'authorized', 'callsMade', 'confidence', 'confirmation', 'confirmation_votes', 'consensus_level',
       'conclusion', 'decision_rationale', 'degraded', 'dissent', 'finishedAt', 'gapsBlockConclusion',
       'informationGaps', 'material_hash', 'material_version', 'parseErrors', 'participants', 'phases',
       'protocol_version', 'quorum', 'risks', 'selected_direction_id', 'startedAt', 'status', 'stop_reason',
