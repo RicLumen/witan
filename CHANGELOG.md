@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- v2 多方向收敛时，decider 回复无法解析记为 `blocked(validation_failed)`，`stop_reason` 同为 `validation_failed`。Phase 6 有界修订的稿或复核无法解析、或行动校验失败，同样记为 `validation_failed`，不再记成 `provider_failure` / `quorum_failed`。调用本身失败仍是 `provider_failure`。
 - v2 省略 `K_select` 时默认为 `min(3, n−1)`（n 为 deliberator 人数）。3 人首选票循环不再把每个方向都送去精修。显式配置的 `K_select` 不变。
 - v2 没有可用 embedding（未配置，或编码返回失败）且候选池不超过 3、入围至少 2 个时，把全部成对一次交给 decider 判断是否相同。`dedup_strict=true` 仍然直接 blocked。候选池超过 3 个、只有 1 个入围，或长度策略无法完成，仍保守不合并。
 - v2 行动项可带可选 `verification`（如何确认做完）。缺省时字段不出现；给出但不是非空字符串则该行动无效。

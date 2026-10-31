@@ -17,7 +17,7 @@ applies_to: main d6f552b, Protocol v2 with known limitations
 - [设计首轮](../reviews/consensus-v2/design/round-01.md)：11 P1、5 P2；[设计第二轮](../reviews/consensus-v2/design/round-02.md)：4 项通过、12 项部分通过，并提出 R2-01..R2-10。后者从 Git 历史恢复，与[实现第二轮](../reviews/consensus-v2/implementation/round-02.md)是不同报告。
 - [实现 R1～R4](../reviews/README.md)各有独立基线。R4 只验证 R-04/R-08/R-10/R-11，不代表实现 R-01..R-25 全部关闭；逐项状态见[台账](../reviews/status.md)。
 - 真实 token/usage 与硬上限、完整可重放审计、异议/风险及包确认的部分校验仍有限制。正文中的“必须”是目标契约，不能据此把未实现的要求写成运行保障。
-- 默认 embedding 为保守 null adapter，未接真实模型；直接 CLI v2 未注入共享配额调度器。具体入口限制见[配置指南](../guides/configuration.md)。
+- 默认 embedding 为保守 null adapter，未接真实模型。直接 CLI v2 与 MCP 共用持久配额账本（[CLI-V2-SCHEDULER](../development/known-issues.md) 已关闭）。入口差异见[配置指南](../guides/configuration.md)。
 - §8 保留了历史建议制、触发清单等设计描述；当前产品方向与 Host 命令采取显式召集，相关产品差异见 [ROADMAP](../../ROADMAP.md)，本轮不改调用行为或重写历史正文。
 
 返回[文档导航](../README.md)。
@@ -205,6 +205,7 @@ Phase 1 独立发言（盲，并行）
   - 组装后 host 计算 `material_hash`（规范化哈希，覆盖所选方向、行动、关键约束、风险处理；随机展示标签不进入哈希）。精修行动原样进入最终包，所以批评者已经确认的风险处理不会因为换了一份行动稿而失效。
 - **decider 推翻初投超级多数的条件**（P1-01）：仅当精修暴露了初投时不可见的新阻断风险；必须书面说明新证据 + 被推翻方向的支持率**作废**（不继承）；推翻后产生新包 → 必须走 Phase 6 确认该新包（不许跳过）。
 - decider 不输出共识等级（由 Phase 6 的 host 计算）。decider 输出：`selected_direction_id`、`decision_rationale`、dissent。最终包由 host 组装，哈希由 host 算。
+- M>1 时，decider 回复不是合法 JSON → `blocked(validation_failed)`，`stop_reason` 为 `validation_failed`。调用失败或超时仍是 `blocked(provider_failure)`。
 
 ### Phase 6 — 最终确认
 
@@ -231,7 +232,7 @@ Phase 1 独立发言（盲，并行）
   - `authorize` **绑定该哈希**：授权后不得修改行动；任何修改 → 新版本 → 旧授权作废。
   - `refuse` / `undecidable` → `deadlock`；调用失败/超时 → `blocked(provider_failure)`。
   - **禁止**用"已选择方向"或"没有反对授权"推导 approve；禁止授权时夹带未审查的新行动。
-- **新阻断风险处理**（R2-03）：确认中出现 severity=blocker 的新风险 → 该版本**不得**直接执行；走一次有界修订（主张者修订 → 批评者复核，§5 Phase 4 规则）→ 产生新版本 → 对新版本**完整重确认**（不是补几张票；两版票不混用）。
+- **新阻断风险处理**（R2-03）：确认中出现 severity=blocker 的新风险 → 该版本**不得**直接执行；走一次有界修订（主张者修订 → 批评者复核，§5 Phase 4 规则）→ 产生新版本 → 对新版本**完整重确认**（不是补几张票；两版票不混用）。修订稿或复核不是合法 JSON，或行动校验失败 → `blocked(validation_failed)`，`stop_reason` 为 `validation_failed`，不得记成 `quorum_failed`。主张者或批评者调用失败仍是 `blocked(provider_failure)`。
 - **重确认计数**（R2-03）：`confirm_revote_max` 为**整场 run 共享计数**（默认 1）；换版本、换方向、角色替换均不重置。用尽后：新包不可执行；不可裁决 → `deadlock`；缺证据/预算/调用失败 → `blocked`。终态后迟到回调不得重开流程。
 - **确认后冻结**：确认完成后（任一终态），任何对行动包的实质改变 → 新版本 + 旧确认自动失效。decider 不得在确认后改写执行包。
 - 最终输出（`result-v2`，判别式 schema）：

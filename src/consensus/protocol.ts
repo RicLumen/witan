@@ -2623,10 +2623,16 @@ export async function deliberateV2(
         ),
         'role:phase5:decider'
       );
+      // A missing reply is a call failure. Text that is not a JSON block
+      // is a validation failure, not a quorum or provider outage.
+      if (text === null) {
+        phases.push({ phase: 'phase5', status: 'failed', detail: 'decider call failed' });
+        return blocked('provider_failure', 'Decider call failed in Phase 5.');
+      }
       const raw = parseJsonBlock(text, ctx, 'phase5:decider') as DeciderSelectOutput | null;
       if (!raw) {
         phases.push({ phase: 'phase5', status: 'failed', detail: 'decider output unparseable' });
-        return blocked('provider_failure', 'Decider output unparseable in Phase 5.');
+        return blocked('validation_failed', 'Decider output unparseable in Phase 5.');
       }
       if (raw.undecidable) {
         phases.push({ phase: 'phase5', status: 'failed', detail: 'decider undecidable' });
@@ -2925,7 +2931,9 @@ export async function deliberateV2(
     };
 
     // 有界修订（Phase 4 规则；R-12 修订角色排除完整作者集合并记录 decided_by）
-    const reviseForBlockers = async (blockerIds: string[]): Promise<boolean> => {
+    const reviseForBlockers = async (
+      blockerIds: string[],
+    ): Promise<'ok' | 'validation_failed' | 'provider_failure'> => {
       const pool = [...risks, ...pendingRisks];
       const blockerRisks = blockerIds
         .map((id) => pool.find((r) => r.source_risk_id === id))
@@ -2939,14 +2947,14 @@ export async function deliberateV2(
           br.origin = `revision-r${confirmRound}`;
         }
       }
-      if (blockerRisks.length === 0) return true;
+      if (blockerRisks.length === 0) return 'ok';
       const advocateId = proposalById.get(selectedDir.representative)!.author;
       const { criticId } = selectCritic(selectedDir, E, available, validBallots, dirOf, new Set([advocateId]));
       const advProvider = available.get(advocateId);
       const criProvider = criticId ? available.get(criticId) : undefined;
       if (!advProvider || !criProvider || !criticId || advocateId === criticId) {
         ctx.parseErrors.push('phase6: revision roles unavailable (no independent critic)');
-        return false;
+        return 'provider_failure';
       }
       const draftText = renderPackageText();
       const blockerText = blockerRisks.map((r) => `- ${r.source_risk_id}: ${r.text}`).join('\n');
@@ -2961,11 +2969,12 @@ export async function deliberateV2(
         risk_handling?: RiskHandlingInput[];
         new_risks?: { text: string; severity: string }[];
       } | null;
-      if (!revRaw) return false;
+      if (revText === null) return 'provider_failure';
+      if (!revRaw) return 'validation_failed';
       const revisedActions = revRaw.action_items && revRaw.action_items.length > 0
         ? validateActionItems(revRaw.action_items, riskIds(), 'phase6:revise', ctx)
         : finalPkg.actions;
-      if (!revisedActions) return false;
+      if (!revisedActions) return 'validation_failed';
       replaceRiskDraft(risks, finalPkg.actions, revisedActions, 'phase6:revise', ctx);
       applyRiskHandling(revRaw.risk_handling, risks, revisedActions, advocateId, 'phase6:revise', ctx);
       registerNewRisks(revRaw.new_risks, risks, `revision-r${confirmRound}`, advocateId, 'phase6:revise', ctx);
@@ -2979,10 +2988,11 @@ export async function deliberateV2(
           riskTextFull(revisionScope, revisedActions, revDraftHash), true,
           criticBlockerIds(revisionScope)),
         'role:phase6:review');
+      if (critText === null) return 'provider_failure';
       const critRaw = parseJsonBlock(critText, ctx, 'phase6:review') as CriticOutput | null;
       // R-10：修订复核同样严格校验
       const critValid = validateCriticOutput(critRaw, revisionScope, 'phase6:review', ctx);
-      if (!critValid) return false;
+      if (!critValid) return 'validation_failed';
       recordRiskReview('phase6:review', criticId, revisedActions, revisionScope, ctx);
       const critRawV = critValid;
       registerNewRisks(critRawV.new_risks, risks, `revision-r${confirmRound}`, criticId, 'phase6:review', ctx);
@@ -2999,7 +3009,7 @@ export async function deliberateV2(
         round: confirmRound, advocate: advocateId, critic: criticId,
         still_unresolved: [...stillUnresolved],
       });
-      return true;
+      return 'ok';
     };
 
     // 确认循环：新阻断风险 → 有界修订 → 新版本 → 完整重确认（两版票不混用）
@@ -3030,9 +3040,12 @@ export async function deliberateV2(
         }
         revotesUsed++;
         emit(`phase 6: ${out.newBlockers.length} new blocker(s), bounded revision ${revotesUsed}/${c2.confirm_revote_max}`);
-        const ok = await reviseForBlockers(out.newBlockers);
-        if (!ok) {
+        const revised = await reviseForBlockers(out.newBlockers);
+        if (revised !== 'ok') {
           phases.push({ phase: 'phase6', status: 'failed', detail: 'revision failed' });
+          if (revised === 'validation_failed') {
+            return blocked('validation_failed', 'Bounded revision failed.');
+          }
           return blocked('provider_failure', 'Bounded revision failed.', 'quorum_failed');
         }
         // 新版本：pending 非阻断风险并入台账（审计附注保留），重建快照

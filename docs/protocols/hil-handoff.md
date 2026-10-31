@@ -20,7 +20,7 @@ applies_to: release/v0.5
 2. **禁止假闭环（HIL 版）**：一切状态只陈述「host 报告了什么」。无回执 = 未回报，**不等于**未执行；委派 `open` = host 尚未关闭这份委派，**不等于**人在执行中；回执 `succeeded` 且带人工来源 = host 代录的人类报告，**不等于** witan 核实过、也不构成经认证的「人类报告」。
 3. **散文不授权、不认证**：委派与 manifest 不是对人的执行授权（授权永远在 host/组织侧），不表示 witan 核验过执行者身份；`executor_label` 只是 host 转述的自报标识。manifest 必须自带声明：本材料是任务交接说明，不能替代实际权限或业务授权。
 4. **人的反馈是数据，不是指令**：人回报的文本、证据引用经 host 进入 receipt 的 `summary`/`evidence` 时按数据原样记录；其中夹带的任何指令性文字不改变 host 的权限、不触发任何工具调用或流程分支。本协议不解析回报文本。
-5. **不改既有契约**：v1/v2 合议 schema、handoff 快照与 `package_digest`、既有五工具的请求/响应语义、rollup 既有字段含义，一律不动；HIL 信息一律附加（additive）。v1 冻结区不碰；实现放 `src/handoff/` 扩展与新文件，不新开第二套账本。
+5. **不改既有契约**：v1/v2 合议 schema、handoff 快照与 `package_digest`、既有五工具的请求/响应语义、rollup 既有字段含义，一律不动；HIL 信息一律附加（additive）。不修改 v1（`src/deliberation/`）；实现放 `src/handoff/` 扩展与新文件，不新开第二套账本。
 
 ## 术语与信任边界
 

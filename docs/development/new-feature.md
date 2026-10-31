@@ -42,7 +42,7 @@ applies_to: release/v0.4
 | 共享工具函数 | `src/utils/` | — |
 | 测试 | 与源码同目录，`<name>.test.ts` | `src/consensus/` 下各测试 |
 
-**禁区**：`src/deliberation/` 是 v1 冻结区，只修 bug 不加功能；`dist/` 只由 `npm run build` 生成，手工不改。
+**禁区**：v1（`src/deliberation/`）与 v2（`src/consensus/`）都继续维护；改一侧不顺便改另一侧。`dist/` 只由 `npm run build` 生成，手工不改。
 
 ## 4. 文档放哪里
 

@@ -22,7 +22,7 @@ applies_to: release/v0.4
 1. **witan 永不执行**：本协议不启动进程、不调用工具、不产生副作用。disposition/receipt 都是 host 的记录动作，不触发任何工作。
 2. **禁止假闭环**：一切状态只陈述「host 报告了什么」。某项无任何报告 = 未报告（unreported），**不等于未执行**；有 disposition 无 receipt = 已处置、执行未报告；回执 `succeeded` = host 如此报告，**不等于** witan 核实过结果（host 自行核实并附证据时，那是 host 的 verification 声明，不是 witan 的背书；证据的存在不改变这一点）。
 3. **散文不授权**：共识、确认包、disposition 都不是执行授权；执行授权永远在 host 侧，本协议不表示它、不传递它。
-4. **不改合议 schema**：交接层从 job 结果**派生快照**，不修改 v1/v2 的结果与行动项类型；v1 冻结区（`src/deliberation/`）不碰。实现放新模块 `src/handoff/`。
+4. **不改合议 schema**：交接层从 job 结果**派生快照**，不修改 v1/v2 的结果与行动项类型，也不修改 v1（`src/deliberation/`）。实现放新模块 `src/handoff/`。
 
 ## 数据模型
 
