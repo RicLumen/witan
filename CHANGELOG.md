@@ -5,7 +5,11 @@
 
 ## [Unreleased]
 
-自 `v0.6.0`（`c3d7f50`）以来合入 `dev`、尚未打产品 Tag 的用户可见变化。统一 API spec（`docs/protocols/unified-api-access.md`）仍是 draft；下面的 S0–S4 是已落地的代码切片，生产接入尚未锁定。
+## [0.7.0] - 2026-10-31
+
+发布记录：签注 Tag `v0.7.0` 与 GitHub Release 尚未创建，将在 `dev`→`main` 合并之后指向届时的 main 尖端（该提交的 main CI 须为 success 后方可打 Tag）。未发布 npm 包。
+
+自 `v0.6.0`（`c3d7f50`）以来合入 `dev` 的用户可见变化。统一 API spec（`docs/protocols/unified-api-access.md`）仍是 draft；下面的 S0–S4 是已落地的代码切片，生产接入尚未锁定。
 
 ### Added
 
@@ -24,15 +28,18 @@
 - 移除未使用的 `@anthropic-ai/sdk`。`anthropic-api` 仍由工厂明确拒绝（PR #68）。
 - CI 在 Ubuntu runner 上放开非特权 user namespace，并以 `WITAN_REQUIRE_SANDBOX=1` 跑测试：沙箱探针失败即失败，不再记成跳过（PR #71）。不再为沙箱测试改换 GNU coreutils。
 - 受限读子进程登记到 CLI 进程跟踪，关闭时可以回收（PR #75）。
+- 删除类型或更早校验已经使之不可达的防御分支（PR #81）：v1 roster、oauth refresh 取值与审议 abort 信号因此收窄。不改变对外行为。
+- 包版本由 `0.6.0` bump 为 `0.7.0`。CLI `--version` 与 MCP `initialize.serverInfo.version` 继续在运行时读取 package.json；dist 不含版本字面量。
 
 ### Fixed
 
-- 受限读 unshare 沙箱在 Ubuntu 26.04 默认的 rust-coreutils 上不再 fail-closed。假 `/proc/self/exe` 指向 CLI 时，rust-coreutils 会拒绝名字不同的工具；准备脚本在假 `/proc` 挂上之后不再调用 coreutils（标记用 shell 重定向），校验和与符号链接也不再依赖 GNU `cut` 与 `ln -n`。
+- 受限读 unshare 沙箱在 Ubuntu 26.04 默认的 rust-coreutils 上不再 fail-closed。假 `/proc/self/exe` 指向 CLI 时，rust-coreutils 会拒绝名字不同的工具；准备脚本在假 `/proc` 挂上之后不再调用 coreutils（标记用 shell 重定向），校验和与符号链接也不再依赖 GNU `cut` 与 `ln -n`（PR #79）。
 - `witan tune` 与 `witan deliberate`、MCP 共用状态锁和持久 quota 账本：网格上的模型调用计入同一 `quota.json`，锁被占用时拒绝启动，完成、失败和 SIGINT/SIGTERM 都会释放锁。日配额在网格中途耗尽时，当前任务按审议结果保留，尚未开始的任务记为 blocked 而不再调用模型。`--mock` 不记账；`WITAN_STATE_VOLATILE=1` 不落盘，但本次进程内仍共用内存账本。
 - `witan deliberate` 与 `witan tune` 在 SIGINT/SIGTERM 时中止运行、回收 CLI 子进程并释放状态锁，退出码为 128+信号，不把中断印成成功（PR #72、#76）。
 - `witan doctor` 与 `witan tune` 在配置含 gateway 参与者时使用与 deliberate 相同的 gateway context，不再因缺少 context 崩溃。doctor 按预检如实报告每个参与者的可用性。
-- gateway 参与者认证未配置或不可用（声明缺失、模式 unknown、凭证不存在等）时只降级该参与者（`no_auth`），审议按既有 quorum 规则继续或 fail-closed。resume 在调度任何调用前拒绝该不可用凭证。
-- `openai-compatible`、`gateway`、`gemini-api` 在 token 上限或内容过滤停因时拒绝该次回答（`IncompleteGenerationError`），截断文本不作为该参与者的完整输出；v1 记 `ok: false`，v2 记缺席。字段缺失不推断为截断（PR #73）。
+- gateway 参与者认证未配置或不可用（声明缺失、模式 unknown、凭证不存在或读不了）时只降级该参与者（`no_auth`），审议按既有 quorum 规则继续或 fail-closed。resume 在调度任何调用前拒绝该不可用凭证（`ResumeRefusedError`，断点保留）（PR #74、#78）。
+- `openai-compatible`、`gateway`、`gemini-api` 在 token 上限或内容过滤停因时拒绝该次回答（`IncompleteGenerationError`），截断文本不作为该参与者的完整输出；v1 记 `ok: false`，v2 记缺席。字段缺失不推断为截断（PR #73）。截断回答仍附带已报告的 usage：v2 结算该用量并保持缺席，v1 在 `ok: false` 上保留回执、不保留截断正文（PR #78）。
+- 沙箱 `SecurityFailure` 会替换更早的 abort（PR #78）。
 - 受限读代理不再把下游 `Host` 头转发给上游（PR #52）。
 
 ## [0.6.0] - 2026-10-24
