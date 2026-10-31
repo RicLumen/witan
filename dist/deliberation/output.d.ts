@@ -106,9 +106,25 @@ export interface DeliberationResult {
 export type ReceiptUsageLabel = '网关报告' | '回执报告' | '估算' | '未知';
 export declare function receiptUsageLabel(receipt: ProviderReceipt): ReceiptUsageLabel;
 /**
+ * Three independent model-report facts (UAA-L05). Not a status enum:
+ * a missing receipt field, proof the upstream omitted the model, and
+ * an unknown upstream report on a gateway receipt can be judged apart,
+ * and the first can be true together with either of the other two.
+ */
+export interface ReceiptLabelFacts {
+    /** `reportedModel` is null. Display 「回执未报」. */
+    receiptUnreported: boolean;
+    /** `upstreamReported === false`. Display 「上游未报」. */
+    upstreamUnreported: boolean;
+    /** Gateway receipt with no upstream metadata. Display 「上游是否报告未知」. */
+    upstreamReportUnknown: boolean;
+}
+export declare function receiptLabelFacts(receipt: ProviderReceipt): ReceiptLabelFacts;
+/**
  * One-line human rendering of a receipt, or null when absent.
  * Mismatch = reported model differs from requested (both present).
  * Missing usage numbers render as 未知, never zero.
+ * 「回执未报」「上游未报」「上游是否报告未知」 are separate notes.
  */
 export declare function formatReceipt(label: string, receipt?: ProviderReceipt): string | null;
 export interface V1ReceiptEntry {
@@ -120,9 +136,64 @@ export interface V1ReceiptEntry {
     usage: ProviderReceipt['usage'];
     usageLabel: ReceiptUsageLabel;
     source: ProviderReceipt['source'];
+    /** True when source metadata proves the upstream omitted the model. */
+    upstreamReported?: boolean;
+    receiptUnreported: boolean;
+    upstreamUnreported: boolean;
+    upstreamReportUnknown: boolean;
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export declare function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[];
+/**
+ * One row of the v2 attempt ledger. Structural so this module does not
+ * import the metering module (that module's audit types already depend
+ * on consensus types, which depend on this file).
+ */
+export interface LedgerReceiptRow {
+    attemptId: string;
+    cls: string;
+    provider: string;
+    ok: boolean;
+    requestedModel?: string;
+    reportedModel?: string | null;
+    gatewayVisibility?: ProviderReceipt['source'];
+    usageSource?: 'reported' | 'mixed' | 'estimated' | 'unknown';
+    reportedInputTokens?: number;
+    reportedOutputTokens?: number;
+    reportedCachedTokens?: number;
+    reportedReasoningTokens?: number;
+    upstreamAttempts?: number;
+    upstreamReported?: boolean;
+}
+/** MCP / CLI projection of one ledger row. Fields copy the row; they are not recomputed usage. */
+export interface V2ReceiptEntry {
+    attemptId: string;
+    participant: string;
+    cls: string;
+    requestedModel?: string;
+    reportedModel?: string | null;
+    mismatch: boolean;
+    source?: ProviderReceipt['source'];
+    usageSource?: LedgerReceiptRow['usageSource'];
+    reportedInputTokens?: number;
+    reportedOutputTokens?: number;
+    reportedCachedTokens?: number;
+    reportedReasoningTokens?: number;
+    upstreamAttempts?: number;
+    upstreamReported?: boolean;
+    receiptUnreported: boolean;
+    upstreamUnreported: boolean;
+    upstreamReportUnknown: boolean;
+    ok: boolean;
+}
+/** Project the v2 attempt ledger. Missing ledger (older results) is an empty list, not fabricated rows. */
+export declare function collectV2Receipts(usage: readonly LedgerReceiptRow[] | undefined): V2ReceiptEntry[];
+/**
+ * Human line for one ledger row that carries a receipt. Rows that failed
+ * before a receipt (no requested model) are omitted. Reported token
+ * fields are copied; budget estimates are not rendered as receipt usage.
+ */
+export declare function formatLedgerReceipt(row: LedgerReceiptRow): string | null;
 /** Observation-source label for display (S0 §Quota). */
 export declare function poolSourceLabel(source: QuotaObservationSource | undefined): string;
 /**

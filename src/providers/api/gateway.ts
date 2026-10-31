@@ -12,8 +12,9 @@
  */
 import type { GatewayClient } from '../../gateway/client.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
-import type {
-  AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptSource,
+import {
+  upstreamReportedFrom,
+  type AIProvider, type ChatMessage, type ProviderCallOptions, type ProviderReceipt, type ProviderReply, type ProviderStatus,
 } from '../types.js';
 import { assertCompleteGeneration } from './stop-reason.js';
 
@@ -43,7 +44,6 @@ export interface GatewayApiProviderOptions {
   /** Incoming path of the profile's chat route (e.g. /v1/chat/completions). */
   incomingPath: string;
   effectiveReasoningEffort?: string;
-  receiptSource?: ReceiptSource;
   /** Re-resolves the connection and checks admission currency. */
   checkConnection: () => Promise<ProviderStatus>;
 }
@@ -51,6 +51,8 @@ export interface GatewayApiProviderOptions {
 interface ChatCompletionResponse {
   id?: string;
   model?: string;
+  /** Boolean source metadata. Any other JSON value is not proof. */
+  upstream_reported?: unknown;
   choices?: Array<{ finish_reason?: string | null; message?: { content?: string | null } }>;
   usage?: {
     prompt_tokens?: number;
@@ -68,7 +70,6 @@ export class GatewayApiProvider implements AIProvider {
   private readonly client: GatewayClient;
   private readonly incomingPath: string;
   private readonly effectiveReasoningEffort?: string;
-  private readonly receiptSource: ReceiptSource | undefined;
   private readonly checkConnection: () => Promise<ProviderStatus>;
 
   constructor(opts: GatewayApiProviderOptions) {
@@ -77,7 +78,6 @@ export class GatewayApiProvider implements AIProvider {
     this.client = opts.client;
     this.incomingPath = opts.incomingPath;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-    this.receiptSource = opts.receiptSource;
     this.checkConnection = opts.checkConnection;
   }
 
@@ -115,6 +115,9 @@ export class GatewayApiProvider implements AIProvider {
     }
     const choice = parsed.choices?.[0];
     const usage = parsed.usage;
+    const upstreamReported = upstreamReportedFrom(parsed.upstream_reported);
+    // This transport is the gateway. The receipt source is that fact.
+    // A participant receipt_source does not relabel it (UAA-L06).
     const receipt: ProviderReceipt = {
       requestedModel: this.model,
       reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
@@ -126,8 +129,9 @@ export class GatewayApiProvider implements AIProvider {
         basis: usage ? 'reported' : 'unknown',
       },
       responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
-      source: this.receiptSource ?? 'unknown',
+      source: 'gateway',
       attempts: res.attempts,
+      ...(upstreamReported !== undefined ? { upstreamReported } : {}),
     };
     assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
     const text = choice?.message?.content ?? '';

@@ -566,6 +566,9 @@ function validateReceipt(v: unknown, field: string): ProviderReceipt {
   if (o.source !== 'direct' && o.source !== 'gateway' && o.source !== 'unknown') {
     fail(`${field}.source must be direct|gateway|unknown`);
   }
+  if (o.upstreamReported !== undefined && typeof o.upstreamReported !== 'boolean') {
+    fail(`${field}.upstreamReported must be a boolean when present`);
+  }
   return v as unknown as ProviderReceipt;
 }
 
@@ -997,6 +1000,7 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
     if (uu.usageSource !== undefined && uu.usageSource !== 'reported' && uu.usageSource !== 'mixed' && uu.usageSource !== 'estimated' && uu.usageSource !== 'unknown') fail(`v2 state.usage[${i}].usageSource must be reported|mixed|estimated|unknown when present`);
     if (uu.gatewayVisibility !== undefined && uu.gatewayVisibility !== 'direct' && uu.gatewayVisibility !== 'gateway' && uu.gatewayVisibility !== 'unknown') fail(`v2 state.usage[${i}].gatewayVisibility must be direct|gateway|unknown when present`);
     if (uu.responseId !== undefined && typeof uu.responseId !== 'string') fail(`v2 state.usage[${i}].responseId must be a string when present`);
+    if (uu.upstreamReported !== undefined && typeof uu.upstreamReported !== 'boolean') fail(`v2 state.usage[${i}].upstreamReported must be a boolean when present`);
   }
   validateRiskList(v.risks, 'v2 state.risks');
   validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');

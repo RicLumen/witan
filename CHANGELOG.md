@@ -7,8 +7,11 @@
 
 ### Changed
 
-- 统一 API spec 仍是 draft。`docs/protocols/unified-api-access.md` 增加可证伪的生产就绪验收（UAA-L01–L20）：离线已测到的失败关闭、回执与配额展示保持「已满足」，回执来源三态、机器可读的 `pool_state: verified`、magpie 与 gateway 连接汇合、v2 回执投影、方向 C 映射、真实网关试点与非 chat 生成仍是「未满足」。ROADMAP / README 指向该清单，不把 S0–S4 写成生产接入已就绪。
-- magpie 预设说明不再声称用量未入账。openai-compatible 回执记下端点实际返回的 usage，缺失保持未知；预设仍不写 `receipt_source`，未手写时来源是 `unknown`。
+- 统一 API spec 仍是 draft。`docs/protocols/unified-api-access.md` 的生产就绪验收（UAA-L01–L20）里，UAA-L05、UAA-L06、UAA-L15 已满足，UAA-L19 改为范围外（生产生成仅 chat，不是 responses / anthropic / gemini 已实现）。仍未满足的是 UAA-L08、UAA-L11、UAA-L16、UAA-L17、UAA-L18。ROADMAP / README 指向该清单，不把 S0–S4 写成生产接入已就绪。
+- 回执展示把「回执未报」「上游未报」「上游是否报告未知」分成三个独立事实，不收成互斥枚举。chat JSON 的布尔字段 `upstream_reported` 才证明上游报了或没报模型名；网关回执没有这份元数据时，上游是否报告为未知。
+- 回执 `source` 由传输判定。`receipt_source` 仍可写在旧配置里，但不能改写来源：`gateway` 恒为 `gateway`；`openai-compatible` 只在默认端点（没有自定义 `base_url`、也没有 `OPENAI_BASE_URL`）时为 `direct`，否则为 `unknown`。
+- magpie 预设说明不再声称用量未入账，也不再说手写 `receipt_source: gateway` 能改来源。openai-compatible 回执记下端点实际返回的 usage，缺失保持未知；预设不写 `receipt_source`，自定义 base URL 的来源是 `unknown`。
+- v2 CLI 在模型调用数之后打印回执和配额池（与 v1 同一套展示）。MCP v2 结果外层有 `receipts`，字段来自结果上的 `usage` 账本；没有账本的旧结果投影为 `[]`。
 
 ## [0.7.0] - 2026-10-31
 

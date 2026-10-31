@@ -58,12 +58,13 @@ it('leaves reportedModel null and usage unknown when the endpoint omits them', a
   expect(reply.receipt.usage).toEqual({ input: undefined, output: undefined, cached: undefined, reasoning: undefined, basis: 'unknown' });
 });
 
-it('labels gateway-routed calls with the configured receipt source', async () => {
-  stubChatCompletion(baseBody);
-  const provider = new OpenAICompatibleProvider({ name: 'a', apiKey: 'controlled', model: 'req-model', receiptSource: 'gateway' });
+it('reads upstream_reported and does not let a declaration relabel the default endpoint', async () => {
+  stubChatCompletion({ ...baseBody, upstream_reported: false });
+  const provider = new OpenAICompatibleProvider({ name: 'a', apiKey: 'controlled', model: 'req-model' });
   const reply = await provider.chatWithReceipt([{ role: 'user', content: 'q' }]);
-  expect(reply.receipt.source).toBe('gateway');
+  expect(reply.receipt.source).toBe('direct');
   expect(reply.receipt.reportedModel).toBe('served-model');
+  expect(reply.receipt.upstreamReported).toBe(false);
 });
 
 it('receiptSource 默认规则：未声明 + 自定义 baseURL → unknown，不冒充 direct（S1 round-1 P1-2）', async () => {
@@ -91,9 +92,6 @@ it('receiptSource 默认规则：OPENAI_BASE_URL 环境变量端点 → unknown�
     const reply = await p.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
     expect(seenUrl).toContain('gateway.example');
     expect(reply.receipt.source).toBe('unknown');
-    const explicit = new OpenAICompatibleProvider({ name: 'x', apiKey: 'k', model: 'm', receiptSource: 'direct' });
-    const reply2 = await explicit.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
-    expect(reply2.receipt.source).toBe('direct');
   } finally {
     if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
   }
@@ -127,14 +125,29 @@ it('receiptSource 时序：构造后、首次调用前 env 变化，来源与实
   }
 });
 
-it('factory passes an explicit receipt_source through (magpie-shaped entry)', async () => {
+it('factory ignores receipt_source on a custom base URL (transport source stays unknown)', async () => {
   stubChatCompletion(baseBody);
   const provider = createProvider('m', {
     transport: 'openai-compatible', model: 'codex/gpt-5.6-sol',
     base_url: 'http://127.0.0.1:3425/v1', api_key: 'local', receipt_source: 'gateway',
   });
   const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
-  expect(reply.receipt.source).toBe('gateway');
+  expect(reply.receipt.source).toBe('unknown');
+});
+
+it('factory ignores receipt_source on the default endpoint (transport source stays direct)', async () => {
+  const prev = process.env.OPENAI_BASE_URL;
+  delete process.env.OPENAI_BASE_URL;
+  try {
+    stubChatCompletion(baseBody);
+    const provider = createProvider('m', {
+      transport: 'openai-compatible', model: 'm', api_key: 'k', receipt_source: 'gateway',
+    });
+    const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'q' }]);
+    expect(reply.receipt.source).toBe('direct');
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prev;
+  }
 });
 
 it('factory leaves inference intact when receipt_source is undeclared (custom baseURL -> unknown)', async () => {

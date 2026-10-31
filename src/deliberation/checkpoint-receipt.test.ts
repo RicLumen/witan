@@ -70,6 +70,7 @@ describe('v1 pending 回执贯通（S1 round-1 P1-1）', () => {
       receipt({ usage: { basis: 'guess' } }),
       receipt({ source: 'proxy' }),
       receipt({ reportedModel: '' }),
+      receipt({ upstreamReported: 'no' }),
     ];
     for (const r of bad) {
       expect(() => validateCheckpoint({

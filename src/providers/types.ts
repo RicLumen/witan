@@ -123,6 +123,25 @@ export interface ProviderReceipt {
    * transport cannot observe the send count.
    */
   attempts?: number;
+  /**
+   * Source metadata about the upstream model name (UAA-L05). Independent
+   * of `reportedModel` and of `source` — not one status enum.
+   * `false` means the metadata proves the upstream omitted the model
+   * (display 「上游未报」), even if a gateway still filled `model`.
+   * `true` means the metadata proves the upstream supplied it; display
+   * then does not say the upstream report is unknown, and does not say
+   * 「上游已报」. Absent means there is no such metadata. A `gateway`
+   * receipt with this absent is 「上游是否报告未知」.
+   */
+  upstreamReported?: boolean;
+}
+
+/**
+ * Chat JSON `upstream_reported`, when it is a boolean. Any other value
+ * is not proof the upstream reported or omitted the model.
+ */
+export function upstreamReportedFrom(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 /** A generation attempt's text plus its receipt. */

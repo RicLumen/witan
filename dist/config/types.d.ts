@@ -55,17 +55,12 @@ export interface ParticipantConfig {
     /** Gateway transport only: name of a connection in config.connections. */
     connection?: string;
     /**
-     * Explicit receipt source declaration. On the transports that read this
-     * field (currently openai-compatible and gateway only; other transports
-     * ignore it), an explicit value wins over provider inference
-     * (openai-compatible: custom baseURL → 'unknown', default endpoint →
-     * 'direct'). Use 'gateway' for entries whose traffic is routed through
-     * a gateway — e.g. a magpie endpoint — where the transport alone does
-     * not prove gateway routing. The gateway transport defaults to 'gateway'
-     * without any declaration. Note the preset mechanism deliberately does
-     * not stamp this: preset origin is not persisted, so a
-     * magpie-instantiated entry needs this field set by hand for gateway
-     * ledger attribution.
+     * Legacy declaration. The loader still accepts `direct` | `gateway` |
+     * `unknown` so an old config loads, but the value does not set the
+     * receipt source (UAA-L06). The transport does: `gateway` is always
+     * `gateway`; `openai-compatible` is `direct` only when neither
+     * `base_url` nor `OPENAI_BASE_URL` is set, and `unknown` otherwise.
+     * A custom base URL is not relabeled `gateway` by this field.
      */
     receipt_source?: ReceiptSource;
     /** Quota hints for scheduling, e.g. free tiers. */

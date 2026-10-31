@@ -98,7 +98,8 @@ describe('gateway API provider (S3 production wiring)', () => {
       expect(reply.receipt.reportedModel).toBe('served-model');
       expect(reply.receipt.usage).toMatchObject({ input: 10, output: 5, basis: 'reported' });
       expect(reply.receipt.attempts).toBe(1);
-      expect(reply.receipt.source).toBe('unknown');
+      expect(reply.receipt.source).toBe('gateway');
+      expect(reply.receipt.upstreamReported).toBeUndefined();
       expect(up.hits).toHaveLength(1);
       expect(up.hits[0].auth).toBe('Bearer at-1');
       // The credential's account id wins; the caller never sent one here.
@@ -206,12 +207,52 @@ describe('gateway API provider (S3 production wiring)', () => {
       const provider = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm' }, undefined, ctx);
       const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
       expect(reply.receipt.source).toBe('gateway');
-      // Explicit declarations win over the gateway default (guards the ??).
+      // The transport value is authoritative. A declaration cannot relabel it.
       const direct = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'direct' }, undefined, ctx);
-      expect((await direct.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('direct');
+      expect((await direct.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('gateway');
       const unknown = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'm', receipt_source: 'unknown' }, undefined, ctx);
-      expect((await unknown.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('unknown');
+      expect((await unknown.chatWithReceipt!([{ role: 'user', content: 'hi' }])).receipt.source).toBe('gateway');
       expect(up.hits).toHaveLength(3);
+    } finally {
+      await close();
+    }
+  });
+
+  it('copies upstream_reported and leaves it unset when the body has no boolean', async () => {
+    const { port, close } = await withUpstream((hit) => ({
+      status: 200,
+      body: hit === 1
+        ? JSON.stringify({
+          id: 'c1', model: 'requested-model', upstream_reported: false,
+          choices: [{ message: { role: 'assistant', content: 'hello from upstream' } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        })
+        : JSON.stringify({
+          id: 'c2',
+          choices: [{ message: { role: 'assistant', content: 'hello from upstream' } }],
+          upstream_reported: 'no',
+        }),
+    }));
+    try {
+      const store = new SingleStore(oauthRecord());
+      const manager = new TokenManager(store, { now: () => Date.parse('2026-10-27T09:00:00.000Z') });
+      const ctx = {
+        connections: {
+          gw: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+        },
+        auth: { 'gw-auth': { mode: 'credential' as const, scheme: 'bearer', credential_ref: { store: 'witan' as const, id: 'v1' } } },
+        store, manager,
+      };
+      const proved = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'requested-model', receipt_source: 'direct' }, undefined, ctx);
+      const first = await proved.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+      expect(first.receipt.source).toBe('gateway');
+      expect(first.receipt.reportedModel).toBe('requested-model');
+      expect(first.receipt.upstreamReported).toBe(false);
+      const omitted = createProvider('g2', { transport: 'gateway', connection: 'gw', model: 'requested-model' }, undefined, ctx);
+      const second = await omitted.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+      expect(second.receipt.source).toBe('gateway');
+      expect(second.receipt.reportedModel).toBeNull();
+      expect(second.receipt.upstreamReported).toBeUndefined();
     } finally {
       await close();
     }

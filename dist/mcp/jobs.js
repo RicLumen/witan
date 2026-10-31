@@ -17,7 +17,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deliberate } from '../deliberation/protocol.js';
-import { collectV1Receipts } from '../deliberation/output.js';
+import { collectV1Receipts, collectV2Receipts } from '../deliberation/output.js';
 import { QuotaLedger, QuotaScheduler } from '../deliberation/scheduler.js';
 import { throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { withProviderScope } from '../providers/factory.js';
@@ -902,6 +902,9 @@ export function jobToResult(job, persistence) {
             // 完整原生结果仍在 v2_result 内。
             information_gaps: v2.informationGaps,
             gaps_block_conclusion: v2.gapsBlockConclusion,
+            // Same ledger the result carries. Older results without `usage`
+            // project an empty list rather than a guessed receipt.
+            receipts: collectV2Receipts(v2.usage),
             v2_result: v2,
         };
     }

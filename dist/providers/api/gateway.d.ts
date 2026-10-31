@@ -11,7 +11,7 @@
  * the openai-compatible provider.
  */
 import type { GatewayClient } from '../../gateway/client.js';
-import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus, ReceiptSource } from '../types.js';
+import { type AIProvider, type ChatMessage, type ProviderCallOptions, type ProviderReply, type ProviderStatus } from '../types.js';
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
  * carries the upstream status, the structured code, and the actual
@@ -31,7 +31,6 @@ export interface GatewayApiProviderOptions {
     /** Incoming path of the profile's chat route (e.g. /v1/chat/completions). */
     incomingPath: string;
     effectiveReasoningEffort?: string;
-    receiptSource?: ReceiptSource;
     /** Re-resolves the connection and checks admission currency. */
     checkConnection: () => Promise<ProviderStatus>;
 }
@@ -43,7 +42,6 @@ export declare class GatewayApiProvider implements AIProvider {
     private readonly client;
     private readonly incomingPath;
     private readonly effectiveReasoningEffort?;
-    private readonly receiptSource;
     private readonly checkConnection;
     constructor(opts: GatewayApiProviderOptions);
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;

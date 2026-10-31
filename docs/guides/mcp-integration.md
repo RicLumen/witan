@@ -53,11 +53,11 @@ job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之�
 | 未取得协议结果 | 只有基础进度字段，不能假定已有 conclusion |
 | job 执行失败 | 基础字段及 `error`，状态 `failed` |
 | v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、receipts、information_gaps、gaps_block_conclusion |
-| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、完整 `v2_result`，不强行变为 v1 形状；外层没有单独的 `receipts` |
+| v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、外层 `receipts`（`collectV2Receipts`，与结果里的 `usage` 账本同一批记录；旧结果没有 `usage` 时为 `[]`）、完整 `v2_result`，不强行变为 v1 形状 |
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。其中终态是 completed/partial/blocked/failed；`timeout` 不是终态。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
-`quota_pools` 与 v1 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`pool_state: verified` 在这个对象里仍是配置声明。v2 外层没有单独的 `receipts`。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08、UAA-L14、UAA-L15。
+`quota_pools` 与 v1/v2 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`pool_state: verified` 在这个对象里仍是配置声明。v2 外层 `receipts` 从结果的 `usage` 账本投影，不另记一笔用量。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08、UAA-L14、UAA-L15。
 
 ## 断点续跑与 checkpointed 视图
 

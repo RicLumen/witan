@@ -11,7 +11,7 @@ import { DEFAULT_CONFIG } from './config/types.js';
 
 import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';
-import { formatPoolObservation, formatReceipt } from './deliberation/output.js';
+import { formatLedgerReceipt, formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic, type EffortDiagnostic } from './models/catalog.js';
 import { killAllCliChildren } from './providers/cli/base.js';
 import { throwIfAborted, withAbortSignal } from './utils/cancellation.js';
@@ -110,7 +110,7 @@ program
     }
 
     if (protocol === 'v2') {
-      await runDeliberateV2(topic, config, opts, scheduler, controller.signal);
+      await runDeliberateV2(topic, config, opts, scheduler, controller.signal, ledger);
       return;
     }
 
@@ -174,21 +174,7 @@ program
       console.log('\nReceipts (requested / reported; mismatch flagged, unknown never zero):');
       for (const line of receiptLines) console.log(`  ${line}`);
     }
-    if (ledger) {
-      const seen = new Set<string>();
-      const quotaLines: string[] = [];
-      for (const [id, participant] of Object.entries(config.participants)) {
-        const key = participant.quota_group !== undefined ? `group:${participant.quota_group}` : `participant:${id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const line = formatPoolObservation(key, ledger.poolObservation(key));
-        if (line) quotaLines.push(line);
-      }
-      if (quotaLines.length > 0) {
-        console.log('\nQuota pools (remaining unknown is never zero or unlimited; descriptions merge current declarations with retained last-known values):');
-        for (const line of quotaLines) console.log(`  ${line}`);
-      }
-    }
+    printQuotaPools(config, ledger);
 
     if (opts.output) {
       writeFileSync(opts.output, JSON.stringify(result, null, 2));
@@ -437,6 +423,26 @@ program
     });
   });
 
+function printQuotaPools(
+  config: import('./config/types.js').WitanConfig,
+  ledger?: import('./deliberation/scheduler.js').QuotaLedger,
+): void {
+  if (!ledger) return;
+  const seen = new Set<string>();
+  const quotaLines: string[] = [];
+  for (const [id, participant] of Object.entries(config.participants)) {
+    const key = participant.quota_group !== undefined ? `group:${participant.quota_group}` : `participant:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const line = formatPoolObservation(key, ledger.poolObservation(key));
+    if (line) quotaLines.push(line);
+  }
+  if (quotaLines.length > 0) {
+    console.log('\nQuota pools (remaining unknown is never zero or unlimited; descriptions merge current declarations with retained last-known values):');
+    for (const line of quotaLines) console.log(`  ${line}`);
+  }
+}
+
 /** v2 协议的 CLI 输出（v1 的打印逻辑不动）。 */
 async function runDeliberateV2(
   topic: string,
@@ -444,6 +450,7 @@ async function runDeliberateV2(
   opts: { output?: string; report?: string },
   scheduler?: import('./deliberation/scheduler.js').QuotaScheduler,
   signal?: AbortSignal,
+  ledger?: import('./deliberation/scheduler.js').QuotaLedger,
 ): Promise<void> {
   const { deliberateV2 } = await import('./consensus/protocol.js');
   const { withProviderScope } = await import('./providers/factory.js');
@@ -495,6 +502,15 @@ async function runDeliberateV2(
     for (const e of result.parseErrors) console.log(`  ! ${e}`);
   }
   console.log(`\nModel calls made: ${result.callsMade}`);
+  const receiptLines = (result.usage ?? []).flatMap((row) => {
+    const line = formatLedgerReceipt(row);
+    return line ? [line] : [];
+  });
+  if (receiptLines.length > 0) {
+    console.log('\nReceipts (requested / reported; mismatch flagged, unknown never zero):');
+    for (const line of receiptLines) console.log(`  ${line}`);
+  }
+  printQuotaPools(config, ledger);
 
   if (opts.output) {
     writeFileSync(opts.output, JSON.stringify(result, null, 2));

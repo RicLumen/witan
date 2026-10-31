@@ -281,6 +281,12 @@ export interface AttemptUsage {
    * 恢复重放。缺失表示传输层无法观测发送次数，不得按 1 回填。
    */
   upstreamAttempts?: number;
+  /**
+   * Copied from the receipt (UAA-L05). `false` proves the upstream
+   * omitted the model; `true` proves it reported one; absent means the
+   * transport had no such metadata. Not a display-label enum.
+   */
+  upstreamReported?: boolean;
 }
 
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
@@ -343,6 +349,7 @@ export async function meteredCall(
       usage.requestedModel = r.requestedModel;
       usage.reportedModel = r.reportedModel;
       usage.gatewayVisibility = r.source;
+      if (typeof r.upstreamReported === 'boolean') usage.upstreamReported = r.upstreamReported;
       if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
       if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
       // S1 round-1 P2-3: external usage numbers enter the budget only
