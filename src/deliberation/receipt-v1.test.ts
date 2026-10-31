@@ -197,6 +197,29 @@ describe('v1 receipt capture', () => {
     expect(unknown).toContain('用量未知');
     expect(unknown).not.toContain(' 0');
     expect(formatReceipt('x', undefined)).toBeNull();
+    const missing = {
+      requestedModel: 'mock',
+      reportedModel: null,
+      usage: { basis: 'unknown' as const },
+      source: 'gateway' as const,
+    };
+    formatReceipt('round 1 bob', missing);
+    expect(missing.reportedModel).toBeNull();
+  });
+
+  it('does not treat a matching reported model as proof of no fallback', () => {
+    const receipt = {
+      requestedModel: 'gpt',
+      reportedModel: 'gpt',
+      usage: { input: 1, output: 2, basis: 'reported' as const },
+      source: 'gateway' as const,
+    };
+    const line = formatReceipt('round 1 alice', receipt)!;
+    expect(line).toContain('请求 gpt / 回执 gpt');
+    expect(line).not.toContain('不一致');
+    expect(line).toContain('网关报告');
+    expect(line).not.toMatch(/已证实|无 fallback|换模型|上游已报|上游未报/);
+    expect(receipt.reportedModel).toBe('gpt');
   });
 
   it('renders cached / reasoning breakdowns when the receipt reports them（S1 round-1 P2-2）', () => {

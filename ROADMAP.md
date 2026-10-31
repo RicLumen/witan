@@ -42,13 +42,13 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 4. ~~审议进行中的阶段状态机断点续跑~~ ✅ 已实现。终态 job / handoff / quota 的持久化见上表。切片 1–3 均已合并（PR #44、#45、#46：`resume_deliberation`、checkpointed 视图、暂停语义、v2 pending）。spec 见 [checkpoint-resume](docs/protocols/checkpoint-resume.md)。CLI 仍无 `witan resume`。
 5. ~~HIL 交接流程，处理 Host 到不了的软件或实体环境。~~ ✅ 已实现（随 v0.5.0 发布；spec 见 [hil-handoff](docs/protocols/hil-handoff.md)，指南见 [handoff-and-hil](docs/guides/handoff-and-hil.md)）。
-6. 网关专用适配：magpie 本地预设（S2）与 `gateway` transport / 原生认证（S3）已有代码，见下方 S0–S4。cc-switch 式聚合端点以及「生产接入已就绪」仍未锁定（统一 API spec 为 draft）。
+6. 网关专用适配：magpie 本地预设（S2）与 `gateway` transport / 原生认证（S3）已有代码，见下方 S0–S4。cc-switch 式聚合端点以及「生产接入已就绪」仍未锁定。统一 API spec 仍为 draft；可证伪的锁定条件见 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)。
 7. ~~模型思考强度可调：`reasoning_effort` 按 participant 预设在配置里，v1/v2 都要支持（属 provider 层配置，不改变 v1 的协议阶段与输出）。设计要点：不做归一化档位，直接透传**模型原生档位值**（如 GPT 的 xhigh）——此承诺仅限能力目录中已核实的模型/transport 组合；目录外或未核实的标为 unknown，不假装支持。witan 维护模型能力目录（含各模型原生选项，参考 cc-switch 的 model capabilities 做法；目录元数据与端点实时发现分开标注）；`witan models` 发现时带出各模型的原生选项，UI 上先选模型再选档位；换模型时校验档位有效性，无效则不发送该参数（回落 provider 默认）并报告请求值与实际生效值；命名与协议开销参数 `effort`（轮数）区分。~~ ✅ 已实现（spec PR #32；三切片 PR #33/#34/#35；随 v0.6.0 正式发布（2026-10-24）；spec 见 [reasoning-effort-runtime](docs/protocols/reasoning-effort-runtime.md)）。
 8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness + 初始任务集）与切片 2（`witan tune`）已合并（PR #47、#48；spec 仍为 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)）。真实模型试点的规模仍待负责人决定，默认值尚未按实测改写。
 
 ## 统一 API 接入（S0–S4）
 
-契约在 [unified-api-access](docs/protocols/unified-api-access.md)，状态仍为 draft。锁定前不把下列切片说成生产接入已就绪。S5 试点规模仍在 spec 的「待用户定」里。
+契约在 [unified-api-access](docs/protocols/unified-api-access.md)，状态仍为 draft。锁定条件是该文的 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)（2026-10-31 复核：离线切片有测试的行已满足，回执来源三态、机器可读的 `pool_state: verified`、magpie 与 gateway 连接汇合、v2 回执投影、方向 C 映射、真实网关试点、连接字段与非 chat 生成仍未满足）。锁定前不把下列切片说成生产接入已就绪。S5 试点规模仍在 spec 的「待用户定」里，对应清单 UAA-L16。
 
 | 切片 | 已在 `dev` 落地的内容 |
 | --- | --- |

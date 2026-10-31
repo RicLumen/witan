@@ -765,6 +765,7 @@ describe('magpie preset flow (S2)', () => {
       model: 'codex/gpt-6.1-sol',
     });
     expect(plan.newParticipants['magpie-codex-gpt-6.1-sol'].quota_group).toBeUndefined();
+    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol'].receipt_source).toBeUndefined();
     expect(plan.roles?.deliberators).toEqual(['magpie-codex-gpt-6.1-sol']);
   });
   it('lists gateway-shaped /v1/models through the real openai-compatible lister', async () => {

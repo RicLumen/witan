@@ -28,6 +28,6 @@ applies_to: implementation through PRs 6–12 and deep-review fixes
 
 `src/**/*.test.ts` 与根目录隐藏的 `.review-slice12-r2.test.ts` 都参与当前 Vitest 收集；隐藏文件没有在本轮搬迁。现有测试与历史探针的证据层级见[测试指南](../development/testing.md)。
 
-Provider preset 目录、`witan models`、Host 行动交接与 HIL 已实现（入口为 `src/models/`、`src/handoff/`）。终态 job、handoff、quota 与阶段断点已落盘（`src/persistence/`、`resume_deliberation`）。gateway transport 与 magpie 预设已有代码；统一 API spec 仍是 draft。通用 Executor 尚未实现。不能根据接口注释或依赖包存在推断未列出的能力已完成。
+Provider preset 目录、`witan models`、Host 行动交接与 HIL 已实现（入口为 `src/models/`、`src/handoff/`）。终态 job、handoff、quota 与阶段断点已落盘（`src/persistence/`、`resume_deliberation`）。gateway transport 与 magpie 预设已有代码；统一 API spec 仍是 draft，锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。通用 Executor 尚未实现。不能根据接口注释或依赖包存在推断未列出的能力已完成。
 
 返回[架构总览](overview.md)或[文档导航](../README.md)。

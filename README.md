@@ -17,7 +17,7 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 | 默认 embedding | 保守 null adapter，不接真实 embedding 模型，默认不执行语义合并 |
 | 端到端证据 | 现有离线回归可验证；保留的真实模型记录是 partial，不能宣称真实 E2E 全面通过 |
 | 配置与交接 | Provider presets、`witan models` 模型发现/多选、Host 行动交接与回执对账已实现（PR #6–#12） |
-| 规划能力 | 通用 Executor 尚未实现。阶段断点续跑、HIL、gateway transport 与 magpie 预设已有实现；统一 API spec 仍是 draft，不据此宣称生产接入就绪 |
+| 规划能力 | 通用 Executor 尚未实现。阶段断点续跑、HIL、gateway transport 与 magpie 预设已有实现；统一 API spec 仍是 draft。生产锁定条件见 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)，不据此宣称生产接入就绪 |
 
 架构边界见[总览](docs/architecture/overview.md)，准确 transport 矩阵见[Provider 指南](docs/guides/providers.md)，未来安排见 [ROADMAP](ROADMAP.md)。
 
