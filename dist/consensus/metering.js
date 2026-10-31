@@ -204,6 +204,8 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
             usage.requestedModel = r.requestedModel;
             usage.reportedModel = r.reportedModel;
             usage.gatewayVisibility = r.source;
+            if (typeof r.upstreamReported === 'boolean')
+                usage.upstreamReported = r.upstreamReported;
             if (typeof r.responseId === 'string' && r.responseId)
                 usage.responseId = r.responseId;
             if (typeof r.attempts === 'number')

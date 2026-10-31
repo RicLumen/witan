@@ -34,6 +34,7 @@ class ReportedProvider implements AIProvider {
         usage: { input: 11, output: 7, cached: 2, reasoning: 3, basis: 'reported' },
         responseId: 'resp-1',
         source: 'direct',
+        upstreamReported: false,
       },
     };
   }
@@ -73,6 +74,7 @@ describe('meteredCall receipt recording', () => {
     expect(u.outputTokens).toBe(7);
     expect(u.usageSource).toBe('reported');
     expect(u.gatewayVisibility).toBe('direct');
+    expect(u.upstreamReported).toBe(false);
     expect(u.settled).toBe(11 + 7);
     expect(u.ok).toBe(true);
   });

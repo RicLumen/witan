@@ -551,6 +551,7 @@ describe('v2 usage 回执字段校验（S1 round-1 P2-3）', () => {
       { gatewayVisibility: 'proxy' },
       { reportedModel: '' },
       { attemptId: '' },
+      { upstreamReported: 'yes' },
     ]) {
       const s = stateFor('phase1');
       s.usage = [usageEntry(extra)];

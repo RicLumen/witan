@@ -13,25 +13,44 @@ export function receiptUsageLabel(receipt) {
         return receipt.source === 'gateway' ? '网关报告' : '回执报告';
     return receipt.usage.basis === 'estimated' ? '估算' : '未知';
 }
+export function receiptLabelFacts(receipt) {
+    return {
+        receiptUnreported: receipt.reportedModel === null,
+        upstreamUnreported: receipt.upstreamReported === false,
+        upstreamReportUnknown: receipt.source === 'gateway' && receipt.upstreamReported === undefined,
+    };
+}
+function receiptNotes(receipt) {
+    const facts = receiptLabelFacts(receipt);
+    const notes = [];
+    if (receipt.reportedModel !== null && receipt.reportedModel !== receipt.requestedModel)
+        notes.push('不一致');
+    if (facts.upstreamUnreported)
+        notes.push('上游未报');
+    if (facts.upstreamReportUnknown)
+        notes.push('上游是否报告未知');
+    return notes.map((note) => `（${note}）`).join('');
+}
 /**
  * One-line human rendering of a receipt, or null when absent.
  * Mismatch = reported model differs from requested (both present).
  * Missing usage numbers render as 未知, never zero.
+ * 「回执未报」「上游未报」「上游是否报告未知」 are separate notes.
  */
 export function formatReceipt(label, receipt) {
     if (!receipt)
         return null;
     const reported = receipt.reportedModel ?? '回执未报';
-    const mismatch = receipt.reportedModel !== null && receipt.reportedModel !== receipt.requestedModel ? '（不一致）' : '';
+    const notes = receiptNotes(receipt);
     const u = receipt.usage;
     if (u.basis === 'unknown')
-        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；用量未知`;
+        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知`;
     const parts = [`输入 ${u.input ?? '未知'}`, `输出 ${u.output ?? '未知'}`];
     if (u.cached !== undefined)
         parts.push(`缓存 ${u.cached}`);
     if (u.reasoning !== undefined)
         parts.push(`推理 ${u.reasoning}`);
-    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${mismatch}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）`;
+    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）`;
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export function collectV1Receipts(result) {
@@ -39,6 +58,7 @@ export function collectV1Receipts(result) {
     const push = (stage, participant, receipt) => {
         if (!receipt)
             return;
+        const facts = receiptLabelFacts(receipt);
         entries.push({
             stage,
             participant,
@@ -48,6 +68,10 @@ export function collectV1Receipts(result) {
             usage: receipt.usage,
             usageLabel: receiptUsageLabel(receipt),
             source: receipt.source,
+            ...(receipt.upstreamReported !== undefined ? { upstreamReported: receipt.upstreamReported } : {}),
+            receiptUnreported: facts.receiptUnreported,
+            upstreamUnreported: facts.upstreamUnreported,
+            upstreamReportUnknown: facts.upstreamReportUnknown,
         });
     };
     for (const round of result.rounds) {
@@ -58,6 +82,61 @@ export function collectV1Receipts(result) {
     push('verify', result.verification.verifier, result.verification.receipt);
     push('decide', result.decision.decidedBy, result.decision.receipt);
     return entries;
+}
+/** Project the v2 attempt ledger. Missing ledger (older results) is an empty list, not fabricated rows. */
+export function collectV2Receipts(usage) {
+    if (!usage)
+        return [];
+    return usage.map((row) => {
+        const hasReceipt = row.requestedModel !== undefined;
+        const reportedModel = row.reportedModel;
+        return {
+            attemptId: row.attemptId,
+            participant: row.provider,
+            cls: row.cls,
+            ...(row.requestedModel !== undefined ? { requestedModel: row.requestedModel } : {}),
+            ...(reportedModel !== undefined ? { reportedModel } : {}),
+            mismatch: typeof reportedModel === 'string' && row.requestedModel !== undefined && reportedModel !== row.requestedModel,
+            ...(row.gatewayVisibility !== undefined ? { source: row.gatewayVisibility } : {}),
+            ...(row.usageSource !== undefined ? { usageSource: row.usageSource } : {}),
+            ...(row.reportedInputTokens !== undefined ? { reportedInputTokens: row.reportedInputTokens } : {}),
+            ...(row.reportedOutputTokens !== undefined ? { reportedOutputTokens: row.reportedOutputTokens } : {}),
+            ...(row.reportedCachedTokens !== undefined ? { reportedCachedTokens: row.reportedCachedTokens } : {}),
+            ...(row.reportedReasoningTokens !== undefined ? { reportedReasoningTokens: row.reportedReasoningTokens } : {}),
+            ...(row.upstreamAttempts !== undefined ? { upstreamAttempts: row.upstreamAttempts } : {}),
+            ...(row.upstreamReported !== undefined ? { upstreamReported: row.upstreamReported } : {}),
+            receiptUnreported: hasReceipt && (reportedModel === null || reportedModel === undefined),
+            upstreamUnreported: hasReceipt && row.upstreamReported === false,
+            upstreamReportUnknown: hasReceipt && row.gatewayVisibility === 'gateway' && row.upstreamReported === undefined,
+            ok: row.ok,
+        };
+    });
+}
+/**
+ * Human line for one ledger row that carries a receipt. Rows that failed
+ * before a receipt (no requested model) are omitted. Reported token
+ * fields are copied; budget estimates are not rendered as receipt usage.
+ */
+export function formatLedgerReceipt(row) {
+    if (row.requestedModel === undefined)
+        return null;
+    const hasReportedNumbers = row.reportedInputTokens !== undefined
+        || row.reportedOutputTokens !== undefined
+        || row.reportedCachedTokens !== undefined
+        || row.reportedReasoningTokens !== undefined;
+    return formatReceipt(`${row.cls} ${row.provider}`, {
+        requestedModel: row.requestedModel,
+        reportedModel: row.reportedModel ?? null,
+        usage: {
+            ...(row.reportedInputTokens !== undefined ? { input: row.reportedInputTokens } : {}),
+            ...(row.reportedOutputTokens !== undefined ? { output: row.reportedOutputTokens } : {}),
+            ...(row.reportedCachedTokens !== undefined ? { cached: row.reportedCachedTokens } : {}),
+            ...(row.reportedReasoningTokens !== undefined ? { reasoning: row.reportedReasoningTokens } : {}),
+            basis: hasReportedNumbers ? 'reported' : 'unknown',
+        },
+        source: row.gatewayVisibility ?? 'unknown',
+        ...(row.upstreamReported !== undefined ? { upstreamReported: row.upstreamReported } : {}),
+    });
 }
 /** Observation-source label for display (S0 §Quota). */
 export function poolSourceLabel(source) {

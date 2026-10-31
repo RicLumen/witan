@@ -371,12 +371,12 @@ describe('R-03：弃权 quorum', () => {
     expect(result.status).toBe('blocked');
     if (result.status === 'blocked') expect(result.block_reason).toBe('quorum_not_met');
     // blocked 变体字段集锁定（base + protocol_version/status/consensus_level/
-    // block_reason/action_items；不带可选 authorized，故为 22 而非 completed 的 28）。
+    // block_reason/action_items/usage；不带可选 authorized）。
     expect(Object.keys(result).sort()).toEqual([
       'action_items', 'audit', 'block_reason', 'callsMade', 'confidence', 'conclusion',
       'consensus_level', 'degraded', 'dissent', 'finishedAt', 'gapsBlockConclusion',
       'informationGaps', 'participants', 'parseErrors', 'phases', 'protocol_version',
-      'risks', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic',
+      'risks', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic', 'usage',
     ].sort());
     expect(result.informationGaps).toEqual([]);
     expect(result.gapsBlockConclusion).toBe(false);
@@ -544,12 +544,12 @@ describe('R-12/R-21：独立支持与 deadlock', () => {
     });
     expect(result.status).toBe('deadlock');
     expect(result.consensus_level).toBeNull();
-    // deadlock 与 blocked 同一字段集（22 键；不带 authorized）。
+    // deadlock 与 blocked 同一字段集（含 usage；不带 authorized）。
     expect(Object.keys(result).sort()).toEqual([
       'action_items', 'audit', 'block_reason', 'callsMade', 'confidence', 'conclusion',
       'consensus_level', 'degraded', 'dissent', 'finishedAt', 'gapsBlockConclusion',
       'informationGaps', 'participants', 'parseErrors', 'phases', 'protocol_version',
-      'risks', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic',
+      'risks', 'startedAt', 'status', 'stop_reason', 'tokenUsage', 'topic', 'usage',
     ].sort());
     expect(result.informationGaps).toEqual([]);
     expect(result.gapsBlockConclusion).toBe(false);

@@ -133,10 +133,16 @@ describe('v1 receipt capture', () => {
     expect(aliceEntry.mismatch).toBe(true);
     expect(aliceEntry.reportedModel).toBe('served-alice');
     expect(aliceEntry.usageLabel).toBe('回执报告');
+    expect(aliceEntry.receiptUnreported).toBe(false);
+    expect(aliceEntry.upstreamUnreported).toBe(false);
+    expect(aliceEntry.upstreamReportUnknown).toBe(false);
     const bobEntry = entries.find((e) => e.participant === 'bob')!;
     expect(bobEntry.mismatch).toBe(false);
     expect(bobEntry.reportedModel).toBeNull();
     expect(bobEntry.usageLabel).toBe('未知');
+    expect(bobEntry.receiptUnreported).toBe(true);
+    expect(bobEntry.upstreamUnreported).toBe(false);
+    expect(bobEntry.upstreamReportUnknown).toBe(false);
     expect(entries.some((e) => e.stage === 'summarize')).toBe(true);
     expect(entries.some((e) => e.stage === 'verify')).toBe(true);
     expect(entries.some((e) => e.stage === 'decide')).toBe(true);
@@ -218,8 +224,47 @@ describe('v1 receipt capture', () => {
     expect(line).toContain('请求 gpt / 回执 gpt');
     expect(line).not.toContain('不一致');
     expect(line).toContain('网关报告');
-    expect(line).not.toMatch(/已证实|无 fallback|换模型|上游已报|上游未报/);
+    expect(line).toContain('上游是否报告未知');
+    expect(line).not.toMatch(/已证实|无 fallback|换模型|上游已报/);
+    expect(line).not.toContain('上游未报');
     expect(receipt.reportedModel).toBe('gpt');
+  });
+
+  it('keeps 回执未报, 上游未报, and 上游是否报告未知 as separate labels', () => {
+    const both = formatReceipt('a', {
+      requestedModel: 'm',
+      reportedModel: null,
+      usage: { basis: 'unknown' },
+      source: 'gateway',
+      upstreamReported: false,
+    })!;
+    expect(both).toContain('回执未报');
+    expect(both).toContain('上游未报');
+    expect(both).not.toContain('上游是否报告未知');
+
+    const unknown = formatReceipt('b', {
+      requestedModel: 'gpt',
+      reportedModel: 'gpt',
+      usage: { input: 1, output: 2, basis: 'reported' },
+      source: 'gateway',
+    })!;
+    expect(unknown).toContain('上游是否报告未知');
+    expect(unknown).not.toContain('回执未报');
+    expect(unknown).not.toContain('上游未报');
+    expect(unknown).not.toMatch(/上游已报|已证实/);
+
+    const proved = formatReceipt('c', {
+      requestedModel: 'gpt',
+      reportedModel: 'served',
+      usage: { input: 1, output: 2, basis: 'reported' },
+      source: 'gateway',
+      upstreamReported: true,
+    })!;
+    expect(proved).toContain('不一致');
+    expect(proved).not.toContain('上游是否报告未知');
+    expect(proved).not.toContain('上游未报');
+    expect(proved).not.toContain('回执未报');
+    expect(proved).not.toContain('上游已报');
   });
 
   it('renders cached / reasoning breakdowns when the receipt reports them（S1 round-1 P2-2）', () => {

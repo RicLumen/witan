@@ -1399,6 +1399,7 @@ export async function deliberateV2(
     parseErrors,
     callsMade: calls.total,
     tokenUsage: tokenUsage(),
+    usage,
     informationGaps: finalGaps,
     gapsBlockConclusion: finalGapsBlock,
     audit: audit.snapshot(),

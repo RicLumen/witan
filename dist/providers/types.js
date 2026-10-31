@@ -6,6 +6,13 @@
  * to a provider. See config/types.ts.
  */
 /**
+ * Chat JSON `upstream_reported`, when it is a boolean. Any other value
+ * is not proof the upstream reported or omitted the model.
+ */
+export function upstreamReportedFrom(value) {
+    return typeof value === 'boolean' ? value : undefined;
+}
+/**
  * One attempt with its receipt, for any provider. Providers with
  * chatWithReceipt use it; the rest run chat() once and get an honest
  * unknown-basis receipt (requested model known, reported model null,

@@ -122,7 +122,6 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 model: cfg.model ?? '',
                 baseURL: cfg.base_url,
                 effectiveReasoningEffort: effective,
-                receiptSource: cfg.receipt_source,
             });
             break;
         case 'mock':
@@ -224,7 +223,6 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 client,
                 incomingPath: chatRoute.incoming.path,
                 effectiveReasoningEffort: effective,
-                receiptSource: cfg.receipt_source ?? 'gateway',
                 checkConnection,
             });
             break;

@@ -1,4 +1,4 @@
-import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply, ReceiptSource } from '../types.js';
+import { type AIProvider, type ChatMessage, type ProviderStatus, type ProviderCallOptions, type ProviderReply } from '../types.js';
 export declare class OpenAICompatibleProvider implements AIProvider {
     readonly name: string;
     readonly transport = "openai-compatible";
@@ -9,24 +9,18 @@ export declare class OpenAICompatibleProvider implements AIProvider {
     private readonly baseURL?;
     private readonly effectiveReasoningEffort?;
     /**
-     * Receipt provenance. Explicitly configured by the caller (S2 sets
-     * 'gateway' when the participant's connection routes through a
-     * gateway). Undeclared: 'direct' only for the SDK's default endpoint
-     * (no custom baseURL); a custom baseURL is 'unknown' — it may point
-     * at a vendor endpoint, a relay, or a gateway, and witan must not
-     * assert directness without a source declaration (S1 round-1 P1-2).
+     * Receipt provenance is the transport's endpoint, not a config
+     * declaration (UAA-L06). 'direct' only for the SDK's default endpoint
+     * (no custom baseURL and no OPENAI_BASE_URL). A custom base URL is
+     * 'unknown': it may be a vendor, a relay, or a gateway, and a
+     * participant `receipt_source` must not relabel it.
      *
-     * The default is NOT snapshotted in the constructor: the SDK reads
-     * OPENAI_BASE_URL lazily at first client creation, so a
-     * construction-time snapshot could disagree with the endpoint the
-     * SDK actually uses (S1 round-3 P1). Instead the default is resolved
-     * in getClient(), at the same instant the SDK resolves its endpoint,
-     * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
-     * An explicit declaration always wins. Otherwise the source is resolved
-     * in getClient(), at first client creation: 'direct' only when no
-     * base URL is in play, 'unknown' for a custom endpoint.
+     * Resolved in getClient(), at the same instant the SDK resolves its
+     * endpoint, from the same inputs (explicit baseURL, then
+     * OPENAI_BASE_URL). Not snapshotted in the constructor: the SDK reads
+     * OPENAI_BASE_URL lazily at first client creation (S1 round-3 P1).
      */
-    private receiptSource;
+    private resolvedSource;
     private client;
     constructor(opts: {
         name: string;
@@ -34,7 +28,6 @@ export declare class OpenAICompatibleProvider implements AIProvider {
         model: string;
         baseURL?: string;
         effectiveReasoningEffort?: string;
-        receiptSource?: ReceiptSource;
     });
     /** Receipt source resolved when the client is first created. */
     private resolvedReceiptSource;

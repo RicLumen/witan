@@ -10,6 +10,7 @@
  * because it lacks model discovery.
  */
 import OpenAI from 'openai';
+import { upstreamReportedFrom } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { assertCompleteGeneration } from './stop-reason.js';
@@ -23,24 +24,18 @@ export class OpenAICompatibleProvider {
     baseURL;
     effectiveReasoningEffort;
     /**
-     * Receipt provenance. Explicitly configured by the caller (S2 sets
-     * 'gateway' when the participant's connection routes through a
-     * gateway). Undeclared: 'direct' only for the SDK's default endpoint
-     * (no custom baseURL); a custom baseURL is 'unknown' — it may point
-     * at a vendor endpoint, a relay, or a gateway, and witan must not
-     * assert directness without a source declaration (S1 round-1 P1-2).
+     * Receipt provenance is the transport's endpoint, not a config
+     * declaration (UAA-L06). 'direct' only for the SDK's default endpoint
+     * (no custom baseURL and no OPENAI_BASE_URL). A custom base URL is
+     * 'unknown': it may be a vendor, a relay, or a gateway, and a
+     * participant `receipt_source` must not relabel it.
      *
-     * The default is NOT snapshotted in the constructor: the SDK reads
-     * OPENAI_BASE_URL lazily at first client creation, so a
-     * construction-time snapshot could disagree with the endpoint the
-     * SDK actually uses (S1 round-3 P1). Instead the default is resolved
-     * in getClient(), at the same instant the SDK resolves its endpoint,
-     * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
-     * An explicit declaration always wins. Otherwise the source is resolved
-     * in getClient(), at first client creation: 'direct' only when no
-     * base URL is in play, 'unknown' for a custom endpoint.
+     * Resolved in getClient(), at the same instant the SDK resolves its
+     * endpoint, from the same inputs (explicit baseURL, then
+     * OPENAI_BASE_URL). Not snapshotted in the constructor: the SDK reads
+     * OPENAI_BASE_URL lazily at first client creation (S1 round-3 P1).
      */
-    receiptSource;
+    resolvedSource;
     client = null;
     constructor(opts) {
         this.name = opts.name;
@@ -48,16 +43,14 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey;
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-        this.receiptSource = opts.receiptSource;
     }
     /** Receipt source resolved when the client is first created. */
     resolvedReceiptSource() {
-        const current = this.receiptSource;
-        if (current !== undefined)
-            return current;
+        if (this.resolvedSource !== undefined)
+            return this.resolvedSource;
         const effectiveBaseURL = this.baseURL ?? process.env.OPENAI_BASE_URL;
         const source = effectiveBaseURL ? 'unknown' : 'direct';
-        this.receiptSource = source;
+        this.resolvedSource = source;
         return source;
     }
     getClient() {
@@ -107,6 +100,7 @@ export class OpenAICompatibleProvider {
         }
         const choice = result.choices[0];
         const usage = result.usage;
+        const upstreamReported = upstreamReportedFrom(result.upstream_reported);
         // Built before the stop check so a truncated completion still
         // carries reported usage. The partial text is not copied onto it.
         const receipt = {
@@ -121,6 +115,7 @@ export class OpenAICompatibleProvider {
             },
             responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
             source: this.resolvedReceiptSource(),
+            ...(upstreamReported !== undefined ? { upstreamReported } : {}),
         };
         // length / content_filter (and max_tokens, the same limit under
         // another name) are incomplete. The partial text is not an answer.

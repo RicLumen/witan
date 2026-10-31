@@ -1,4 +1,5 @@
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { upstreamReportedFrom, } from '../types.js';
 import { assertCompleteGeneration } from './stop-reason.js';
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
@@ -26,7 +27,6 @@ export class GatewayApiProvider {
     client;
     incomingPath;
     effectiveReasoningEffort;
-    receiptSource;
     checkConnection;
     constructor(opts) {
         this.name = opts.name;
@@ -34,7 +34,6 @@ export class GatewayApiProvider {
         this.client = opts.client;
         this.incomingPath = opts.incomingPath;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
-        this.receiptSource = opts.receiptSource;
         this.checkConnection = opts.checkConnection;
     }
     async chat(messages, systemPrompt, options) {
@@ -74,6 +73,9 @@ export class GatewayApiProvider {
         }
         const choice = parsed.choices?.[0];
         const usage = parsed.usage;
+        const upstreamReported = upstreamReportedFrom(parsed.upstream_reported);
+        // This transport is the gateway. The receipt source is that fact.
+        // A participant receipt_source does not relabel it (UAA-L06).
         const receipt = {
             requestedModel: this.model,
             reportedModel: typeof parsed.model === 'string' && parsed.model ? parsed.model : null,
@@ -85,8 +87,9 @@ export class GatewayApiProvider {
                 basis: usage ? 'reported' : 'unknown',
             },
             responseId: typeof parsed.id === 'string' && parsed.id ? parsed.id : undefined,
-            source: this.receiptSource ?? 'unknown',
+            source: 'gateway',
             attempts: res.attempts,
+            ...(upstreamReported !== undefined ? { upstreamReported } : {}),
         };
         assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
         const text = choice?.message?.content ?? '';

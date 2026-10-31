@@ -75,8 +75,9 @@ describe('jobToResult runtime_metadata exposure (spec §5)', () => {
     const out = jobToResult(job);
     expect(Object.keys(out).sort()).toEqual([
       ...baseKeys, 'consensus_level', 'gaps_block_conclusion', 'information_gaps',
-      'protocol', 'protocol_version', 'status_v2', 'v2_result',
+      'protocol', 'protocol_version', 'receipts', 'status_v2', 'v2_result',
     ].sort());
+    expect(out.receipts).toEqual([]);
     expect(out.v2_result).toBe(v2); // byte-identical passthrough, not a copy
     expect(out.runtime_metadata).toEqual(META);
     expect(out.quota_pools).toBeNull(); // job literal carries no settlement capture
@@ -443,17 +444,17 @@ describe('config → generation integration (acceptance §9)', () => {
     expect(cap.unmatched).toEqual([]);
 
     // Native-shape regression (§11, round-1 P2): the REAL completed
-    // v2 result carries exactly its pre-slice field set (the base
-    // fields + the completed-variant fields; `authorized` is
-    // materialized on every completed result, null unless the
-    // plurality_decider path set it), and projecting it through
-    // jobToResult leaves it untouched, by identity.
+    // v2 result carries the base fields, the completed-variant fields,
+    // and `usage` (the attempt ledger UAA-L15 projects). `authorized`
+    // is materialized on every completed result, null unless the
+    // plurality_decider path set it. jobToResult leaves the object
+    // untouched, by identity.
     expect(Object.keys(result).sort()).toEqual([
       'action_items', 'audit', 'authorized', 'callsMade', 'confidence', 'confirmation', 'consensus_level',
       'conclusion', 'decision_rationale', 'degraded', 'dissent', 'finishedAt', 'gapsBlockConclusion',
       'informationGaps', 'material_hash', 'material_version', 'parseErrors', 'participants', 'phases',
       'protocol_version', 'quorum', 'risks', 'selected_direction_id', 'startedAt', 'status', 'stop_reason',
-      'tokenUsage', 'topic',
+      'tokenUsage', 'topic', 'usage',
     ].sort());
     const beforeV2 = JSON.stringify(result);
     const projectedV2 = jobToResult({

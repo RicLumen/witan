@@ -248,6 +248,15 @@ interface ConsensusResultBase {
     audit: ConsensusAudit;
     startedAt: string;
     finishedAt: string;
+    /**
+     * Attempt ledger (UAA-L15): the records meteredCall appended during
+     * this run. CLI and MCP project receipts from this array. Optional
+     * only so a result written before the field existed still type-checks
+     * at the projection boundary; a run that returns from deliberateV2
+     * always sets it. Imported inline so this module does not value-import
+     * metering (metering's audit types already depend on this file).
+     */
+    usage?: import('./metering.js').AttemptUsage[];
 }
 export interface ConsensusResultCompleted extends ConsensusResultBase {
     status: 'completed';
