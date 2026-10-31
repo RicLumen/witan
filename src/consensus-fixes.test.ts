@@ -1338,7 +1338,10 @@ describe('R3：四个 P1 的状态与终态回归', () => {
       for (const d of result.dissent) expect(prompt).toContain(d.strongest_argument_ref);
     } else {
       expect(result.status).toBe('blocked');
-      if (result.status === 'blocked') expect(result.block_reason).toBe('validation_failed');
+      if (result.status === 'blocked') {
+        expect(result.block_reason).toBe('validation_failed');
+        expect(result.stop_reason).toBe('validation_failed');
+      }
       expect(result.conclusion).toContain('d-03');
       expect(result.action_items).toEqual([]);
     }
@@ -1553,6 +1556,102 @@ describe('R3：四个 P1 的状态与终态回归', () => {
     expect(result.audit.events.some((e) => e.kind === 'risk_transition' && e.data.to === 'accepted')).toBe(false);
     expect(trace.some((c) => c.marker === 'phase-6-confirm')).toBe(false);
   });
+});
+
+describe('Phase 5：兼任审议者的 decider 不引用自己的投票理由', () => {
+  it('本人是某方向唯一 ballot_reason 时，展示回退引用且不因 No self-approval 失败', async () => {
+    const sole = 'CAROL-ONLY-BALLOT-REASON';
+    const p1 = {
+      alice: proposalJson('SUMMARY-A', '缓存优先方案', '风险 A', { goal: '降低读延迟' }),
+      bob: proposalJson('SUMMARY-B', '队列削峰方案', '风险 B', { goal: '削平写入峰值' }),
+      carol: proposalJson('SUMMARY-C', '限流降级方案', '风险 C', { goal: '限制突发流量' }),
+    };
+    const ballot = (own: string, ranked: string[], reasons: Record<string, string>) =>
+      scripted({
+        '[witan-v2:phase-2-ballot]': (messages) => {
+          const text = messages.map((m) => m.content).join('\n');
+          const labelOf = (tag: string): string => {
+            const parts = text.split(/--- (\S+) ---/);
+            for (let i = 1; i + 1 < parts.length; i += 2) {
+              if (parts[i + 1].includes(tag)) return parts[i];
+            }
+            throw new Error(`label not found for ${tag}`);
+          };
+          const labels = ranked.map(labelOf);
+          if (labels.includes(labelOf(own))) throw new Error('mock voted for self');
+          const scores = Object.fromEntries(labels.map((l, i) => [l, 9 - i * 2]));
+          const reasonOut = Object.fromEntries(Object.entries(reasons).map(([tag, why]) => [labelOf(tag), why]));
+          return json({ ranked: labels, scores, reasons: reasonOut, reason: '按目标匹配' });
+        },
+      });
+    let phase5 = '';
+    const select = scripted({
+      '[witan-v2:phase-5-select]': (messages) => {
+        const text = messages.map((m) => m.content).join('\n');
+        phase5 = text;
+        const viableIds = [...text.matchAll(/--- 方向 (d-\d+)：/g)].map((m) => m[1]);
+        const selectId = 'd-01';
+        const selTop1Match = text.match(new RegExp(`--- 方向 ${selectId}：[^（]*（top-1 票数 (\\d+)`));
+        const selTop1 = selTop1Match ? parseInt(selTop1Match[1], 10) : 0;
+        const filteredSection = text.split('潜在受保护异议')[1]?.split('规则：')[0] ?? '';
+        const filteredIds = [...filteredSection.matchAll(/- (d-\d+)（top-1 票数 (\d+)）/g)]
+          .filter((m) => parseInt(m[2], 10) >= 0.7 * selTop1)
+          .map((m) => m[1]);
+        const required = [
+          ...viableIds.filter((id) => id !== selectId),
+          ...filteredIds.filter((id) => !viableIds.includes(id)),
+        ];
+        const dissent = required.map((did) => {
+          const section = text.split(`=== 方向 ${did} 的异议证据 ===`)[1]?.split(/=== 方向 |潜在受保护异议/)[0] ?? '';
+          const reasonRefs = [...section.matchAll(/ev:[\w:-]*reason:\d+/g)].map((x) => x[0]);
+          const goal = `ev:${did}:field:goal`;
+          return {
+            direction_id: did,
+            // 只引用证据区里看到的投票理由；没有他人理由时才用 goal 回退。
+            strongest_argument_ref: reasonRefs[0] ?? goal,
+            rejected_because: `经评估，${did} 不如 ${selectId}。`,
+          };
+        });
+        return json({
+          selected_direction_id: selectId,
+          decision_rationale: '限流降级在精修后更稳妥，能压住突发流量；队列方案的最强论点已经逐项比较，其峰值收益不足以改变选择，故采用限流方案。',
+          final_action_package: {
+            conclusion: '选择限流降级',
+            action_items: [{ id: 'a-01', text: '执行限流降级', owner: 'executor', risk_refs: [] }],
+            confidence: 'high',
+          },
+          dissent,
+        });
+      },
+    });
+    const mk = (id: keyof typeof p1, own: string, ranked: string[], reasons: Record<string, string>, extra: ((i: number, m: ChatMessage[]) => string)[] = []) =>
+      new MockProvider(id, {
+        replies: combine(
+          scripted({ '[witan-v2:phase-1-proposal]': () => p1[id] }),
+          ballot(own, ranked, reasons),
+          advocateReply(null),
+          criticReply(),
+          confirmReply('accept'),
+          ...extra,
+        ),
+      });
+    const mocks: Record<string, MockProvider> = {
+      alice: mk('alice', 'SUMMARY-A', ['SUMMARY-C', 'SUMMARY-B'], { 'SUMMARY-C': 'ALICE-REASON-FOR-C' }),
+      bob: mk('bob', 'SUMMARY-B', ['SUMMARY-C', 'SUMMARY-A'], { 'SUMMARY-C': 'BOB-REASON-FOR-C' }),
+      carol: mk('carol', 'SUMMARY-C', ['SUMMARY-B', 'SUMMARY-A'], { 'SUMMARY-B': sole }, [select]),
+    };
+    const result = await deliberateV2('topic', baseConfig({ K_select: 2 }), {
+      createProvider: (id) => mocks[id],
+    });
+    expect(phase5).not.toContain(sole);
+    expect(phase5).toContain('ev:d-02:field:goal');
+    expect(result.parseErrors.some((e) => e.includes('来自 decider'))).toBe(false);
+    expect(result.status, result.conclusion).toBe('completed');
+    if (result.status === 'completed') {
+      const item = result.dissent.find((d) => d.direction_id === 'd-02');
+      expect(item?.strongest_argument_ref).toBe('ev:d-02:field:goal');
+    }
+  }, 90000);
 });
 
 describe('v2 owns runtime quotas', () => {
