@@ -160,6 +160,7 @@ export async function runSmoke({ cliPath = defaultCliPath, requestTimeoutMs = 30
     } while (['running', 'timeout'].includes(final.status));
     assert.deepEqual(Object.keys(final).sort(), ['job_id', 'status', 'progress', 'started_at', 'finished_at',
       'protocol', 'topic', 'conclusion', 'confidence', 'dissent', 'action_items', 'participants',
+      'participant_labels',
       'stages', 'calls_made', 'parse_errors', 'verification_status', 'runtime_metadata',
       // S1: v1 projection carries receipts (requested / reported per stage).
       'receipts',
