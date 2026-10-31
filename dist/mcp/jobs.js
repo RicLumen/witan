@@ -941,6 +941,7 @@ export function jobToResult(job, persistence) {
         dissent: r.decision.dissent,
         action_items: r.actionItems,
         participants: r.participants,
+        participant_labels: r.participantLabels ?? {},
         stages: r.stages,
         calls_made: r.callsMade,
         parse_errors: r.parseErrors,

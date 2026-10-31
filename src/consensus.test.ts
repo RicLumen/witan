@@ -16,6 +16,7 @@ import {
   checkQuorum,
   computeConsensusLevel,
   majorityProtected,
+  confirmationVoteLines,
   materialHash,
   rankCandidates,
   requiredDissentIds,
@@ -325,7 +326,7 @@ const criticPassReply = () =>
 
 const confirmAcceptReply = () =>
   scripted({
-    '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [] }),
+    '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [], reason: '确认该行动包可执行' }),
   });
 
 /** 合并多个 scripted handler（同一 participant 在多阶段被调用）。 */
@@ -452,9 +453,15 @@ describe('端到端（mock provider）：M=1 → host 组装 → 全员确认', 
 });
 
 describe('Phase 6 信息缺口（端到端）', () => {
+  it('prints a gaps-block accept as an abstain with its reason', () => {
+    expect(confirmationVoteLines([{
+      voter: 'bob', vote: 'abstain', submitted_vote: 'accept', reason: '缺数据', gaps_block_conclusion: true,
+    }])).toEqual(['- bob: abstain (submitted accept; gaps block the conclusion) — 缺数据']);
+  });
+
   const confirmGapsReply = (gaps: unknown, flag: boolean) =>
     scripted({
-      '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [], information_gaps: gaps, gaps_block_conclusion: flag }),
+      '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [], reason: '确认该行动包可执行', information_gaps: gaps, gaps_block_conclusion: flag }),
     });
   // 与上组 e2e 相同的 3 人剧本，只换 Phase 6 确认回复。
   const gapMocks = (confirmById: Record<string, ReturnType<typeof confirmAcceptReply>>) => ({
@@ -502,12 +509,17 @@ describe('Phase 6 信息缺口（端到端）', () => {
       createProvider: (id) => (mocks as Record<string, MockProvider>)[id],
     });
     expect(result.status).toBe('completed');
-    expect(result.consensus_level).toBe('unanimous');
+    // bob accepted and set gaps_block_conclusion, so that ballot is an abstain. A=2/3 is supermajority, not unanimous.
+    expect(result.consensus_level).toBe('supermajority');
+    if (result.status === 'completed') expect(result.confirmation.A).toBe(2);
+    expect(result.confirmation_votes.find((v) => v.voter === 'bob')).toMatchObject({
+      vote: 'abstain', submitted_vote: 'accept', gaps_block_conclusion: true, reason: '确认该行动包可执行',
+    });
     expect(result.informationGaps).toHaveLength(2);
     expect(result.informationGaps.map((g) => g.id)).toEqual(['gap-1', 'gap-2']);
     expect(result.informationGaps[0]).toMatchObject({ question: 'QPS 上限是多少？', why_needed: '容量方案无法取舍', suggested_source: 'docs/limits.md' });
     expect(result.gapsBlockConclusion).toBe(true);
-    // v2 分歧（spec）：flag 不改变自身 status 与行动项，闭环由 host 读 flag 驱动。
+    // flag 不改 status 枚举，也不清空行动项。赞成票被改计为弃权后，等级可以下降。
     expect(result.action_items).toHaveLength(2);
   }, 60000);
 

@@ -9,10 +9,13 @@
  * over. A participant never sees its own previous text, and never sees
  * anything older than the immediately previous round.
  *
- * Anonymity scope (R12): cross-exam labels are re-mapped per round per
- * recipient (观点A/B/C, freshly shuffled). This is pseudonymity against
- * label bias, not strong anonymity — writing style can still leak identity,
- * and post-processing stages see real participant IDs for audit.
+ * Anonymity scope (R12): each deliberator gets one anonymous tag for the
+ * whole run (观点A/B/…, shuffled once at start and restored from the
+ * checkpoint). Cross-exam, later rounds, and the summarizer/verifier/decider
+ * transcript all use those tags. The id→label map is only on the result
+ * (and the checkpoint, so resume does not reshuffle). This is pseudonymity
+ * against label bias, not strong anonymity — writing style can still leak
+ * identity.
  *
  * Checkpoint & resume (item 4, slice 1): phase-boundary checkpoints
  * (preflight, each round, summarize, verify) plus a memory-only

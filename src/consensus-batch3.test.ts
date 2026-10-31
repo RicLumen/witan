@@ -167,6 +167,7 @@ function scenario(options: {
     'risk-disposition': () => json({ risk_decisions: [] }),
     'phase-6-confirm': () => json(options.confirmation ?? {
       vote: options.authorize && id !== 'bob' ? 'reject' : 'accept', risk_refs: [], new_risks: [],
+      reason: options.authorize && id !== 'bob' ? '反对该行动包' : '确认该行动包可执行',
     }),
     'phase-6-authorize': () => json({ verdict: 'authorize', reason: options.reason }),
   }).map(([phase, reply]) => [marker(phase), (messages: ChatMessage[]) => {
@@ -195,6 +196,8 @@ describe('batch 3: confirmation validation', () => {
     { vote: 'accept', risk_refs: [], new_risks: [{ text: 'risk', severity: 'bogus' }] },
     { vote: 'accept', risk_refs: [], new_risks: [null] },
     { vote: 'accept', risk_refs: [], new_risks: [{ text: 'x'.repeat(2001), severity: 'minor' }] },
+    { vote: 'accept', risk_refs: [], new_risks: [], reason: '' },
+    { vote: 'accept', risk_refs: [], new_risks: [], reason: 'x'.repeat(101) },
   ])('ignores malformed confirmations: %j', async (confirmation) => {
     const fixture = scenario({ confirmation });
     const result = await fixture.run();
@@ -217,6 +220,7 @@ describe('batch 3: confirmation validation', () => {
   it('registers each valid confirmation risk once, with no phantom audit events', async () => {
     const result = await scenario({ confirmation: {
       vote: 'accept', risk_refs: [riskId], new_risks: [{ text: 'new minor concern', severity: 'minor' }],
+      reason: '确认该行动包可执行',
     } }).run();
     expect(result.status, JSON.stringify({ conclusion: result.conclusion, errors: result.parseErrors })).toBe('completed');
     const registrations = result.audit.events.filter((e) => e.kind === 'risk_registered');

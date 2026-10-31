@@ -112,20 +112,10 @@ export interface CriticOutput {
 export type GrayVerdict = 'same' | 'different' | 'uncertain';
 /** decider 授权输出。 */
 export type AuthorizeVerdict = 'authorize' | 'refuse' | 'undecidable';
-/** Phase 5 decider 选择输出（含 §6 dissent 三字段与风险处置）。 */
+/** Phase 5 decider 选择输出（含 §6 dissent 三字段与风险处置）。最终行动包由 host 组装，不在此输出。 */
 export interface DeciderSelectOutput {
     selected_direction_id?: string;
     decision_rationale?: string;
-    final_action_package?: {
-        conclusion?: string;
-        action_items?: {
-            id?: string;
-            text?: string;
-            owner?: string;
-            risk_refs?: string[];
-        }[];
-        confidence?: string;
-    };
     undecidable?: boolean;
     undecidable_reason?: string;
     /** §6：每个被否决/受保护异议方向逐项回应（三字段必填）。 */
@@ -146,6 +136,18 @@ export type ConsensusLevel = 'unanimous' | 'supermajority' | 'plurality_decider'
 export type BlockReason = 'quorum_not_met' | 'no_candidates' | 'budget_exhausted' | 'provider_failure' | 'undecidable' | 'validation_failed';
 /** 停止原因（§3 / §6）。校验失败用 validation_failed，不得记成 quorum_failed。 */
 export type StopReason = 'confirmed' | 'undecidable' | 'no_actionable_issues' | 'budget_exhausted' | 'round_cap' | 'quorum_failed' | 'validation_failed';
+/**
+ * One Phase 6 confirmation ballot as tallied.
+ * `vote` is what counted. An accept that also set gaps_block_conclusion
+ * is stored as abstain; `submitted_vote` keeps the model's own word.
+ */
+export interface ConfirmationVote {
+    voter: string;
+    vote: 'accept' | 'reject' | 'abstain';
+    submitted_vote: 'accept' | 'reject' | 'abstain';
+    reason: string;
+    gaps_block_conclusion: boolean;
+}
 /** 最终行动项（result-v2）。 */
 export interface ConsensusActionItem {
     id: string;
@@ -245,6 +247,11 @@ interface ConsensusResultBase {
     informationGaps: InformationGap[];
     /** 任一最终确认投票人置 true ⇒ true（或聚合）。 */
     gapsBlockConclusion: boolean;
+    /**
+     * Final-round confirmation ballots (voter, tallied vote, submitted vote, reason).
+     * Empty when Phase 6 did not record a ballot. Always present.
+     */
+    confirmation_votes: ConfirmationVote[];
     audit: ConsensusAudit;
     startedAt: string;
     finishedAt: string;

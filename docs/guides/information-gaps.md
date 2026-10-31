@@ -29,9 +29,9 @@ v1 与 v2 的终态结果都恒带两个必填字段：
 | 字段 | v1 | v2 |
 | --- | --- | --- |
 | `informationGaps: InformationGap[]` | 有缺口时列出，无缺口为 `[]` | 同左 |
-| `gapsBlockConclusion: boolean` | true ⇒ 结论降为 `partial`，`actionItems` 强制为空 | true ⇒ **不改变**自身 `status` 与 `action_items` |
+| `gapsBlockConclusion: boolean` | true ⇒ 结论降为 `partial`，`actionItems` 强制为空 | true ⇒ **不改** status 枚举，也**不清空** `action_items`。同时 accept 的那张确认票按弃权计，共识等级可以因此下降 |
 
-v2 的分歧是有意的：v2 的 status union 没有 partial，且 completed 构造器强制非空行动项，所以 flag 不改 v2 自身形态——flag 与缺口随结果暴露，**由 host 决定是否补料**。v1 的 partial + 清空是同一保守方向在 v1 结果形态下的表达。两种形态下 host 的闭环动作是一样的：flag 为 true 就不要直接执行结论。
+v2 不新增 status：union 没有 partial，completed 仍要求非空行动项，所以 flag 不改 status、也不清空行动项。一张确认票同时 accept 且 flag 为 true 时，按弃权计票，等级按既有规则下降。flag 与缺口随结果暴露，**由 host 决定是否补料**。v1 的 partial + 清空是同一保守方向在 v1 结果形态下的表达。两种形态下 host 的闭环动作是一样的：flag 为 true 就不要直接执行结论。
 
 ## Host 闭环（推荐流程）
 

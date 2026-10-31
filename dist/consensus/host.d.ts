@@ -1,5 +1,7 @@
-import type { ConsensusLevel, ProposalV1, ValidBallot } from './types.js';
+import type { ConfirmationVote, ConsensusLevel, ProposalV1, ValidBallot } from './types.js';
 import type { InformationGap } from '../deliberation/output.js';
+/** Markdown lines for a v2 confirmation ballot list. */
+export declare function confirmationVoteLines(votes: ConfirmationVote[]): string[];
 /** 确定性 JSON 序列化（键排序），用于哈希。 */
 export declare function canonicalize(value: unknown): string;
 export declare function sha256Hex(input: string): string;

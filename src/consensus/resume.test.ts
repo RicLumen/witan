@@ -105,14 +105,14 @@ const criticPassReply = () =>
 
 const confirmAcceptReply = () =>
   scripted({
-    '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [] }),
+    '[witan-v2:phase-6-confirm]': () => json({ vote: 'accept', risk_refs: [], new_risks: [], reason: '确认该行动包可执行' }),
   });
 
 /** 确认时报告一个新风险：进 pendingRisks，不进快照（R-15）。 */
 const confirmAcceptWithRiskReply = () =>
   scripted({
     '[witan-v2:phase-6-confirm]': () =>
-      json({ vote: 'accept', risk_refs: [], new_risks: [{ text: '确认中发现的新风险', severity: 'major' }] }),
+      json({ vote: 'accept', risk_refs: [], new_risks: [{ text: '确认中发现的新风险', severity: 'major' }], reason: '确认该行动包可执行' }),
   });
 
 function combine(...fns: ((i: number, m: ChatMessage[]) => string)[]) {

@@ -21,6 +21,7 @@ import type { EffortDiagnostic } from '../models/catalog.js';
 import type { CallSnapshot, DocumentManifest } from '../admission/manifest.js';
 import { manifestIdForEntries } from '../admission/manifest.js';
 import type {
+  ConfirmationVote,
   ConsensusActionItem,
   ConsensusDissent,
   ConsensusV2Config,
@@ -184,6 +185,12 @@ export interface V1CheckpointState {
   parseErrors: string[];
   degraded: { id: string; reason?: string; detail?: string }[];
   startedAt: string;
+  /**
+   * id → anonymous tag, assigned once for the run. Absent on checkpoints
+   * written before the map existed; resume then assigns a fresh map for
+   * remaining model-facing text. Present maps are reused verbatim.
+   */
+  participantLabels?: Record<string, string>;
 }
 
 /** v2 direction in checkpoint (serialized) form: authorSet is a string[] on disk, a Set in memory. */
@@ -284,6 +291,11 @@ export interface V2CheckpointState {
   level?: 'unanimous' | 'supermajority' | 'plurality_decider';
   /** Present (possibly null) on a phase6 checkpoint: null = level granted without an authorize call. */
   authorized?: 'authorize' | 'refuse' | 'undecidable' | null;
+  /**
+   * Final-round confirmation ballots. Absent on checkpoints written before
+   * the field existed; resume then reports an empty list.
+   */
+  confirmVotes?: ConfirmationVote[];
 }
 
 interface CheckpointBase {
@@ -776,6 +788,17 @@ export function validateV1CheckpointState(v: unknown, phase: string, maxRounds: 
   for (const e of v.parseErrors as unknown[]) {
     if (typeof e !== 'string') fail('v1 state.parseErrors must be string[]');
   }
+  if (v.participantLabels !== undefined) {
+    if (!isObj(v.participantLabels)) fail('v1 state.participantLabels must be an object');
+    const seen = new Set<string>();
+    for (const [id, label] of Object.entries(v.participantLabels)) {
+      if (!id || typeof label !== 'string' || !label.trim()) {
+        fail('v1 state.participantLabels must map a participant id to a non-empty label');
+      }
+      if (seen.has(label)) fail(`v1 state.participantLabels has duplicate label "${label}"`);
+      seen.add(label);
+    }
+  }
   for (let i = 0; i < (v.degraded as unknown[]).length; i++) {
     const d = (v.degraded as unknown[])[i];
     if (!isObj(d) || typeof d.id !== 'string' || !d.id ||
@@ -1026,7 +1049,7 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
     ['selectedDirectionId', 4], ['decisionRationale', 4], ['finalPkg', 4],
     ['dissentItems', 4], ['mergedIds', 4], ['snapshot', 4], ['material_hash', 4], ['materialVersion', 4],
     ['confirmRound', 5], ['revotesUsed', 5], ['finalA', 5], ['respondents', 5],
-    ['accepts', 5], ['level', 5], ['authorized', 5],
+    ['accepts', 5], ['confirmVotes', 5], ['level', 5], ['authorized', 5],
   ];
   for (const [field, minIdx] of FUTURE_FIELDS) {
     if (phaseIdx < minIdx && (v as Record<string, unknown>)[field] !== undefined) {
@@ -1293,6 +1316,22 @@ export function validateV2CheckpointState(v: unknown, phase: string): V2Checkpoi
     if ((v.accepts as string[]).length !== v.finalA) fail('v2 state.finalA must equal accepts.length');
     if ((v.accepts as string[]).length > (v.respondents as number)) fail('v2 state.accepts must not exceed respondents');
     if ((v.respondents as number) > frozenE.length) fail('v2 state.respondents must not exceed frozenE.length');
+    if (v.confirmVotes !== undefined) {
+      if (!Array.isArray(v.confirmVotes)) fail('v2 state.confirmVotes must be an array');
+      const seenVoters = new Set<string>();
+      for (let i = 0; i < (v.confirmVotes as unknown[]).length; i++) {
+        const vote = (v.confirmVotes as unknown[])[i];
+        const reason = isObj(vote) && typeof vote.reason === 'string' ? vote.reason : '';
+        if (!isObj(vote) || typeof vote.voter !== 'string' || !frozenE.includes(vote.voter) ||
+            (vote.vote !== 'accept' && vote.vote !== 'reject' && vote.vote !== 'abstain') ||
+            (vote.submitted_vote !== 'accept' && vote.submitted_vote !== 'reject' && vote.submitted_vote !== 'abstain') ||
+            !reason.trim() || [...reason].length > 100 || typeof vote.gaps_block_conclusion !== 'boolean') {
+          fail(`v2 state.confirmVotes[${i}] must be { voter, vote, submitted_vote, reason (1–100 chars), gaps_block_conclusion }`);
+        }
+        if (seenVoters.has(vote.voter)) fail(`v2 state.confirmVotes has duplicate voter "${vote.voter}"`);
+        seenVoters.add(vote.voter);
+      }
+    }
     if (!['unanimous', 'supermajority', 'plurality_decider'].includes(v.level as string)) {
       fail('v2 state.level must be unanimous|supermajority|plurality_decider (a null level never reaches final_validation)');
     }

@@ -10,6 +10,7 @@ import { loadConfig, validateConfig, defaultConfigPath } from './config/loader.j
 import { DEFAULT_CONFIG } from './config/types.js';
 import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';
+import { confirmationVoteLines } from './consensus/host.js';
 import { formatLedgerReceipt, formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic } from './models/catalog.js';
 import { killAllCliChildren } from './providers/cli/base.js';
@@ -536,6 +537,9 @@ async function runDeliberateV2(topic, config, opts, scheduler, signal, ledger) {
             `## Action items`, ``,
             ...result.action_items.map((a) => `- [${a.id}] ${a.text} (owner: ${a.owner})`),
             ``,
+            `## Confirmation votes`, ``,
+            ...(result.confirmation_votes.length ? confirmationVoteLines(result.confirmation_votes) : ['(none)']),
+            ``,
         ];
         writeFileSync(opts.report, lines.join('\n'));
         console.log(`Report saved to ${opts.report}`);
@@ -551,6 +555,10 @@ function renderReport(result, effortDiags = []) {
         `Stages: ${result.stages.map((s) => `${s.stage}=${s.status}`).join(', ')}`,
         ``,
     ];
+    const labelRows = Object.entries(result.participantLabels);
+    if (labelRows.length > 0) {
+        lines.push('## Anonymous labels', '', ...labelRows.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, label]) => `- ${label}: ${id}`), '');
+    }
     if (effortDiags.length) {
         lines.push('## Configuration (reasoning_effort)', '', ...effortDiags.map((d) => `- ${formatEffortDiagnostic(d)}`), '');
     }

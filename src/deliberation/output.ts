@@ -86,6 +86,12 @@ export interface DeliberationResult {
   status: 'completed' | 'partial' | 'blocked';
   stages: StageStatus[];
   participants: string[];
+  /**
+   * id → anonymous tag for this run (观点A/B/…). Models see only the tags.
+   * The host uses this map to read the transcript. Always present; {} when
+   * the run blocked before a roster existed.
+   */
+  participantLabels: Record<string, string>;
   /** The roster's summarizer id (receipt attribution for the summarize stage). */
   summarizer?: string;
   degraded: { id: string; reason?: string; detail?: string }[];

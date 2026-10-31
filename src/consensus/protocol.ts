@@ -24,6 +24,7 @@ import {
   type AuthorizeVerdict,
   type BallotV1,
   type BlockReason,
+  type ConfirmationVote,
   type ConsensusActionItem,
   type ConsensusDissent,
   type ConsensusLevel,
@@ -1211,6 +1212,7 @@ export async function deliberateV2(
   let finalA!: number;
   let respondents!: number;
   let accepts!: string[];
+  let confirmVotes: ConfirmationVote[] = [];
   let level!: ConsensusLevel;
   let authorized!: AuthorizeVerdict | null;
   /** Frozen roster (fresh: built at admission; resume: from the checkpoint). Set before any checkpoint emits. */
@@ -1311,6 +1313,7 @@ export async function deliberateV2(
       finalA = restored.finalA!;
       respondents = restored.respondents!;
       accepts = [...restored.accepts!];
+      confirmVotes = restored.confirmVotes ? structuredClone(restored.confirmVotes) : [];
       level = restored.level!;
       authorized = restored.authorized!;
     }
@@ -1378,6 +1381,7 @@ export async function deliberateV2(
       state.finalA = finalA;
       state.respondents = respondents;
       state.accepts = [...accepts];
+      state.confirmVotes = confirmVotes.map((v) => ({ ...v }));
       state.level = level;
       state.authorized = authorized;
     }
@@ -1432,6 +1436,7 @@ export async function deliberateV2(
     usage,
     informationGaps: finalGaps,
     gapsBlockConclusion: finalGapsBlock,
+    confirmation_votes: confirmVotes.map((v) => ({ ...v })),
     audit: audit.snapshot(),
     startedAt,
     finishedAt: new Date().toISOString(),
@@ -2592,20 +2597,12 @@ export async function deliberateV2(
       }
       selectedDirectionId = selId;
       const finalRejected = viable.filter((d) => d.direction_id !== selId).map((d) => d.direction_id);
-
-      // R-18：裁决包严格校验（空包不得进入确认）
-      const pkg = raw.final_action_package ?? {};
-      const pkgActions = validateActionItems(pkg.action_items, riskIds(), 'phase5:decider:final_action_package', ctx);
-      if (!pkgActions) {
-        phases.push({ phase: 'phase5', status: 'failed', detail: 'invalid final action package' });
-        return blocked('validation_failed', 'Decider final action package failed strict validation (non-empty, unique ids, known risk_refs).');
-      }
-      finalPkg = {
-        conclusion: String(pkg.conclusion ?? ''),
-        actions: pkgActions,
-        confidence: ['high', 'medium', 'low'].includes(pkg.confidence as string)
-          ? (pkg.confidence as 'high' | 'medium' | 'low') : 'medium',
-      };
+      // Same as M=1: host copies the selected direction's refined package.
+      // The decider does not re-author actions, so prior critic evidence stays bound to this draft.
+      const chosen = refined.get(selId)!;
+      finalPkg = { conclusion: chosen.conclusion, actions: chosen.actions, confidence: 'high' };
+      assembledBy = 'host';
+      audit.record('phase5_host_assembled', { direction: selId, candidates: viable.length });
       decisionRationale = String(raw.decision_rationale ?? '');
       // R-07：rationale ≥50 字由 host 硬校验（不能只写 prompt）
       if (decisionRationale.length < 50) {
@@ -2633,8 +2630,6 @@ export async function deliberateV2(
           );
         }
       }
-      assembledBy = deciderId;
-
       // 先完成选包与异议校验，再按当前草案版本应用书面风险决定。
       selectedRiskDecisions = raw.risk_decisions;
 
@@ -2746,6 +2741,7 @@ export async function deliberateV2(
     // ---- Phase 6：最终确认 ----
     if (!completed('phase6')) {
     setPhasePending('phase6');
+    confirmVotes = [];
     emit('phase 6/6: final confirmation');
     const selectedDir = dirById.get(selectedDirectionId)!;
     const authorSet = selectedDir.authorSet;
@@ -2773,6 +2769,7 @@ export async function deliberateV2(
 
     const runConfirmation = async (): Promise<{
       tally: { A: number; respondents: number; accepts: string[] };
+      votes: ConfirmationVote[];
       newBlockers: string[];
       gaps: InformationGap[];
       gapsBlock: boolean;
@@ -2793,7 +2790,7 @@ export async function deliberateV2(
             return { voter, res: null as null };
           }
           const raw = parseJsonBlock(text, ctx, `phase6:${voter}`) as {
-            vote?: string; risk_refs?: string[]; new_risks?: { text: string; severity: string }[];
+            vote?: string; reason?: unknown; risk_refs?: string[]; new_risks?: { text: string; severity: string }[];
             information_gaps?: unknown; gaps_block_conclusion?: unknown;
           } | null;
           if (!raw || !['accept', 'reject', 'abstain'].includes(raw.vote as string)) {
@@ -2801,6 +2798,11 @@ export async function deliberateV2(
             return { voter, res: null as null };
           }
           let valid = true;
+          const reason = typeof raw.reason === 'string' ? raw.reason.trim() : '';
+          if ([...reason].length < 1 || [...reason].length > 100) {
+            ctx.parseErrors.push(`phase6:${voter}: reason must be 1–100 characters`);
+            valid = false;
+          }
           if (raw.risk_refs !== undefined && !Array.isArray(raw.risk_refs)) {
             ctx.parseErrors.push(`phase6:${voter}: risk_refs must be an array`);
             valid = false;
@@ -2826,6 +2828,7 @@ export async function deliberateV2(
             voter,
             res: {
               vote: raw.vote as 'accept' | 'reject' | 'abstain',
+              reason,
               risk_refs: raw.risk_refs,
               new_risks: raw.new_risks,
               gaps,
@@ -2840,18 +2843,28 @@ export async function deliberateV2(
       const acc: string[] = [];
       const newBlockers: string[] = [];
       const voterGaps: { gaps: InformationGap[]; block: boolean }[] = [];
+      const votes: ConfirmationVote[] = [];
       for (const { voter, res } of results) {
         // 确认记录 = (run_id, round, material_hash, voter)；同一轮同一人只计一次（R-19）
         if (seen.has(voter) || !res) continue;
         seen.add(voter);
         resp++;
         voterGaps.push({ gaps: res.gaps, block: res.gapsBlock });
-        if (res.vote === 'accept') {
+        // accept + gaps_block_conclusion is an abstain: the ballot still
+        // responds, but it does not add to A.
+        const submitted = res.vote;
+        const vote = submitted === 'accept' && res.gapsBlock ? 'abstain' : submitted;
+        if (vote === 'accept') {
           A++;
           acc.push(voter);
         }
+        const ballot: ConfirmationVote = {
+          voter, vote, submitted_vote: submitted, reason: res.reason, gaps_block_conclusion: res.gapsBlock,
+        };
+        votes.push(ballot);
         audit.record('confirmation_vote', {
-          run_id: runId, round: confirmRound, material_hash, voter, vote: res.vote,
+          run_id: runId, round: confirmRound, material_hash, voter,
+          vote, submitted_vote: submitted, reason: res.reason, gaps_block_conclusion: res.gapsBlock,
         });
         // R-15：新发现进独立台账，不改写计票中的载荷
         const ids = registerNewRisks(res.new_risks, pendingRisks, `confirmation-r${confirmRound}`, voter, `phase6:${voter}`, ctx);
@@ -2865,7 +2878,7 @@ export async function deliberateV2(
       if (aggregated.truncated) {
         ctx.parseErrors.push(`phase6:r${confirmRound}: information_gaps capped at 10, extras dropped`);
       }
-      return { tally: { A, respondents: resp, accepts: acc }, newBlockers, gaps: aggregated.gaps, gapsBlock: aggregated.block };
+      return { tally: { A, respondents: resp, accepts: acc }, votes, newBlockers, gaps: aggregated.gaps, gapsBlock: aggregated.block };
     };
 
     // 有界修订（Phase 4 规则；R-12 修订角色排除完整作者集合并记录 decided_by）
@@ -2957,6 +2970,7 @@ export async function deliberateV2(
       finalA = out.tally.A;
       respondents = out.tally.respondents;
       accepts = out.tally.accepts;
+      confirmVotes = out.votes;
       // 每轮确认后刷新缺口（重确认的新版本票不与旧版混用，缺口同理）。
       finalGaps = out.gaps;
       finalGapsBlock = out.gapsBlock;

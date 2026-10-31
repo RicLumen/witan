@@ -111,8 +111,10 @@ describe('slice12 R2 regression coverage',()=>{
   });
   it('S1 R12: finite pseudonymity is declared; explicit self-identification still passes through',async()=>{
     const p=providers(id=>id==='b'?new MockProvider(id,['I am b']):undefined);await deliberate('q',cfg(),p);
-    expect(p.map.get('a')!.calls[1].messages[0].content).toContain('观点A');expect(p.map.get('a')!.calls[1].messages[0].content).toContain('I am b');
-    expect(p.map.get('s')!.calls[0].messages[0].content).toContain('### b');
+    const cross = p.map.get('a')!.calls[1].messages[0].content;
+    expect(cross).toMatch(/观点[A-Z]/);expect(cross).toContain('I am b');expect(cross).not.toContain('### b');
+    const summary = p.map.get('s')!.calls[0].messages[0].content;
+    expect(summary).toMatch(/### 观点[A-Z]/);expect(summary).not.toContain('### b');expect(summary).not.toContain('### a');
     expect(p.map.get('b')!.calls[0].systemPrompt).toContain('不要透露你是哪一个模型');
   });
   it('S1 R13: default-file missing, explicit-file present, and unset keys all expand correctly',()=>{

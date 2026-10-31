@@ -197,21 +197,22 @@ Phase 1 独立发言（盲，并行）
 ### Phase 5 — 收敛判定
 
 - decider 输入：M 个精修方向 + 受保护异议证据包（见 §6）+ 投票统计。**任务是收敛，不是再辩论**。
-- **最终包组装（R2-02）**：无论 M=1 还是 M>1，最终行动包都必须经过显式组装：
-  - M>1：decider 选择其一（`selected_direction_id` + `decision_rationale` ≥50字，须回应被否决方向的最强论点），或声明无法裁决（→ `deadlock`，不许和稀泥合成四不像）。
-  - M=1：跳过方向竞争，但**不跳过**组装 —— 由 host 从该精修方向组装最终包：校验 `required_dissent_ids`（§6）已覆盖、风险台账无未处理阻断项、行动 ID 唯一；组装者记为 `assembled_by: host`，`decision_rationale` 记为"唯一候选，免竞争"。
-  - 组装后 host 计算 `material_hash`（规范化哈希，覆盖所选方向、行动、关键约束、风险处理；随机展示标签不进入哈希）。
+- **最终包组装（R2-02）**：无论 M=1 还是 M>1，最终行动包都由 host 从所选方向的精修行动原样组装。decider 不改写行动、结论或信心。
+  - M>1：decider 只选择方向（`selected_direction_id` + `decision_rationale` ≥50字，须回应被否决方向的最强论点）并回应异议，或声明无法裁决（→ `deadlock`，不许和稀泥合成四不像）。host 把所选方向的精修行动抄进最终包，组装者记为 `assembled_by: host`。
+  - M=1：跳过方向竞争，但**不跳过**组装 —— 同一条 host 组装：校验 `required_dissent_ids`（§6）已覆盖、风险台账无未处理阻断项、行动 ID 唯一；`decision_rationale` 记为"唯一候选，免竞争"。
+  - 组装后 host 计算 `material_hash`（规范化哈希，覆盖所选方向、行动、关键约束、风险处理；随机展示标签不进入哈希）。精修行动原样进入最终包，所以批评者已经确认的风险处理不会因为换了一份行动稿而失效。
 - **decider 推翻初投超级多数的条件**（P1-01）：仅当精修暴露了初投时不可见的新阻断风险；必须书面说明新证据 + 被推翻方向的支持率**作废**（不继承）；推翻后产生新包 → 必须走 Phase 6 确认该新包（不许跳过）。
-- decider 不输出共识等级（由 Phase 6 的 host 计算）。decider 输出：`selected_direction_id`、`decision_rationale`、`final_action_package`（草案，哈希由 host 算）。
+- decider 不输出共识等级（由 Phase 6 的 host 计算）。decider 输出：`selected_direction_id`、`decision_rationale`、dissent。最终包由 host 组装，哈希由 host 算。
 
 ### Phase 6 — 最终确认
 
 - host 把**同一份**最终行动包（含未解决风险、版本号+哈希）发给全体合资格 deliberator（冻结名单 E，不含已 excluded 者）。
 - 每人输出 JSON（`confirmation-v1`）：
   ```json
-  { "vote": "accept | reject | abstain", "risk_refs": ["r-p02-1"], "new_risks": [{ "text": "…", "severity": "blocker | major | minor" }] }
+  { "vote": "accept | reject | abstain", "reason": "一句话理由（1–100字，必填）", "risk_refs": ["r-p02-1"], "new_risks": [{ "text": "…", "severity": "blocker | major | minor" }] }
   ```
-  `new_risks` 允许确认者在最终包中首次发现新问题（R2-03）；host 为其分配 ID 并入统一风险台账。
+  `reason` 必填，去掉首尾空白后 1–100 字。缺失或超长则整票无效（不计入响应，也不登记该票的 `new_risks`）。`new_risks` 允许确认者在最终包中首次发现新问题（R2-03）；host 为其分配 ID 并入统一风险台账。
+- **计票**：`vote` 为 accept，且同一张票 `gaps_block_conclusion` 为 true 时，这张票按 **abstain** 计。它仍算一次响应（计入 quorum），但不计入 A。结果里的 `confirmation_votes` 记下计票后的 `vote`、模型提交的 `submitted_vote` 和 `reason`。不因此新增 status；flag 仍随结果暴露，也不因此清空 `action_items`。共识等级按计票后的 A 用既有规则计算，所以等级可以下降。
 - **确认记录与窗口**（R2-03）：
   - 确认记录 = `(run_id, confirmation_round, material_hash, voter_id)`；同一轮同一人最多计一次；旧版本/迟到/重复响应只入审计，不改变结果。
   - 确认窗口 `confirm_window_ms`（配置，默认 120000）：超时未响应 = 缺席（**不是** accept，也不是 abstain）；窗口关闭后迟到的票不得改变已发出的结果。
@@ -240,6 +241,7 @@ Phase 1 独立发言（盲，并行）
     "selected_direction_id": "d-01",
     "material_hash": "sha256:…",
     "confirmation": { "round": 1, "A": 4, "W_E": 5, "window_ms": 120000, "late_votes": 0 },
+    "confirmation_votes": [{ "voter": "m-1", "vote": "accept", "submitted_vote": "accept", "reason": "…", "gaps_block_conclusion": false }],
     "conclusion": "结论正文",
     "action_items": [{ "id": "a-01", "text": "…", "owner": "executor", "risk_refs": ["r-p02-1"] }],
     "dissent": [{ "direction_id": "d-03", "strongest_argument_ref": "ballot:voter-2:B", "rejected_because": "…" }],
@@ -381,8 +383,8 @@ consensus_v2:
 | Phase 2 | ranked, scores, reasons, reason | 匿名标签映射、票面校验、top1/score 聚合、K_eff |
 | Phase 3 | （灰区 decider：pair_id → same/different/uncertain + 差异字段） | direction_id, merged_from, 代表选择、补位、等价判定记录 |
 | Phase 4 | action_items 草案, risk 处理意见 / new_risks, residual_risks | advocate/critic 分配、修正计数、peer_review 状态 |
-| Phase 5 | selected_direction_id, decision_rationale | 最终包组装（M=1 时）、material_hash、证据包 |
-| Phase 6 | vote, risk_refs, new_risks | 确认记录、窗口、分级计算、授权调用、最终校验 |
+| Phase 5 | selected_direction_id, decision_rationale, dissent | 最终包组装（M=1 与 M>1 都由 host 从所选精修方向抄入）、material_hash、证据包 |
+| Phase 6 | vote, reason, risk_refs, new_risks | 确认记录、窗口、分级计算、授权调用、最终校验；accept 且 gaps_block_conclusion 按 abstain 计 |
 
 ## §11 防作弊 guards（修订版）
 

@@ -20,7 +20,7 @@ applies_to: main d6f552b, Protocol v1
 4. **核验**：verifier 输出结构化状态、issues 与可选修正总结。
 5. **决策**：decider 读取辩论、总结和完整核验信息，输出最终批准行动。
 
-交叉质疑标签每轮、每接收方重新映射，是有限伪匿名。正文风格可能透露身份，后处理阶段还保留真实 participant ID，不能宣称强匿名。
+交叉质疑使用整场固定的匿名标签（观点A/B/…）。同一参与者在各轮、各接收方，以及总结、核验、决策看到的辩论稿里，都是同一个标签。标签在开局洗牌一次，写入断点，续跑不重洗。模型在运行中看不到真实 id；结果字段 `participantLabels`（id → 标签）只给 host。正文风格仍可能透露身份，不能宣称强匿名。没有这份映射的旧断点，续跑时为剩余的模型可见文本重新分配标签。
 
 ## 降级与状态
 
@@ -38,9 +38,9 @@ applies_to: main d6f552b, Protocol v1
 
 ## 输出与行动交接
 
-原生 v1 JSON 主要字段：`topic`、`status`、`stages`、`participants`、`degraded`、`rounds`、`summaryMarkdown`、`summaryStatus`、`verification`、`decision`、`actionItems`、`parseErrors`、`callsMade` 与起止时间。
+原生 v1 JSON 主要字段：`topic`、`status`、`stages`、`participants`、`participantLabels`、`degraded`、`rounds`、`summaryMarkdown`、`summaryStatus`、`verification`、`decision`、`actionItems`、`parseErrors`、`callsMade` 与起止时间。轮次记录仍用真实 participant id，供 host 对照 `participantLabels`。
 
-`actionItems` 只来自 decider 批准清单，行动结构为 `id/title/detail/owner/verification`，`owner` 为 `executor` 或 `user`。解析错误或核验为 `unknown` 时清空交接行动；决策请求始终包含核验 issues，不能用 corrected_summary 替代问题列表。行动交接字段本身不会执行代码。
+`actionItems` 只来自 decider 批准清单，行动结构为 `id/title/detail/owner/verification`，`owner` 为 `executor` 或 `user`。decider 自身解析失败、核验为 `unknown`、或 `gapsBlockConclusion` 为 true 时清空交接行动。summarizer 的格式失败留在 `parseErrors` 里，并把总结阶段标成 partial，但不因此清掉 decider 已经解析成功的行动。决策请求始终包含核验 issues，不能用 corrected_summary 替代问题列表。行动交接字段本身不会执行代码。
 
 MCP 对 v1 做[外层封装](../guides/mcp-integration.md)，字段名为 `action_items` 等；它不是原生 CLI JSON。v2 的 `action_items`、dissent 和状态结构也不同，不能把 v1 `partial` 直接转换为 v2 已确认成功。
 

@@ -7,6 +7,11 @@
 
 ### Fixed
 
+- v1 匿名标签整场固定。交叉质疑、后几轮，以及总结、核验、决策看到的辩论稿都用同一套观点A/B/…；真实 id 只出现在结果的 `participantLabels`（MCP 为 `participant_labels`）和断点里。旧断点没有这份映射时，续跑为剩余的模型可见文本重新分配。
+- v1 不再因为 summarizer 的格式失败清掉 decider 已经批准的行动。是否清空只看 decider 自己的解析、核验是否为 `unknown`，以及 `gapsBlockConclusion`。summarizer 的错误仍留在 `parseErrors`，运行仍是 partial。核验失败（`failed`）降为 partial 的规则不变。
+- v2 多方向收敛时，最终行动包由 host 从所选方向的精修行动原样组装。decider 只选方向、写理由、回应异议，不再改写行动包，因此批评者已经确认的风险处理不会因为换稿而失效。
+- v2 确认票同时 accept 且 `gaps_block_conclusion` 为 true 时，按弃权计票（仍算响应，不计赞成）。不新增 status，也不因此清空行动项；共识等级按计票后的赞成数用既有规则计算。
+- v2 确认票必填 `reason`（1–100 字）。缺失或超长则整票无效。理由写入结果的 `confirmation_votes`（含计票后的 vote、提交的 vote）和 Markdown 报告。
 - Phase 4 批评（初审、修正复核、Phase 6 修订复核共用）把台账里已有、但不是 blocker 的风险 ID 写进 `blocking_unresolved` 时，不再整份作废。该 ID 被去掉并记入审计（`blocking_unresolved_non_blocker_dropped`）；审查的 verdict 与 `new_risks` 仍有效。未知或越界 ID 仍整份作废。批评提示词写明只能填写台账中标记为 `[blocker/…]` 的 ID，并列出当前允许的 ID。
 - Phase 5 给兼任审议者的 decider 看异议证据时，去掉其本人的投票理由。匿名 `[Vk]` 不标明哪条是自己的发言；引用自己会被 No self-approval 丢掉，该方向若只剩这一条理由，运行会 `blocked(validation_failed)`（结论为 Decider dissent missing required ids）。去掉后若该方向没有剩余证据，沿用无投票理由时的 goal/key_actions 回退引用。
 - `block_reason: validation_failed` 的 `stop_reason` 为 `validation_failed`，不再默认印成 `quorum_failed`。重确认额度用尽仍是 `round_cap`。

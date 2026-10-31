@@ -13,11 +13,20 @@
  */
 import { createHash } from 'node:crypto';
 import type {
+  ConfirmationVote,
   ConsensusLevel,
   ProposalV1,
   ValidBallot,
 } from './types.js';
 import type { InformationGap } from '../deliberation/output.js';
+
+/** Markdown lines for a v2 confirmation ballot list. */
+export function confirmationVoteLines(votes: ConfirmationVote[]): string[] {
+  return votes.map((v) => {
+    const note = v.submitted_vote === v.vote ? '' : ` (submitted ${v.submitted_vote}; gaps block the conclusion)`;
+    return `- ${v.voter}: ${v.vote}${note} — ${v.reason}`;
+  });
+}
 
 /** 确定性 JSON 序列化（键排序），用于哈希。 */
 export function canonicalize(value: unknown): string {

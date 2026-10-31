@@ -136,7 +136,11 @@ if (isVersion) {
     } else {
       const final = { job_id: 'witan-fixture', status: mode === 'failed-result' ? 'failed' : 'partial',
         progress: [], started_at: '', finished_at: '', protocol: 'v1', topic: 'fixture', conclusion: null,
-        confidence: 'low', dissent: [], action_items: [], participants: [], stages: [], calls_made: 5,
+        confidence: 'low', dissent: [], action_items: [], participants: [],
+        // v1 projection always includes the run's id → anonymous-label map.
+        // This fixture has no deliberators, so the map is empty.
+        participant_labels: {},
+        stages: [], calls_made: 5,
         parse_errors: ['ordinary mock output'], verification_status: 'failed',
         information_gaps: [], gaps_block_conclusion: false,
         // S1: v1 projection carries receipts (always present, possibly empty).

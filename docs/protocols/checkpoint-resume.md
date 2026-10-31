@@ -138,7 +138,7 @@ interface PendingStage {
 }
 ```
 
-- v1 的 `state` = `{ rounds, summaryMarkdown, summaryStatus, verification, stages, parseErrors, degraded, startedAt }`（`decision` 只在 decide 后存在，故不在已完成 state 中；decide 已返回未终态的输出走 `pending.result`）。`prevTexts` 与 transcript 从 rounds 推导（最后已完成轮次的成功文本即 prevTexts），不重复保存。topic/max_rounds/roles 不在 state 里，在断点顶层。
+- v1 的 `state` = `{ rounds, summaryMarkdown, summaryStatus, verification, stages, parseErrors, degraded, startedAt, participantLabels }`（`decision` 只在 decide 后存在，故不在已完成 state 中；decide 已返回未终态的输出走 `pending.result`）。`participantLabels` 是整场固定的 id → 匿名标签，续跑原样复用；旧断点可以没有该字段。`prevTexts` 与 transcript 从 rounds 推导（最后已完成轮次的成功文本即 prevTexts），不重复保存。topic/max_rounds/roles 不在 state 里，在断点顶层。
 - v2 的 `state` = 各阶段已完成产物的集合 + `phases[]`、`parseErrors`、冻结名单 E、proposal/direction 映射、`calls`/`tokens`/`usage` 累计量。**审计事件本身不进断点**：审计账本随终态结果落盘（v0.4 既定），断点只存其前缀摘要；续跑时新事件追加在前缀之后（见「审计」）。
 - `frozen_roster` 冻结的是**解析后**的 roster（可用参与者、degraded、fallback 标记），不是原始 YAML：续跑时 provider 按冻结配置重建，不重跑 availability 探测。理由：重探测可能因网络/配额变化改变 roster，使已完成阶段的「参与者集合」假设失效。
 
