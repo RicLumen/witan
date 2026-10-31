@@ -22,9 +22,9 @@ export declare class OpenAICompatibleProvider implements AIProvider {
      * SDK actually uses (S1 round-3 P1). Instead the default is resolved
      * in getClient(), at the same instant the SDK resolves its endpoint,
      * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
-     * An explicit declaration always wins; if the source is somehow still
-     * unresolved when a receipt is built, it falls back to 'unknown',
-     * never 'direct'.
+     * An explicit declaration always wins. Otherwise the source is resolved
+     * in getClient(), at first client creation: 'direct' only when no
+     * base URL is in play, 'unknown' for a custom endpoint.
      */
     private receiptSource;
     private client;
@@ -36,6 +36,8 @@ export declare class OpenAICompatibleProvider implements AIProvider {
         effectiveReasoningEffort?: string;
         receiptSource?: ReceiptSource;
     });
+    /** Receipt source resolved when the client is first created. */
+    private resolvedReceiptSource;
     private getClient;
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
     chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;

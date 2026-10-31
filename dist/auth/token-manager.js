@@ -234,7 +234,7 @@ export class TokenManager {
         if (!this.needsRefresh(record, oauth.expiresAt)) {
             return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
-        return this.refreshInTx(tx, ref, scheme);
+        return this.refreshInTx(tx, oauth, ref, scheme);
     }
     async recoverInTx(tx, ref, rejectedVersion, scheme) {
         if (scheme === 'none')
@@ -248,18 +248,14 @@ export class TokenManager {
             }
             throw new AuthError('UPSTREAM_AUTH_REJECTED', 'upstream rejected the api key');
         }
-        const value = record.value;
-        if (value === null || value.kind !== 'oauth') {
-            throw new AuthError('AUTH_CONFIG_INVALID', 'expected oauth credential');
-        }
-        const oauth = value;
+        const oauth = record.value;
         if (record.credentialVersion !== rejectedVersion && !this.needsRefresh(record, oauth.expiresAt)) {
             // A newer, still-usable credential already exists: use it without
             // spending the old refresh token. An expired newer credential falls
             // through to a normal refresh below.
             return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
         }
-        return this.refreshInTx(tx, ref, scheme);
+        return this.refreshInTx(tx, oauth, ref, scheme);
     }
     needsRefresh(record, expiresAt) {
         if (expiresAt === undefined)
@@ -271,12 +267,8 @@ export class TokenManager {
         const ahead = refresher?.refreshAheadMs ?? this.defaultAheadMs;
         return exp - this.now() <= ahead;
     }
-    async refreshInTx(tx, ref, scheme) {
+    async refreshInTx(tx, oauth, ref, scheme) {
         const record = tx.record;
-        if (record.value === null || record.value.kind !== 'oauth') {
-            throw new AuthError('AUTH_CONFIG_INVALID', 'only oauth credentials refresh');
-        }
-        const oauth = record.value;
         if (record.retryAfter !== undefined && Date.parse(record.retryAfter) > this.now()) {
             throw new AuthError('AUTH_TEMPORARY', 'refresh is in backoff');
         }

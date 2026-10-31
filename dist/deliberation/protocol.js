@@ -29,7 +29,7 @@ function anonymize(texts, excludeId) {
 }
 export async function deliberate(topic, config, opts = {}) {
     validateConfig(config);
-    if (typeof topic !== 'string' || !topic.trim())
+    if (!topic.trim())
         throw new Error('topic must be a non-empty string');
     // Run-level cancel scope (round-2 item 4): a security failure aborts
     // the whole run, cancelling in-flight sibling calls (their abortable
@@ -190,12 +190,6 @@ async function runDeliberation(topic, config, opts, signal, owned) {
     let frozenRoster;
     if (resume) {
         frozenRoster = resume.frozen_roster;
-        // v1 invariant (validation already enforces it for protocol v1;
-        // the shared FrozenRoster type leaves these optional for v2):
-        // a v1 roster always carries the summarizer seat + fallback flag.
-        if (frozenRoster.summarizer === undefined || frozenRoster.summarizerFallback === undefined) {
-            throw new Error('checkpoint: v1 frozen roster is missing the summarizer seat; refusing resume');
-        }
         if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
             throw new ResumeRefusedError('checkpoint: frozen base_url carried embedded auth; refusing resume');
         }
@@ -521,7 +515,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 const receipt = failureReceipt(err);
                 const failed = { ok: false, error: msg, ...(receipt ? { receipt } : {}) };
                 // An abort-cancelled call is NOT a settled failure: never record it.
-                if (!signal?.aborted)
+                if (!signal.aborted)
                     recordPending(id, failed);
                 emit(`round ${round}: ${id} failed (${msg.slice(0, 80)})`);
                 return { participant: id, ...failed };
@@ -603,7 +597,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 // anything, or resume would treat a cancelled call as failed and
                 // skip re-issuing it (and a boundary checkpoint would claim the
                 // stage completed). Security failures likewise abort the run.
-                if (signal?.aborted)
+                if (signal.aborted)
                     throw err;
                 if (err instanceof SecurityFailure)
                     throw err;
@@ -691,7 +685,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
             }
             catch (err) {
-                if (signal?.aborted)
+                if (signal.aborted)
                     throw err;
                 if (err instanceof SecurityFailure)
                     throw err;
@@ -757,7 +751,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             setPending({ phase: 'decide', result: { ok: true, output: decisionText, ...(decisionReceipt ? { receipt: decisionReceipt } : {}) } });
         }
         catch (err) {
-            if (signal?.aborted)
+            if (signal.aborted)
                 throw err;
             if (err instanceof SecurityFailure)
                 throw err;

@@ -38,9 +38,9 @@ export class OpenAICompatibleProvider implements AIProvider {
    * SDK actually uses (S1 round-3 P1). Instead the default is resolved
    * in getClient(), at the same instant the SDK resolves its endpoint,
    * from the same inputs (explicit baseURL, then OPENAI_BASE_URL).
-   * An explicit declaration always wins; if the source is somehow still
-   * unresolved when a receipt is built, it falls back to 'unknown',
-   * never 'direct'.
+   * An explicit declaration always wins. Otherwise the source is resolved
+   * in getClient(), at first client creation: 'direct' only when no
+   * base URL is in play, 'unknown' for a custom endpoint.
    */
   private receiptSource: ReceiptSource | undefined;
   private client: OpenAI | null = null;
@@ -48,19 +48,26 @@ export class OpenAICompatibleProvider implements AIProvider {
   constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string; receiptSource?: ReceiptSource }) {
     this.name = opts.name;
     this.model = opts.model;
-    this.apiKey = opts.apiKey ?? '';
+    this.apiKey = opts.apiKey;
     this.baseURL = opts.baseURL;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     this.receiptSource = opts.receiptSource;
   }
 
+  /** Receipt source resolved when the client is first created. */
+  private resolvedReceiptSource(): ReceiptSource {
+    const current = this.receiptSource;
+    if (current !== undefined) return current;
+    const effectiveBaseURL = this.baseURL ?? process.env.OPENAI_BASE_URL;
+    const source: ReceiptSource = effectiveBaseURL ? 'unknown' : 'direct';
+    this.receiptSource = source;
+    return source;
+  }
+
   private getClient(): OpenAI {
     if (!this.apiKey) throw new Error(`API key missing for participant "${this.name}"`);
     if (!this.client) {
-      if (this.receiptSource === undefined) {
-        const effectiveBaseURL = this.baseURL ?? process.env.OPENAI_BASE_URL;
-        this.receiptSource = effectiveBaseURL ? 'unknown' : 'direct';
-      }
+      this.resolvedReceiptSource();
       this.client = new OpenAI({ apiKey: this.apiKey, baseURL: this.baseURL, maxRetries: 0 });
     }
     return this.client;
@@ -126,7 +133,7 @@ export class OpenAICompatibleProvider implements AIProvider {
         basis: usage ? 'reported' : 'unknown',
       },
       responseId: typeof result.id === 'string' && result.id ? result.id : undefined,
-      source: this.receiptSource ?? 'unknown',
+      source: this.resolvedReceiptSource(),
     };
     // length / content_filter (and max_tokens, the same limit under
     // another name) are incomplete. The partial text is not an answer.

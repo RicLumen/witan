@@ -108,9 +108,9 @@ export interface FrozenRoster {
   decider: string;
   /**
    * v1-only roles: v2 has no summarizer/verifier seats, so v2 rosters
-   * omit them. v1 validation still requires all three (see
-   * validateFrozenRoster); v1 engine code narrows via the CheckpointV1
-   * union member, not via this shared shape.
+   * omit them. v1 validation requires summarizer and summarizerFallback
+   * (see validateFrozenRoster). CheckpointV1 stores that seat as
+   * V1FrozenRoster; this shared shape stays optional for v2.
    */
   summarizer?: string;
   summarizerFallback?: boolean;
@@ -118,6 +118,12 @@ export interface FrozenRoster {
   degraded: { id: string; reason?: string; detail?: string }[];
   participants: FrozenParticipant[];
 }
+
+/** v1 roster after validation: the summarizer seat is required, not optional. */
+export type V1FrozenRoster = FrozenRoster & {
+  summarizer: string;
+  summarizerFallback: boolean;
+};
 
 export interface PendingRoundResponse {
   ok: boolean;
@@ -306,6 +312,7 @@ interface CheckpointBase {
 /** v1 checkpoint: max_rounds + full roles are mandatory. */
 export interface CheckpointV1 extends CheckpointBase {
   protocol: 'v1';
+  frozen_roster: V1FrozenRoster;
   /** Last completed phase boundary: 'preflight' | 'round:N' | 'summarize' | 'verify'. */
   phase: string;
   max_rounds: number;
@@ -639,15 +646,19 @@ function validatePending(v: unknown): PendingStage {
   return pending;
 }
 
-function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
+function validateFrozenRoster(v: unknown, protocol: 'v1'): V1FrozenRoster;
+function validateFrozenRoster(v: unknown, protocol: 'v2'): FrozenRoster;
+function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): V1FrozenRoster | FrozenRoster {
   if (!isObj(v)) fail('frozen_roster must be an object');
   if (!Array.isArray(v.deliberators) || v.deliberators.some((d) => typeof d !== 'string')) fail('frozen_roster.deliberators must be string[]');
   reqString(v.decider, 'frozen_roster.decider');
   // v1 requires the summarizer/verifier seats; v2 has no such seats and
   // omits them (if present on a v2 roster, they must still be well-typed).
+  let v1Seat: { summarizer: string; summarizerFallback: boolean } | undefined;
   if (protocol === 'v1') {
-    reqString(v.summarizer, 'frozen_roster.summarizer');
+    const summarizer = reqString(v.summarizer, 'frozen_roster.summarizer');
     if (typeof v.summarizerFallback !== 'boolean') fail('frozen_roster.summarizerFallback must be a boolean');
+    v1Seat = { summarizer, summarizerFallback: v.summarizerFallback };
     if (v.verifier !== null && typeof v.verifier !== 'string') fail('frozen_roster.verifier must be a string or null');
   } else {
     if (v.summarizer !== undefined) reqString(v.summarizer, 'frozen_roster.summarizer');
@@ -709,7 +720,8 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): FrozenRoster {
       fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
     }
   }
-  return v as unknown as FrozenRoster;
+  const roster = v as unknown as FrozenRoster;
+  return v1Seat ? { ...roster, ...v1Seat } : roster;
 }
 
 /** Validate the v1 engine state inside a checkpoint (shape + phase consistency). */
@@ -1425,7 +1437,6 @@ export function validateCheckpoint(v: unknown): Checkpoint {
     state: v.state,
     calls_made: reqInt(v.calls_made, 'calls_made', 0),
     topic: reqString(v.topic, 'topic'),
-    frozen_roster: validateFrozenRoster(v.frozen_roster, protocol),
     updated_at: reqString(v.updated_at, 'updated_at'),
     security_failed: v.security_failed === undefined
       ? undefined
@@ -1440,9 +1451,11 @@ export function validateCheckpoint(v: unknown): Checkpoint {
     : undefined;
 
   if (protocol === 'v1') {
+    const frozen_roster = validateFrozenRoster(v.frozen_roster, protocol);
     validateV1CheckpointState(v.state, base.phase, reqInt(v.max_rounds, 'max_rounds', 1));
     return {
       ...base,
+      frozen_roster,
       protocol: 'v1',
       max_rounds: v.max_rounds as number,
       roles: {
@@ -1462,6 +1475,7 @@ export function validateCheckpoint(v: unknown): Checkpoint {
   }
 
   // v2: state shape + mandatory audit prefix digest.
+  const frozen_roster = validateFrozenRoster(v.frozen_roster, protocol);
   validateV2CheckpointState(v.state, base.phase);
   // Item 4 slice 3: v2 pending is consumable now (graceful-pause resume).
   // Shape is validated by validatePending above; the engine consumes it
@@ -1475,7 +1489,7 @@ export function validateCheckpoint(v: unknown): Checkpoint {
   // this pending copy is what the v2 engine consumes (v1 returns
   // before this point and uses participant-id keys, so it needs no
   // migration). New-scheme keys win if both are present.
-  if (pending !== undefined) migrateRoleKeys(pending, base.frozen_roster.deliberators);
+  if (pending !== undefined) migrateRoleKeys(pending, frozen_roster.deliberators);
   if (!isObj(v.audit_digest)) fail('v2 audit_digest is required');
   if (typeof v.audit_digest.count !== 'number' || !Number.isInteger(v.audit_digest.count) || v.audit_digest.count < 0) {
     fail('v2 audit_digest.count must be a non-negative integer');
@@ -1485,6 +1499,7 @@ export function validateCheckpoint(v: unknown): Checkpoint {
   }
   return {
     ...base,
+    frozen_roster,
     protocol: 'v2',
     roles: {
       deliberators: v.roles.deliberators as string[],

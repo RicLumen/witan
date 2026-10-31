@@ -1,6 +1,6 @@
 # Witan 路线图
 
-> 核对日期：2026-10-29；P3 基于 main f7e9d57 为历史基线。产品版本以 package.json 为单一来源，发布里程碑见 CHANGELOG 的发布记录。当前集成分支是 `dev`。本文是规划，不是交付承诺。
+> 核对日期：2026-10-31；P3 基于 main f7e9d57 为历史基线。产品版本以 package.json 为单一来源，发布里程碑见 CHANGELOG 的发布记录。当前集成分支仍是 `dev`；v0.7.0 发布正在准备（Tag 与 GitHub Release 待 `dev`→`main` 之后创建）。`main` 与 `dev` 已启用仓库规则集 `Witan-rules`（必须经 PR、禁止 force-push 与删除分支）。本文是规划，不是交付承诺。
 
 ## 已实现与有限支持
 
@@ -12,7 +12,7 @@
 | 状态持久化 | 终态 job、handoff 事件日志、quota 账本落盘与重启恢复（PR #15）。运行中 job 不作为 running 恢复；阶段边界断点与 `resume_deliberation` 已实现（PR #44–#46） |
 | Provider | openai-compatible、gemini-api、gateway、mock 以无工具声明进入审议；claude-code 仅在 `restricted_read` 且证据匹配时准入；codex-cli 不能准入；不支持原生 anthropic-api/gemini-cli |
 | 文档治理 | P1/P2 已分别通过 PR #1/#2 合并，架构、指南、历史索引与台账已建立 |
-| 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 已在 PR 与各分支推送多次运行通过，独立 Review 按 PR 执行；v0.4.0 已按[发布流程](docs/development/release-process.md)正式发布（2026-10-23） |
+| 安装与发布治理 | P3 已补齐锁文件、统一版本、提供可移植 mock smoke、CI 配置及发布流程；远端 CI 已在 PR 与各分支推送多次运行通过，独立 Review 按 PR 执行。`main` 与 `dev` 已启用规则集 `Witan-rules`（必须经 PR、禁止 force-push 与删除分支；required status checks 的检查上下文列表为空，CI 作业 `verify` 尚未列为必需检查）。v0.4.0（2026-10-23）、v0.5.0（2026-10-23）、v0.6.0（2026-10-24）已按[发布流程](docs/development/release-process.md)正式发布；v0.7.0 正在准备 |
 
 Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v2 R4 只针对四个指定问题通过。真实模型 E2E 的 partial 记录仍保留，见[验证记录](validation/README.md)。
 
@@ -22,7 +22,7 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 - **L2 / CV2-I-R19**：审计事件可变、重放材料与迟到事件证据不完整，不能宣称完整可重放或不可篡改。
 - **v2 其余限制**：R-03、R-05、R-07、R-14、R-16 仍在历史已知限制范围；R-24 在共享重试修复后缺少完整针对性再验收，标记 needs-verification。各条原严重度、最近复核与范围见[台账](docs/reviews/status.md)。
 - **入口配额差异（已修复，PR #13）**：原问题为直接 CLI v2 未注入调度器、两入口配额承诺不同（登记 [CLI-V2-SCHEDULER](docs/development/known-issues.md)）。现 v2 引擎自带默认 QuotaScheduler（PR #13），CLI 亦接入与 MCP 共享的持久 quota 账本（PR #15），两入口配额语义一致，该登记已关闭。尝试级 token 精确计量仍为独立延期项（见 L1），不随本条关闭。
-- **P3 验收边界（历史状态）**：P3 当时为本地干净 npm ci 与回归通过、[CI](.github/workflows/ci.yml)尚待推送取得实际 Run 结果。此后 CI 已在远端多次运行通过；未设置分支保护的状态不变；正式发布由 v0.4.0 发版流程承接。当前候选的验收回执（候选 SHA 与对应 CI Run）见 PR #20 发版评审记录；历史证据见[验证记录](validation/README.md)。
+- **P3 验收边界（历史状态）**：P3 当时为本地干净 npm ci 与回归通过、[CI](.github/workflows/ci.yml)尚待推送取得实际 Run 结果。此后 CI 已在远端多次运行通过。`main` 与 `dev` 现已启用仓库规则集 `Witan-rules`（核对于 2026-10-31：必须经 PR、禁止 force-push 与删除分支）。该规则集包含 required status checks，但检查上下文列表为空，因此 CI 作业 `verify` 目前不是合并必需检查。v0.4.0、v0.5.0、v0.6.0 已正式发布；v0.7.0 正在准备（Tag 与 GitHub Release 待 `dev`→`main` 之后创建）。当时候选的验收回执（候选 SHA 与对应 CI Run）见 PR #20 发版评审记录；历史证据见[验证记录](validation/README.md)。
 
 ## 已锁定的产品方向
 

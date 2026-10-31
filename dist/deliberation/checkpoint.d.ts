@@ -81,9 +81,9 @@ export interface FrozenRoster {
     decider: string;
     /**
      * v1-only roles: v2 has no summarizer/verifier seats, so v2 rosters
-     * omit them. v1 validation still requires all three (see
-     * validateFrozenRoster); v1 engine code narrows via the CheckpointV1
-     * union member, not via this shared shape.
+     * omit them. v1 validation requires summarizer and summarizerFallback
+     * (see validateFrozenRoster). CheckpointV1 stores that seat as
+     * V1FrozenRoster; this shared shape stays optional for v2.
      */
     summarizer?: string;
     summarizerFallback?: boolean;
@@ -95,6 +95,11 @@ export interface FrozenRoster {
     }[];
     participants: FrozenParticipant[];
 }
+/** v1 roster after validation: the summarizer seat is required, not optional. */
+export type V1FrozenRoster = FrozenRoster & {
+    summarizer: string;
+    summarizerFallback: boolean;
+};
 export interface PendingRoundResponse {
     ok: boolean;
     text?: string;
@@ -301,6 +306,7 @@ interface CheckpointBase {
 /** v1 checkpoint: max_rounds + full roles are mandatory. */
 export interface CheckpointV1 extends CheckpointBase {
     protocol: 'v1';
+    frozen_roster: V1FrozenRoster;
     /** Last completed phase boundary: 'preflight' | 'round:N' | 'summarize' | 'verify'. */
     phase: string;
     max_rounds: number;

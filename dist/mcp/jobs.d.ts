@@ -94,6 +94,10 @@ export interface DeliberateArgs {
     /** Deliberation protocol: 'v1' (default) or 'v2' (consensus protocol). */
     protocol?: 'v1' | 'v2';
 }
+/** validateArgs result: omitted effort has been defaulted to standard. */
+export interface PreparedDeliberateArgs extends DeliberateArgs {
+    effort: 'quick' | 'standard' | 'deep';
+}
 export declare class JobManager {
     private readonly getConfig;
     private jobs;
@@ -185,7 +189,7 @@ export declare class JobManager {
      */
     shutdown(timeoutMs?: number): Promise<void>;
     /** Strict argument validation BEFORE any job is created or model called (R06). */
-    static validateArgs(raw: unknown): DeliberateArgs;
+    static validateArgs(raw: unknown): PreparedDeliberateArgs;
     start(rawArgs: unknown): Job;
     get(id: string): Job | undefined;
     /** Evict oldest finished jobs down to cap. Never touches active jobs (R01). */

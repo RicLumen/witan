@@ -278,7 +278,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<void> {
     void handleRequest(req).catch((err) => {
       log(`handler error: ${(err as Error).message}`);
       // req is validated here, so req.id access is safe (R04).
-      if (req.id !== undefined && req.id !== null) {
+      if (req.id !== undefined) {
         replyError(req.id, -32603, `Internal error: ${(err as Error).message}`);
       }
     });
