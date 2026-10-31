@@ -7,7 +7,7 @@
 
 ### Added
 
-- 群聊式合议协议草案 `docs/protocols/group-chat-v3.md`（Protocol v3）。与已实现的 v1、v2 共存，用户自选；本文不实现运行时，也不改默认协议。索引见 `docs/README.md`。
+- 群聊式合议协议草案 `docs/protocols/group-chat-v3.md`（Protocol v3）。与已实现的 v1、v2 共存，用户自选；本文不实现运行时，也不改默认协议。草案含 Host 介导的单一共享沙箱，并写明不为每个审议者各开可写环境。索引见 `docs/README.md`。
 
 ### Fixed
 
