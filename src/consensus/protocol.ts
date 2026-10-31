@@ -1424,12 +1424,14 @@ export async function deliberateV2(
     finishedAt: new Date().toISOString(),
   });
   const blocked = (
-    reason: BlockReason, detail: string, stopReason: StopReason = 'quorum_failed',
+    reason: BlockReason, detail: string, stopReason?: StopReason,
     extra: { conclusion?: string } = {}
   ): ConsensusResultV2 => {
+    // 未指名时：校验失败不是 quorum 失败。调用方显式传入（如 round_cap）优先。
+    const stop = stopReason ?? (reason === 'validation_failed' ? 'validation_failed' : 'quorum_failed');
     emit(`blocked: ${reason} — ${detail}`);
-    audit.record('terminal', { status: 'blocked', block_reason: reason, stop_reason: stopReason });
-    return blockedResult({ ...baseFields({ stop_reason: stopReason, conclusion: extra.conclusion ?? detail }), block_reason: reason });
+    audit.record('terminal', { status: 'blocked', block_reason: reason, stop_reason: stop });
+    return blockedResult({ ...baseFields({ stop_reason: stop, conclusion: extra.conclusion ?? detail }), block_reason: reason });
   };
   const deadlock = (detail: string): ConsensusResultV2 => {
     emit(`deadlock: ${detail}`);
@@ -2489,10 +2491,19 @@ export async function deliberateV2(
     const filteredTop1Pre = new Map(filteredDirs.map((d) => [d.direction_id, d.top1]));
     // 证据用真实 Direction 对象（成员/作者集合完整）
     const { table: evidenceTable } = buildEvidenceTable(candidateCatalog, validBallots, proposalById, risks, dirOf);
+    const evidenceVoter = (e: EvidenceRef): string | undefined =>
+      (e as EvidenceRef & { voter?: string }).voter;
+    // 证据表仍保留本人 ballot_reason（校验继续拒绝自引）。展示时去掉：
+    // 匿名 [Vk] 不标明哪条是 decider 自己的发言，引用后整项 dissent 会被丢掉。
     const evidenceTextFor = (did: string): string => {
-      const out: string[] = [];
       const entries = [...evidenceTable.values()].filter((e) => e.direction_id === did);
-      for (const e of entries) {
+      let shown = entries.filter((e) => !(e.kind === 'ballot_reason' && evidenceVoter(e) === deciderId));
+      if (shown.length === 0) {
+        // 去掉本人理由后没有剩余条目：与无投票理由相同，回退 goal/key_actions。
+        shown = entries.filter((e) => e.kind === 'proposal_field');
+      }
+      const out: string[] = [];
+      for (const e of shown) {
         const who = e.voter_anon ? `[${e.voter_anon}] ` : '';
         out.push(`${e.ref} ${who}${e.text}`);
       }

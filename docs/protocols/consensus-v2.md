@@ -53,6 +53,7 @@ applies_to: main d6f552b, Protocol v2 with known limitations
 - `blocked`：证据不足无法审议（法定参与数不够、候选为空、预算耗尽、关键调用失败……）。**`consensus_level: null`，`action_items: []`**，不许给可执行批准。
 - `deadlock`：审议有效完成但无法形成决策（decider 明确无法裁决）。同样 `consensus_level: null`，`action_items: []`。
 - `block_reason` 枚举：`quorum_not_met | no_candidates | budget_exhausted | provider_failure | undecidable | validation_failed`。
+- `stop_reason` 枚举：`confirmed | undecidable | no_actionable_issues | budget_exhausted | round_cap | quorum_failed | validation_failed`。`block_reason: validation_failed` 的停止原因是 `validation_failed`（重确认额度用尽仍为 `round_cap`），不得写成 `quorum_failed`。
 
 ## §4 身份、资格与匿名
 
@@ -247,7 +248,7 @@ Phase 1 独立发言（盲，并行）
     "audit": { "events": ["…"], "chain_head": "sha256:…" }
   }
   ```
-  - `blocked`/`deadlock` 时：`consensus_level: null`，`action_items: []`，必填 `block_reason` + `stop_reason`（`confirmed | undecidable | no_actionable_issues | budget_exhausted | round_cap | quorum_failed`）。
+  - `blocked`/`deadlock` 时：`consensus_level: null`，`action_items: []`，必填 `block_reason` + `stop_reason`（`confirmed | undecidable | no_actionable_issues | budget_exhausted | round_cap | quorum_failed | validation_failed`）。
   - host 校验：所选 direction 存在；行动属于**已确认版本**（哈希一致）；行动 ID 全局唯一；`approved_action_ids` 只许指向候选行动；风险台账无未处理阻断项；dissent 覆盖 `required_dissent_ids`（§6）；确认统计与审计一致。
 
 ## §6 异议处理（No silent dismissal 的程序化）
@@ -263,8 +264,8 @@ Phase 1 独立发言（盲，并行）
 - decider 输出的每个 dissent 项必填：`direction_id`、`strongest_argument_ref`、`rejected_because`。host 校验：
   1. 引用存在且来自**其他模型**；
   2. 引用**归属**于被回应的方向：`strongest_argument_ref` 须指向该方向的 `reasons[direction]`、其 proposal 结构字段、或其风险条目；指向其他方向的引用 → 校验失败；
-  3. 无对应投票理由时，允许回退到引用该方向 proposal 的 `goal`/`key_actions` 字段（须注明回退）。
-- 停止原因（`stop_reason`）随最终输出：`confirmed | undecidable | no_actionable_issues | budget_exhausted | round_cap | quorum_failed`。
+  3. 无其他模型的投票理由时，允许回退到引用该方向 proposal 的 `goal`/`key_actions` 字段（须注明回退）。decider 本人的 `ballot_reason` 不算其他模型的理由：host 在 Phase 5 证据中不展示它。去掉后该方向若没有剩余可引用条目，走同一条回退。
+- 停止原因（`stop_reason`）随最终输出：`confirmed | undecidable | no_actionable_issues | budget_exhausted | round_cap | quorum_failed | validation_failed`。
 
 ## §7 成本模型与预算（P1-11）
 

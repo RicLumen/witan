@@ -7,6 +7,8 @@
 
 ### Fixed
 
+- Phase 5 给兼任审议者的 decider 看异议证据时，去掉其本人的投票理由。匿名 `[Vk]` 不标明哪条是自己的发言；引用自己会被 No self-approval 丢掉，该方向若只剩这一条理由，运行会 `blocked(validation_failed)`（结论为 Decider dissent missing required ids）。去掉后若该方向没有剩余证据，沿用无投票理由时的 goal/key_actions 回退引用。
+- `block_reason: validation_failed` 的 `stop_reason` 为 `validation_failed`，不再默认印成 `quorum_failed`。重确认额度用尽仍是 `round_cap`。
 - ```json 代码块在字符串值里再出现 ```（例如字段中的 ```typescript 示例）时，提取器不再停在第一处结束围栏。结束围栏按先后尝试，第一段能 `JSON.parse` 的内容胜出。没有 ```json 围栏报 `no ```json block found`；围栏合上了但解析失败报 `invalid JSON`。
 - v2 输出帽只比较可见回答。OpenAI 兼容 usage 的 `completion_tokens` 含 `reasoning_tokens` 时，帽用两者之差（reasoning 不超过 completion）；结算和预算仍按完整 completion 记账。`T_upper` 不为推理另留额度：推理量调用前不可知，结算可以超过该次预留，下一次预留若因此超过 `consensus_v2.budget_cap_tokens` 则不再发请求。
 - Phase 2 票面要求裸标签（材料标题里的 A/B/C）。提示词不再写成「方案 C」。解析只额外接受「方案」这一个前缀；其他前缀仍是未知标签，整票作废。

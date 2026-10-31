@@ -144,8 +144,8 @@ export interface DeciderSelectOutput {
 export type ConsensusLevel = 'unanimous' | 'supermajority' | 'plurality_decider' | null;
 /** 阻塞原因枚举（§3）。 */
 export type BlockReason = 'quorum_not_met' | 'no_candidates' | 'budget_exhausted' | 'provider_failure' | 'undecidable' | 'validation_failed';
-/** 停止原因（§6）。 */
-export type StopReason = 'confirmed' | 'undecidable' | 'no_actionable_issues' | 'budget_exhausted' | 'round_cap' | 'quorum_failed';
+/** 停止原因（§3 / §6）。校验失败用 validation_failed，不得记成 quorum_failed。 */
+export type StopReason = 'confirmed' | 'undecidable' | 'no_actionable_issues' | 'budget_exhausted' | 'round_cap' | 'quorum_failed' | 'validation_failed';
 /** 最终行动项（result-v2）。 */
 export interface ConsensusActionItem {
     id: string;
