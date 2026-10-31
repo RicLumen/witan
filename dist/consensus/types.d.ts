@@ -148,12 +148,14 @@ export interface ConfirmationVote {
     reason: string;
     gaps_block_conclusion: boolean;
 }
-/** 最终行动项（result-v2）。 */
+/** 最终行动项（result-v2）。`verification` 可选，缺省时字段不出现。 */
 export interface ConsensusActionItem {
     id: string;
     text: string;
     owner: string;
     risk_refs: string[];
+    /** How the host can tell this item is done. Omitted when the model did not supply one. */
+    verification?: string;
 }
 /** 最终异议项（result-v2）。 */
 export interface ConsensusDissent {
@@ -317,6 +319,14 @@ export declare function deadlockResult(init: Omit<ConsensusResultDeadlock, 'stat
  * admission bound uses.
  */
 export declare function defaultBudgetCapTokens(deliberators: number): number;
+/**
+ * Default shortlist size when `K_select` is omitted. A fixed 3 sends
+ * every direction to refine in a 3-person first-choice cycle (each
+ * proposal has one top-1 vote, so all three are supported). min(3, n-1)
+ * keeps one direction out of that cycle. n is at least 2, the same
+ * floor admission uses. An explicit K_select is left alone.
+ */
+export declare function defaultKSelect(deliberators: number): number;
 /** §9 配置项。 */
 export interface ConsensusV2Config {
     k_top?: number;

@@ -154,13 +154,15 @@ Phase 1 独立发言（盲，并行）
   - **多数保护**：`top1(D) > 50% 有效票`（**严格大于**）的方向，**禁止**被任何次级规则挤出候选集。
   - 并列（主分、次分都相同）→ 独立平票子步骤：decider 在**平票集合内**以稳定 ID 选出完整顺序（用于补位），不得选集合外；调用有界（1 次）。
   - 平票子步骤**失败** → 保留全部并列方向（实际候选数可超过 K_select；预算按 §7 的实际候选池上界覆盖，不静默丢弃）。
-- 输出：按 (top1 票数, score) 排序的候选列表 + `K_eff = min(K_config, 受支持候选数)`。受支持候选数为 0 → `blocked(no_candidates)`。
+- 输出：按 (top1 票数, score) 排序的候选列表 + `K_eff = min(K_config, 受支持候选数)`。受支持候选数为 0 → `blocked(no_candidates)`。省略 `K_select` 时 `K_config = min(3, n−1)`（n 为 deliberator 人数，至少按 2 计）；显式配置仍用该值。3 人因此默认入围 2 个，首选票循环不会把每个方向都送去精修。
 - 注：50/50 恰好平分（如 4 人各 2 票）**不触发**多数保护，走平票子步骤（R2-05）。
 
 ### Phase 3 — 去重合并
 
 1. 取 Phase 2 排序前 K_eff 个候选。
-2. **embedding 提名**：host 用固定模型+revision（配置项，部署前在真实中英文样本上校准；当前 0.88/0.75 仅为待实验参数）对候选 `proposal` 全文编码。编码前检查长度 ≤ 模型上限，超长按固定分段策略截断并记录。**编码失败 / 模型未配置 / 长度策略无法完成 → 保守不合并**（严格模式 `dedup_strict=true` 时转 `blocked`；不得悄悄换模型、换截断或强制合并）。
+2. **embedding 提名**：host 用固定模型+revision（配置项，部署前在真实中英文样本上校准；当前 0.88/0.75 仅为待实验参数）对候选 `proposal` 全文编码。编码前检查长度 ≤ 模型上限，超长按固定分段策略截断并记录。不得悄悄换模型、换截断或强制合并。
+   - **模型未配置或编码返回失败**：`dedup_strict=true` 转 `blocked`。否则，若候选池不超过 3 个且入围至少 2 个，把池中全部成对一次交给 decider，用与灰区相同的 `same|different|uncertain` 裁决（仍只占 1 次 gray 调用；`uncertain`、缺判定或调用失败不合并；补位复用这次结果，不再另开一批）。候选池超过 3 个，或入围只有 1 个，则保守不合并。CLI/MCP 不注入 embedding，因此 3 人且入围不少于 2 个时走这次 decider 判断。
+   - **长度策略无法完成**：保守不合并（不改问 decider）。
    - **自动合并的必要条件**（缺一不可）：cosine ≥ τ_auto **且** 关键结构字段一致：`goal`、`constraints`、`key_actions`、`numeric_conditions` 逐项等价，**阻断风险的 `risk_key` 集合一致**（用语义等价键比较，**不用** `source_risk_id` —— 不同 proposal 的来源 ID 天然不同）。任一结构字段缺失 → 判为"未证明等价"，不自动合并。**相似度只提名，不证明等价**。
    - 灰区 [τ_low, τ_auto)：decider 逐对裁决，输出 `same | different | uncertain` + 差异字段；`uncertain`/调用失败 → **不合并**。
    - 低于 τ_low：不处理。
@@ -351,6 +353,8 @@ T_upper = Σ_j a_j · (I_j + O_j)
 ```yaml
 consensus_v2:
   k_top: 2                 # Phase 2 每人 top-k 上限
+  # 省略时为 min(3, n−1)，n 为 deliberator 人数（至少按 2 计）。3 人默认 2。
+  # 显式设置则用该值，仍须为 1..10 的整数。下面的 3 是 n≥4 的文档字面。
   K_select: 3              # 入围上限（硬上限 10）
   quorum_min: 2            # §4.2 法定参与数下限
   dedup_tau_auto: 0.88     # 待实验参数，部署前校准
@@ -372,7 +376,7 @@ consensus_v2:
 
 ## §10 与 v1 的关系（P1-10）
 
-- v1 的 `approved_actions`（字段 `title/detail/owner/verification`）与 v2 的 `action_items`（字段 `id/text/owner/risk_refs`）**不兼容**；dissent v1 是字符串数组，v2 是对象数组。
+- v1 的 `approved_actions`（字段 `title/detail/owner/verification`）与 v2 的 `action_items`（字段 `id/text/owner/risk_refs`，另有可选 `verification`）**不兼容**；dissent v1 是字符串数组，v2 是对象数组。v2 的 `verification` 缺省时不出现，给出时须为非空字符串，表示 host 如何确认该项做完。
 - 方案：`protocol_version` 字段区分；v1 parser 保持原样；需要互操作处写**显式适配器**（`adapters/v1_to_v2.ts`），禁止"自然兼容"假设。
 - **v1 → v2 映射禁令**（R2-08）：v1 记录**永不**直接变为 v2 `completed`。v1 `partial`（仅缺核验）→ v2 `blocked` + `block_reason: validation_failed` + note 说明"未做 v2 Phase 6 确认"；如需真正的 v2 可执行结果，必须补齐 v2 的参与、风险、确认与授权条件后重走 Phase 6。字段转换成功 ≠ 协议成功。
 - 阶段 schema 契约：每个阶段分**模型产出**与 **host 信封**两层（R2-08）——模型只产出 §5 各 schema 的数据字段；`proposal_id`、`direction_id`、`material_hash`、`confirmation` 统计、`stop_reason`、`audit` 等一律由 host 在信封层附加/计算，模型不得自报。实现时以本节字段表为准（见下），示例 JSON 不作为契约依据。

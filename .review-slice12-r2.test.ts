@@ -42,13 +42,17 @@ describe('slice12 R2 regression coverage',()=>{
     expect(c.toolPolicy).toBe('sandboxed');expect(a.toolPolicy).toBe('unknown');
     rmSync((c as any).cwd,{recursive:true,force:true});rmSync((a as any).cwd,{recursive:true,force:true});
   });
-  it('S1 R02: three-round full requests exclude own response and older rounds',async()=>{
+  it('S1 R02: three-round requests include own previous reply and exclude older rounds',async()=>{
     const p=providers();const r=await deliberate('TOPIC',cfg(),p);expect(r.status).toBe('completed');
     for(const id of ['a','b']) for(let round=0;round<3;round++) {
       const req=JSON.stringify(p.map.get(id)!.calls[round]);
       const markers=[...req.matchAll(/UNIQUE-(a|b)-R(\d)/g)];
-      expect(markers).toHaveLength(round?1:0);
-      for(const [,who,n]of markers){expect(who).not.toBe(id);expect(+n).toBe(round);}
+      expect(markers).toHaveLength(round?2:0);
+      for(const [,,n]of markers) expect(+n).toBe(round);
+      if(round){
+        expect(markers.map((m)=>m[1]).sort()).toEqual(['a','b']);
+        expect(req).toContain('你自己上一轮');
+      }
     }
   });
   it('S1 R03: availability succeeds, runtime 429 is recorded, and slow peer is awaited',async()=>{

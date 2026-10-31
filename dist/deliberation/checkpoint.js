@@ -291,8 +291,9 @@ function validatePending(v) {
             fail('pending.views must be an object');
         const views = {};
         for (const [k, view] of Object.entries(v.views)) {
-            if (!Array.isArray(view) || view.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.text !== 'string')) {
-                fail(`pending.views[${k}] must be an array of { name, text }`);
+            if (!Array.isArray(view) || view.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.text !== 'string' ||
+                (e.own !== undefined && typeof e.own !== 'boolean'))) {
+                fail(`pending.views[${k}] must be an array of { name, text, own?: boolean }`);
             }
             views[k] = view;
         }
@@ -615,6 +616,9 @@ function validateActionItem(v, field) {
     reqString(v.text, `${field}.text`);
     reqString(v.owner, `${field}.owner`);
     reqStringArray(v.risk_refs, `${field}.risk_refs`);
+    if (v.verification !== undefined && (typeof v.verification !== 'string' || !v.verification.trim())) {
+        fail(`${field}.verification must be a non-empty string when present`);
+    }
 }
 function validateActionList(v, field, nonEmpty) {
     if (!Array.isArray(v) || (nonEmpty && v.length === 0))

@@ -10,7 +10,7 @@ applies_to: release/v0.4
 
 > 实现注记（2026-10-22）：已按本 spec 落地——`src/handoff/`（digest/store/tools）+ MCP 五工具接线（cli.ts）。astra 实现评审两轮（R1 无 P1、3 P2/2 P3 → R2b 验证全关）：入库前递归 JSON-only 校验（参数层+store 边界+快照三处）、稀疏数组规范化、仓库 MCP smoke 脚本已扩展 stdio 全链（create→add→disposition→receipt→status）。375 测试通过。
 
-> 本 spec 对应 [ROADMAP](../../ROADMAP.md) 第 3 项，**2026-10-21 重定范围**：原「Executor 进程运行器」改为本协议。定界依据：产品心智模型（老板与智囊团——host 拍板并亲自执行，witan 只审议）+ astra 定界咨询。两版协议的行动项均为纯文本（v1 `ActionItem{id,title,detail,owner,verification}`、v2 `ConsensusActionItem{id,text,owner,risk_refs}`），无可执行载荷；「合议确认了散文」不构成对任何进程的授权。真正的闭环缺口是**执行记账**：host 执行/拒绝/搁置了什么，目前无结构化回执可追溯回决策包。
+> 本 spec 对应 [ROADMAP](../../ROADMAP.md) 第 3 项，**2026-10-21 重定范围**：原「Executor 进程运行器」改为本协议。定界依据：产品心智模型（老板与智囊团——host 拍板并亲自执行，witan 只审议）+ astra 定界咨询。两版协议的行动项均为纯文本（v1 `ActionItem{id,title,detail,owner,verification}`、v2 `ConsensusActionItem{id,text,owner,risk_refs,verification?}`），无可执行载荷；「合议确认了散文」不构成对任何进程的授权。真正的闭环缺口是**执行记账**：host 执行/拒绝/搁置了什么，目前无结构化回执可追溯回决策包。
 > 评审：astra（medium）R1，8 条意见（2 P1 / 5 P2 / 1 P3）已并入；R2 验证关 5 条，余 3 条（双侧命名空间标签、receipt 的 package_digest 字段与比较口径、拒绝无副作用全局化）已在本版补严。
 
 ## 目标

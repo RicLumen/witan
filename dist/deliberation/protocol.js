@@ -1,3 +1,35 @@
+/**
+ * The deliberation protocol:
+ *
+ *   Round 1 (blind) → Rounds 2..N (cross-examination) → summarize → verify → decide
+ *
+ * Isolation contract (R02): every round's request is built FRESH from an
+ * explicit allowlist — the topic plus (from round 2 on) the immediately
+ * previous round, including the recipient's own previous reply so "what
+ * did you change" is grounded. No conversation history is carried over,
+ * and nothing older than that round is included.
+ *
+ * Anonymity scope (R12): each deliberator gets one anonymous tag for the
+ * whole run (观点A/B/…, shuffled once at start and restored from the
+ * checkpoint). Cross-exam, later rounds, and the summarizer/verifier/decider
+ * transcript all use those tags. The id→label map is only on the result
+ * (and the checkpoint, so resume does not reshuffle). This is pseudonymity
+ * against label bias, not strong anonymity — writing style can still leak
+ * identity.
+ *
+ * Checkpoint & resume (item 4, slice 1): phase-boundary checkpoints
+ * (preflight, each round, summarize, verify) plus a memory-only
+ * pending accumulator for the in-progress stage. Restored outputs
+ * are never re-issued; missing calls are re-issued with views frozen
+ * at round start. See docs/protocols/checkpoint-resume.md.
+ *
+ * Failure model (R03/R04): every model call is isolated. A failed call
+ * degrades that participant for that call; a round needs ≥1 success.
+ * Special roles degrade explicitly: verifier absent → verification skipped
+ * (marked, never faked); summarizer absent → decider covers (marked as
+ * fallback); decider absent → structured block before any spend.
+ */
+import { DEFAULT_MAX_ROUNDS } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
@@ -92,7 +124,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
     }
     const effectiveTopic = resume ? resume.topic : topic;
-    const maxRounds = resume ? resume.max_rounds : (config.deliberation?.max_rounds ?? 3);
+    const maxRounds = resume ? resume.max_rounds : (config.deliberation?.max_rounds ?? DEFAULT_MAX_ROUNDS);
     const roles = resume
         ? { deliberators: resume.roles.deliberators, decider: resume.roles.decider, summarizer: resume.roles.summarizer, verifier: resume.roles.verifier }
         : config.roles;
@@ -390,10 +422,9 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             throw new Error(`deliberation: no anonymous label for ${id}`);
         return label;
     };
-    const anonymizedView = (texts, excludeId) => texts
-        .filter((t) => t.participant !== excludeId)
-        .map((t) => ({ name: labelOf(t.participant), text: t.text }))
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const anonymizedView = (texts, recipientId) => texts
+        .map((t) => ({ name: labelOf(t.participant), text: t.text, own: t.participant === recipientId }))
+        .sort((a, b) => (a.own !== b.own ? (a.own ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const quotaOf = (id) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
     // Current config, not the frozen roster: a deadline is operational,
     // like a credential, and resume should pick up a corrected value.

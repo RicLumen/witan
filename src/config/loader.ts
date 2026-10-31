@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { DEFAULT_CONFIG, type ParticipantConfig, type WitanConfig } from './types.js';
+import { DEFAULT_CONFIG, DEFAULT_MAX_ROUNDS, type ParticipantConfig, type WitanConfig } from './types.js';
 import { validateConsensusV2Config } from '../consensus/types.js';
 import { resolveReasoningEffort } from '../models/catalog.js';
 import { MAX_CALL_TIMEOUT_MS } from '../providers/deadline.js';
@@ -123,7 +123,7 @@ export function validateConfig(config: WitanConfig): void {
   if (config.deliberation !== undefined && !isObject(config.deliberation)) {
     throw new Error('deliberation must be an object');
   }
-  const maxRounds = config.deliberation?.max_rounds === undefined ? 3 : config.deliberation.max_rounds;
+  const maxRounds = config.deliberation?.max_rounds === undefined ? DEFAULT_MAX_ROUNDS : config.deliberation.max_rounds;
   if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) {
     throw new Error(`deliberation.max_rounds must be an integer 1..10, got ${maxRounds}`);
   }

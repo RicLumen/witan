@@ -35,7 +35,7 @@ v2 不新增 status：union 没有 partial，completed 仍要求非空行动项�
 
 ## Host 闭环（推荐流程）
 
-1. **读结果**：`gapsBlockConclusion` 为 true ⇒ 进入补料（为 false 但缺口非空时，结论成立、缺口仅为改进建议，host 自决是否补料）。字段位置：MCP 侧在结果顶层读 `information_gaps` / `gaps_block_conclusion`（v1、v2 同名；v2 的完整原生结果仍在 `v2_result` 内）；CLI 侧须用 `witan deliberate --output <路径>` 保存完整 JSON 并读取——人话输出与 Markdown 报告暂不含缺口字段。
+1. **读结果**：`gapsBlockConclusion` 为 true ⇒ 进入补料（为 false 但缺口非空时，结论成立、缺口仅为改进建议，host 自决是否补料）。字段位置：MCP 侧在结果顶层读 `information_gaps` / `gaps_block_conclusion`（v1、v2 同名；v2 的完整原生结果仍在 `v2_result` 内）。CLI 的人话输出和 `--report` Markdown 也会打印缺口、`gapsBlockConclusion`，以及 v1 的核验 issues、v2 的未关闭 major/blocker 风险、异议和确认票计数与理由。完整 JSON 仍用 `witan deliberate --output <路径>`。
 2. **按清单取材**：项目内检索、查文档，或直接把缺口的 `question` 转问用户。
 3. **重开一局**：用 enriched 简报重新 `deliberate`——原 question + 补料内容 + 前次缺口清单附注（使新一局知道上次缺过什么）。新 job、新 job id；原 job 的缺口随原 job 记录留档，形成可审计的补料链。
 4. **判闭环**：新一局的 `informationGaps` 为空 ⇒ 闭环完成；仍有缺口 ⇒ 循环（host 自决循环次数上限，不由 witan 强制）。

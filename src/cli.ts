@@ -11,7 +11,7 @@ import { DEFAULT_CONFIG } from './config/types.js';
 
 import { gatewayCreateProvider } from './gateway/create-provider.js';
 import { deliberate } from './deliberation/protocol.js';
-import { confirmationVoteLines } from './consensus/host.js';
+import { informationGapLines, openMajorRiskLines, renderV1Report, renderV2Report, confirmationTallyLine } from './cli-report.js';
 import { formatLedgerReceipt, formatPoolObservation, formatReceipt } from './deliberation/output.js';
 import { formatEffortDiagnostic, type EffortDiagnostic } from './models/catalog.js';
 import { killAllCliChildren } from './providers/cli/base.js';
@@ -147,6 +147,15 @@ program
       console.log('Unresolved dissent:');
       for (const d of result.decision.dissent) console.log(`  - ${d}`);
     }
+    console.log(`\nVerification: ${result.verification.status}`);
+    if (result.verification.issues.length > 0) {
+      console.log('Verifier issues:');
+      for (const issue of result.verification.issues) console.log(`  - ${issue}`);
+    } else {
+      console.log('Verifier issues: (none)');
+    }
+    console.log('Information gaps:');
+    for (const line of informationGapLines(result.informationGaps, result.gapsBlockConclusion)) console.log(`  ${line}`);
     console.log(`\nApproved action items (${result.actionItems.length}):`);
     for (const a of result.actionItems) {
       console.log(`  [${a.id}] ${a.title} (owner: ${a.owner})`);
@@ -182,7 +191,7 @@ program
       console.log(`\nJSON saved to ${opts.output}`);
     }
     if (opts.report) {
-      writeFileSync(opts.report, renderReport(result, effortDiags));
+      writeFileSync(opts.report, renderV1Report(result, effortDiags));
       console.log(`Report saved to ${opts.report}`);
     }
     } catch (err) {
@@ -494,9 +503,18 @@ async function runDeliberateV2(
     console.log('Recorded dissent:');
     for (const d of result.dissent) console.log(`  - ${d.direction_id}: ${d.rejected_because.slice(0, 200)}`);
   }
+  console.log('Open risks (major or blocker, still open):');
+  for (const line of openMajorRiskLines(result.risks)) console.log(`  ${line}`);
+  console.log(confirmationTallyLine(
+    result.confirmation_votes,
+    result.status === 'completed' ? { A: result.confirmation.A, W_E: result.confirmation.W_E } : undefined,
+  ));
+  console.log('Information gaps:');
+  for (const line of informationGapLines(result.informationGaps, result.gapsBlockConclusion)) console.log(`  ${line}`);
   console.log(`\nApproved action items (${result.action_items.length}):`);
   for (const a of result.action_items) {
-    console.log(`  [${a.id}] ${a.text.slice(0, 160)} (owner: ${a.owner})`);
+    const verify = a.verification ? ` verify: ${a.verification}` : '';
+    console.log(`  [${a.id}] ${a.text.slice(0, 160)} (owner: ${a.owner})${verify}`);
   }
   if (result.parseErrors.length > 0) {
     console.log('\nParse problems (explicit, not silent):');
@@ -518,69 +536,9 @@ async function runDeliberateV2(
     console.log(`\nJSON saved to ${opts.output}`);
   }
   if (opts.report) {
-    const lines = [
-      `# Deliberation (protocol v2): ${result.topic}`,
-      ``,
-      `Status: ${result.status}`,
-      `Consensus level: ${result.consensus_level ?? '(none)'}`,
-      `Material: v${result.status === 'completed' ? result.material_version : '?'} ${result.status === 'completed' ? result.material_hash : ''}`,
-      `Participants: ${result.participants.join(', ') || '(none)'}`,
-      `Phases: ${result.phases.map((s) => `${s.phase}=${s.status}`).join(', ')}`,
-      ``,
-      ...(effortDiags.length ? ['## Configuration (reasoning_effort)', '', ...effortDiags.map((d) => `- ${formatEffortDiagnostic(d)}`), ''] : []),
-      `## Conclusion`, ``, result.conclusion || '(none)', ``,
-      `## Action items`, ``,
-      ...result.action_items.map((a) => `- [${a.id}] ${a.text} (owner: ${a.owner})`),
-      ``,
-      `## Confirmation votes`, ``,
-      ...(result.confirmation_votes.length ? confirmationVoteLines(result.confirmation_votes) : ['(none)']),
-      ``,
-    ];
-    writeFileSync(opts.report, lines.join('\n'));
+    writeFileSync(opts.report, renderV2Report(result, effortDiags));
     console.log(`Report saved to ${opts.report}`);
   }
-}
-
-function renderReport(result: Awaited<ReturnType<typeof deliberate>>, effortDiags: EffortDiagnostic[] = []): string {
-  const lines: string[] = [
-    `# Deliberation: ${result.topic}`,
-    ``,
-    `Status: ${result.status}`,
-    `Participants: ${result.participants.join(', ') || '(none)'}`,
-    result.degraded.length ? `Excluded: ${result.degraded.map((d) => `${d.id} (${d.reason})`).join(', ')}` : '',
-    `Stages: ${result.stages.map((s) => `${s.stage}=${s.status}`).join(', ')}`,
-    ``,
-  ];
-  const labelRows = Object.entries(result.participantLabels);
-  if (labelRows.length > 0) {
-    lines.push('## Anonymous labels', '', ...labelRows.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, label]) => `- ${label}: ${id}`), '');
-  }
-  if (effortDiags.length) {
-    lines.push('## Configuration (reasoning_effort)', '', ...effortDiags.map((d) => `- ${formatEffortDiagnostic(d)}`), '');
-  }
-  for (const r of result.rounds) {
-    lines.push(`## Round ${r.round}${r.blind ? ' (blind)' : ''}`, '');
-    for (const x of r.responses) {
-      lines.push(`### ${x.participant}${x.ok ? '' : ' (FAILED: ' + x.error + ')'}`, '', x.text ?? '', '');
-    }
-  }
-  lines.push('## Summary', '', result.summaryMarkdown || '(no summary produced)', '');
-  lines.push(`## Verification (${result.verification.status})`, '', result.verification.verifiedConclusion || '(none)', '');
-  if (result.verification.issues.length > 0) {
-    lines.push('Issues found:', ...result.verification.issues.map((i) => `- ${i}`), '');
-  }
-  lines.push('## Decision', '', `Decider: ${result.decision.decider} (confidence: ${result.decision.confidence})`, '', result.decision.conclusion || '(none)', '');
-  if (result.decision.dissent.length > 0) {
-    lines.push('Unresolved dissent:', ...result.decision.dissent.map((d) => `- ${d}`), '');
-  }
-  lines.push('## Approved action items', '');
-  for (const a of result.actionItems) {
-    lines.push(`- **[${a.id}] ${a.title}** (owner: ${a.owner})`, `  ${a.detail}`, `  Verify: ${a.verification}`, '');
-  }
-  if (result.parseErrors.length > 0) {
-    lines.push('## Parse problems', '', ...result.parseErrors.map((e) => `- ${e}`), '');
-  }
-  return lines.join('\n');
 }
 
 const authCommand = program

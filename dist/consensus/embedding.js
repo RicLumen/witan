@@ -1,4 +1,4 @@
-/** 默认：保守 stub，恒返回 null → Phase 3 跳过去重合并。 */
+/** 默认：保守 stub，恒返回 null。协议在小候选池上改问 decider，大池仍不合并。 */
 export class NullEmbeddingProvider {
     name = 'null';
     describe() {

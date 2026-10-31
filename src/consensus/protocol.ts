@@ -47,6 +47,7 @@ import {
   completedResult,
   deadlockResult,
   defaultBudgetCapTokens,
+  defaultKSelect,
   resolveConsensusV2Config,
   validateConsensusV2Config,
 } from './types.js';
@@ -367,6 +368,12 @@ interface Direction {
   score: number;
 }
 
+function formatActionItem(a: ConsensusActionItem, withOwner = true): string {
+  const owner = withOwner ? ` (owner: ${a.owner})` : '';
+  const verify = a.verification ? ` (verify: ${a.verification})` : '';
+  return `${a.id}: ${a.text}${owner}${verify}`;
+}
+
 /**
  * 严格行动 schema（R-18）：草案 / 裁决包 / 修订包共用。
  * 非空列表、合法唯一 ID、非空 text/owner、risk_refs 必须引用已知风险。
@@ -402,6 +409,14 @@ function validateActionItems(
       return null;
     }
     seen.add(id);
+    let verification: string | undefined;
+    if (a.verification !== undefined) {
+      if (typeof a.verification !== 'string' || !a.verification.trim()) {
+        ctx.parseErrors.push(`${what}: action "${id}" verification must be a non-empty string when present`);
+        return null;
+      }
+      verification = a.verification.trim();
+    }
     const refs = Array.isArray(a.risk_refs) ? a.risk_refs : [];
     for (const r of refs) {
       if (typeof r !== 'string' || !knownRiskIds.has(r)) {
@@ -409,7 +424,7 @@ function validateActionItems(
         return null;
       }
     }
-    out.push({ id, text, owner, risk_refs: refs as string[] });
+    out.push({ id, text, owner, risk_refs: refs as string[], ...(verification ? { verification } : {}) });
   }
   return out;
 }
@@ -929,8 +944,11 @@ export async function deliberateV2(
   const N0 = Math.max((resume ? resume.roles.deliberators : config.roles.deliberators).length, 2);
   // An omitted cap scales with N. An explicit value is kept. Resume
   // uses the frozen cap (already on c2) and does not recompute.
-  if (!restored && config.consensus_v2?.budget_cap_tokens === undefined) {
-    c2 = { ...c2, budget_cap_tokens: defaultBudgetCapTokens(N0) };
+  if (!restored) {
+    const patch: Partial<typeof c2> = {};
+    if (config.consensus_v2?.budget_cap_tokens === undefined) patch.budget_cap_tokens = defaultBudgetCapTokens(N0);
+    if (config.consensus_v2?.K_select === undefined) patch.K_select = defaultKSelect(N0);
+    if (patch.budget_cap_tokens !== undefined || patch.K_select !== undefined) c2 = { ...c2, ...patch };
   }
   const R = c2.refine_rounds;
   const Mworst = N0;
@@ -939,7 +957,8 @@ export async function deliberateV2(
   const substituteCap = (MAX_CRITIC_ATTEMPTS - 1) * 2 * R * Mworst;
   const calls = new CallBudget({
     phase1: N0, phase2: N0, tiebreak: 1,
-    // R-17：灰区只有初始 1 批；补位不触发新批次（不确定对保守不合并），故 cap=1
+    // R-17：灰区只有初始 1 批；补位不触发新批次（不确定对保守不合并），故 cap=1。
+    // 无 embedding 且候选池 ≤3 时，这一次调用用来判断全部成对。
     gray: 1,
     advocate: R * Mworst, critic: R * Mworst,
     fix4: R * Mworst, fixReview4: R * Mworst, substitute: substituteCap,
@@ -1972,13 +1991,26 @@ export async function deliberateV2(
       const poolIds = ranked.map((c) => c.proposalId);
       let sims = new Map<string, number>();
       const vectors = await embedding.embed(poolIds.map((pid) => proposalById.get(pid)!.data.proposal));
+      // No vector model (CLI/MCP never inject one). A pool of at most
+      // three proposals, with at least two shortlisted, is one decider
+      // batch — the same gray call, not a second one. A single shortlist
+      // entry has no pair. Larger pools stay unmerged.
+      let deciderBatch = false;
       if (vectors === null || embSpec.model === '') {
-        audit.record('dedup_no_embedding', { reason: vectors === null ? 'embed failed' : 'model not configured' });
-        emit('dedup: embedding unavailable, conservative no-merge');
+        deciderBatch = !c2.dedup_strict && poolIds.length >= 2 && poolIds.length <= 3 && selectedIds.length >= 2;
+        audit.record('dedup_no_embedding', {
+          reason: vectors === null ? 'embed failed' : 'model not configured',
+          candidates: poolIds.length,
+          decider_batch: deciderBatch,
+        });
         if (c2.dedup_strict) {
+          emit('dedup: embedding unavailable, strict mode');
           phases.push({ phase: 'phase3', status: 'failed', detail: 'embedding unavailable in strict mode' });
           return blocked('provider_failure', 'Embedding unavailable (dedup_strict=true).');
         }
+        emit(deciderBatch
+          ? `dedup: no embedding, ${poolIds.length} candidates; decider judges all pairs once`
+          : 'dedup: embedding unavailable, conservative no-merge');
       } else {
         // 长度策略：超长按固定策略处理并记录（R-16）
         const effLen = (t: string): number => {
@@ -2008,9 +2040,20 @@ export async function deliberateV2(
         return new Set(env.risks.filter((r) => r.severity === 'blocker').map((r) => r.risk_key));
       };
       const grayPairs: [string, string][] = [];
+      const queuedForDecider = new Set<string>();
+      if (deciderBatch) {
+        for (let i = 0; i < poolIds.length; i++) {
+          for (let j = i + 1; j < poolIds.length; j++) {
+            grayPairs.push([poolIds[i], poolIds[j]]);
+            queuedForDecider.add(pairKey(poolIds[i], poolIds[j]));
+          }
+        }
+        audit.record('dedup_decider_batch', { candidates: poolIds.length, pairs: grayPairs.length });
+      }
       const tryMerge = async (a: string, b: string): Promise<boolean> => {
         const key = pairKey(a, b);
         if (decided.has(key)) return decided.get(key) === 'same';
+        if (queuedForDecider.has(key)) return false; // one batch, judged in runGrayZone
         const sim = sims.get(key) ?? 0;
         if (sims.size > 0 && sim >= c2.dedup_tau_auto) {
           const envA = proposalById.get(a)!;
@@ -2309,7 +2352,7 @@ export async function deliberateV2(
               cls, cid, cp,
               CRITIC_PROMPT(
                 topic, repEnv.data.direction,
-                draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'),
+                draftActions.map((a) => `- ${formatActionItem(a)}`).join('\n'),
                 riskTextFull(reviewScope, draftActions, draftHash),
                 cid !== criticId || independent,
                 criticBlockerIds(reviewScope),
@@ -2407,7 +2450,7 @@ export async function deliberateV2(
             const reText = await call(
               reCls, cid, cp,
               CRITIC_PROMPT(topic, repEnv.data.direction,
-                draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
+                draftActions.map((a) => `- ${formatActionItem(a, false)}`).join('\n'),
                 riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent,
                 criticBlockerIds(fixReviewScope)),
               `role:phase4:${d.direction_id}:fixReview`
@@ -2570,7 +2613,7 @@ export async function deliberateV2(
             return {
               id: d.direction_id,
               direction: r.conclusion,
-              actions: r.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'),
+              actions: r.actions.map((a) => `- ${formatActionItem(a)}`).join('\n'),
               top1: d.top1,
               score: d.score,
             };
@@ -2755,7 +2798,7 @@ export async function deliberateV2(
       [
         `结论：${finalPkg.conclusion}`,
         '行动：',
-        ...finalPkg.actions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`),
+        ...finalPkg.actions.map((a) => `- ${formatActionItem(a)}`),
         '关键约束：',
         `- 目标：${repProposal().data.goal}`,
         ...repProposal().data.constraints.map((c) => `- 约束：${c}`),
@@ -2932,7 +2975,7 @@ export async function deliberateV2(
       const critText = await call(
         'revise6Review', criticId, criProvider,
         CRITIC_PROMPT(topic, selectedDirectionId,
-          revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
+          revisedActions.map((a) => `- ${formatActionItem(a, false)}`).join('\n'),
           riskTextFull(revisionScope, revisedActions, revDraftHash), true,
           criticBlockerIds(revisionScope)),
         'role:phase6:review');

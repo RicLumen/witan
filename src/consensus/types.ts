@@ -160,12 +160,14 @@ export interface ConfirmationVote {
   gaps_block_conclusion: boolean;
 }
 
-/** 最终行动项（result-v2）。 */
+/** 最终行动项（result-v2）。`verification` 可选，缺省时字段不出现。 */
 export interface ConsensusActionItem {
   id: string;
   text: string;
   owner: string;
   risk_refs: string[];
+  /** How the host can tell this item is done. Omitted when the model did not supply one. */
+  verification?: string;
 }
 
 /** 最终异议项（result-v2）。 */
@@ -369,6 +371,18 @@ export function defaultBudgetCapTokens(deliberators: number): number {
   return 100_000 * Math.max(2, deliberators);
 }
 
+/**
+ * Default shortlist size when `K_select` is omitted. A fixed 3 sends
+ * every direction to refine in a 3-person first-choice cycle (each
+ * proposal has one top-1 vote, so all three are supported). min(3, n-1)
+ * keeps one direction out of that cycle. n is at least 2, the same
+ * floor admission uses. An explicit K_select is left alone.
+ */
+export function defaultKSelect(deliberators: number): number {
+  const n = Math.max(2, deliberators);
+  return Math.min(3, n - 1);
+}
+
 /** §9 配置项。 */
 export interface ConsensusV2Config {
   k_top?: number;
@@ -392,6 +406,8 @@ export interface ConsensusV2Config {
 /** §9 默认值（文档字面）。 */
 export const DEFAULT_CONSENSUS_V2: Required<ConsensusV2Config> = {
   k_top: 2,
+  // Static illustration for n≥4. An omitted K_select is replaced with
+  // defaultKSelect(N) before Phase 2, the same way the budget cap is.
   K_select: 3,
   quorum_min: 2,
   dedup_tau_auto: 0.88,

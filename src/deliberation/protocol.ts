@@ -4,10 +4,10 @@
  *   Round 1 (blind) → Rounds 2..N (cross-examination) → summarize → verify → decide
  *
  * Isolation contract (R02): every round's request is built FRESH from an
- * explicit allowlist — the topic plus (from round 2 on) the other
- * participants' previous-round responses. No conversation history is carried
- * over. A participant never sees its own previous text, and never sees
- * anything older than the immediately previous round.
+ * explicit allowlist — the topic plus (from round 2 on) the immediately
+ * previous round, including the recipient's own previous reply so "what
+ * did you change" is grounded. No conversation history is carried over,
+ * and nothing older than that round is included.
  *
  * Anonymity scope (R12): each deliberator gets one anonymous tag for the
  * whole run (观点A/B/…, shuffled once at start and restored from the
@@ -29,7 +29,7 @@
  * (marked, never faked); summarizer absent → decider covers (marked as
  * fallback); decider absent → structured block before any spend.
  */
-import type { ParticipantConfig, SubscriptionQuota, WitanConfig } from '../config/types.js';
+import { DEFAULT_MAX_ROUNDS, type ParticipantConfig, type SubscriptionQuota, type WitanConfig } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
@@ -220,7 +220,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     throw new Error('checkpoint: run carries a security-failure terminal marker; refusing resume (permanently unresumable)');
   }
   const effectiveTopic = resume ? resume.topic : topic;
-  const maxRounds = resume ? resume.max_rounds : (config.deliberation?.max_rounds ?? 3);
+  const maxRounds = resume ? resume.max_rounds : (config.deliberation?.max_rounds ?? DEFAULT_MAX_ROUNDS);
   const roles = resume
     ? { deliberators: resume.roles.deliberators, decider: resume.roles.decider, summarizer: resume.roles.summarizer, verifier: resume.roles.verifier }
     : config.roles;
@@ -522,11 +522,10 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     if (!label) throw new Error(`deliberation: no anonymous label for ${id}`);
     return label;
   };
-  const anonymizedView = (texts: { participant: string; text: string }[], excludeId: string): { name: string; text: string }[] =>
+  const anonymizedView = (texts: { participant: string; text: string }[], recipientId: string): { name: string; text: string; own: boolean }[] =>
     texts
-      .filter((t) => t.participant !== excludeId)
-      .map((t) => ({ name: labelOf(t.participant), text: t.text }))
-      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      .map((t) => ({ name: labelOf(t.participant), text: t.text, own: t.participant === recipientId }))
+      .sort((a, b) => (a.own !== b.own ? (a.own ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
   const quotaOf = (id: string) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
   // Current config, not the frozen roster: a deadline is operational,

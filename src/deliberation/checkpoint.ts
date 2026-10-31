@@ -155,7 +155,8 @@ export interface PendingStage {
   /** Per-participant settled round outputs (success and genuine failure). Absent = not executed. */
   responses?: Record<string, PendingRoundResponse>;
   /** Per-receiver anonymized views, computed once at round start; re-issues reuse them verbatim. */
-  views?: Record<string, { name: string; text: string }[]>;
+  /** `own` marks the recipient's own previous-round reply. Absent on checkpoints frozen before that field existed. */
+  views?: Record<string, { name: string; text: string; own?: boolean }[]>;
   /** Settled single-call-stage result; absent = not executed. */
   result?: { ok: true; output: string; receipt?: ProviderReceipt } | { ok: false; error: string; receipt?: ProviderReceipt };
   /**
@@ -607,12 +608,13 @@ function validatePending(v: unknown): PendingStage {
   }
   if (v.views !== undefined) {
     if (!isObj(v.views)) fail('pending.views must be an object');
-    const views: Record<string, { name: string; text: string }[]> = {};
+    const views: Record<string, { name: string; text: string; own?: boolean }[]> = {};
     for (const [k, view] of Object.entries(v.views)) {
-      if (!Array.isArray(view) || view.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.text !== 'string')) {
-        fail(`pending.views[${k}] must be an array of { name, text }`);
+      if (!Array.isArray(view) || view.some((e) => !isObj(e) || typeof e.name !== 'string' || typeof e.text !== 'string' ||
+          (e.own !== undefined && typeof e.own !== 'boolean'))) {
+        fail(`pending.views[${k}] must be an array of { name, text, own?: boolean }`);
       }
-      views[k] = view as { name: string; text: string }[];
+      views[k] = view as { name: string; text: string; own?: boolean }[];
     }
     pending.views = views;
   }
@@ -898,6 +900,9 @@ function validateActionItem(v: unknown, field: string): void {
   reqString(v.text, `${field}.text`);
   reqString(v.owner, `${field}.owner`);
   reqStringArray(v.risk_refs, `${field}.risk_refs`);
+  if (v.verification !== undefined && (typeof v.verification !== 'string' || !(v.verification as string).trim())) {
+    fail(`${field}.verification must be a non-empty string when present`);
+  }
 }
 
 function validateActionList(v: unknown, field: string, nonEmpty: boolean): void {

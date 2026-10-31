@@ -39,7 +39,7 @@ roles:
   verifier: deep
   decider: fast
 deliberation:
-  max_rounds: 3
+  max_rounds: 2
 ```
 
 `participants` 的 key 是稳定 participant ID；模型名不是角色名。`deliberators` 不可重复，所有角色必须引用存在的 participant。v1 使用总结者、核验者和决策者；v2 以 deliberators 与 decider 为主要入口，并按阶段选择主张者和批评者。共用 YAML 的 CLI/MCP 仍要求完整角色配置。v2 至少需要满足多参与者 quorum，不能把同账户别名数量当成独立性的实证。
@@ -69,9 +69,9 @@ participants:
 
 ## 轮数与入口差异
 
-- CLI v1：配置 `max_rounds` 默认 3，显式 `--rounds` 覆盖，范围 1..10。
+- CLI v1：配置 `max_rounds` 默认 2，显式 `--rounds` 覆盖，范围 1..10。
 - MCP v1：`effort=quick/standard/deep` 映射 1/2/3 轮，覆盖配置轮数。
-- v2：采用 `consensus_v2` 的专用阶段参数，例如 `refine_rounds`、`confirm_revote_max` 和 `budget_cap_tokens`；不要把 v1 的 `--rounds` 或 MCP `effort` 当作 v2 的阶段预算开关。默认值和范围见[规范 §9](../protocols/consensus-v2.md)及[运行时校验](../../src/consensus/types.ts)。
+- v2：采用 `consensus_v2` 的专用阶段参数，例如 `refine_rounds`、`confirm_revote_max` 和 `budget_cap_tokens`；不要把 v1 的 `--rounds` 或 MCP `effort` 当作 v2 的阶段预算开关。省略 `K_select` 时为 `min(3, n−1)`（3 人默认 2）。默认值和范围见[规范 §9](../protocols/consensus-v2.md)及[运行时校验](../../src/consensus/types.ts)。
 
 `budget_cap_tokens` 当前是启发式预算约束，不是实际服务账单硬上限，见[未关闭限制](../reviews/status.md)。省略时按审议人数缩放（每人 100000 token，至少按 2 人计）。一次运行的最坏上界超过它时，结果会写明要提高 `consensus_v2.budget_cap_tokens`，以及至少要设到的值。这个上界覆盖可见回答，不另行为推理 token 预留；推理在结算时全额计入，可能使后续调用因预算被拒。
 

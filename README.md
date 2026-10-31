@@ -10,7 +10,7 @@ Witan 是模型无关的 **TypeScript CLI + stdio MCP Server + 多模型合议�
 
 | 范围 | 当前状态与限制 |
 | --- | --- |
-| Protocol v1 | 已实现盲答、交叉质疑、总结、核验、决策；冻结维护；completed/partial/blocked 三态 |
+| Protocol v1 | 已实现盲答、交叉质疑、总结、核验、决策；与 v2 共存，继续维护；completed/partial/blocked 三态 |
 | Protocol v2 | 已实现六阶段共识与结构化行动包；仍有预算、审计及部分协议校验的已知限制，见[台账](docs/reviews/status.md) |
 | CLI 与 MCP | init/doctor/presets/models/deliberate/tune/state/auth/mcp 已实现。MCP 为 stdio 异步 job。终态 job、handoff、quota 与阶段断点默认落盘；运行中 job 不作为 running 恢复。`WITAN_STATE_VOLATILE=1` 不落盘 |
 | Provider | openai-compatible、gemini-api、gateway 与 mock 以 `toolPolicy: disabled` 进入审议。claude-code 仅在 `restricted_read` 且证据与本次实现+配置匹配时准入。codex-cli 声明 `sandboxed`，但该 read-only 配方不构成已验证的读约束，配置 `restricted_read` 会在加载时拒绝，不能入审议 |

@@ -90,7 +90,7 @@ Temporal 用事件溯源 + 工作流历史重放实现任意点恢复，能力�
 
 ### 为什么阶段内重发是安全的（witan 自有性质）
 
-v1 的隔离契约（R02）是关键：每轮请求只由 topic + 上一轮他人文本现场构造，不依赖本轮内兄弟调用的结果。因此同一轮内缺失的调用可以独立重发，重发结果与「未中断时」在协议语义上等价——重发不改变任何已完成调用的输入。v2 各阶段的调用同样只依赖已完成阶段的冻结产物（Phase 2 的 ballots 只依赖 Phase 1 的 proposals，依此类推），阶段内重发不污染已完成输入。这是本 spec 敢在「阶段内已完成调用保留、未完成调用重发」上立足的依据；没有 R02，这条不成立。
+v1 的隔离契约（R02）是关键：每轮请求只由 topic + 上一轮发言现场构造（含自己的上一轮回答，标明 `own`；不含更早轮次），不依赖本轮内兄弟调用的结果。因此同一轮内缺失的调用可以独立重发，重发结果与「未中断时」在协议语义上等价——重发不改变任何已完成调用的输入。旧断点里没有 `own` 的视图按当时冻住的内容重发。v2 各阶段的调用同样只依赖已完成阶段的冻结产物（Phase 2 的 ballots 只依赖 Phase 1 的 proposals，依此类推），阶段内重发不污染已完成输入。这是本 spec 敢在「阶段内已完成调用保留、未完成调用重发」上立足的依据；没有 R02，这条不成立。
 
 ## 设计
 
@@ -132,7 +132,7 @@ interface PendingStage {
   /** 轮次内已结算的调用输出（成功与真实失败）；被暂停取消的调用不在其中，续跑时重发。 */
   responses?: Record<string, { ok: boolean; text?: string; error?: string }>;
   /** 本轮每位接收者的匿名视图（轮次开始时一次算好），重发时原样复用，保证输入与中断前一致。 */
-  views?: Record<string, { name: string; text: string }[]>;
+  views?: Record<string, { name: string; text: string; own?: boolean }[]>;
   /** 单调用阶段（summarize/verify/decide）已结算的结果（成功或真实失败的判别联合）；缺失表示未执行，续跑时重发。成功返回的 decide 窗口即由此覆盖。 */
   result?: { ok: true; output: string } | { ok: false; error: string };
 }
