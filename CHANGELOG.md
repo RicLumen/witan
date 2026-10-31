@@ -7,7 +7,7 @@
 
 ## [0.7.0] - 2026-10-31
 
-发布记录：签注 Tag `v0.7.0` 与 GitHub Release 尚未创建，将在 `dev`→`main` 合并之后指向届时的 main 尖端（该提交的 main CI 须为 success 后方可打 Tag）。未发布 npm 包。
+发布记录：签注 Tag `v0.7.0` 指向 main 提交 `4ed5bef`（其 main CI Run 41183338390 为 success）；GitHub Release：https://github.com/RicLumen/witan/releases/tag/v0.7.0 。未发布 npm 包。
 
 自 `v0.6.0`（`c3d7f50`）以来合入 `dev` 的用户可见变化。统一 API spec（`docs/protocols/unified-api-access.md`）仍是 draft；下面的 S0–S4 是已落地的代码切片，生产接入尚未锁定。
 
