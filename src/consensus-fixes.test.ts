@@ -1391,7 +1391,7 @@ describe('R3：四个 P1 的状态与终态回归', () => {
     expect(transitions.map((e) => e.data.to)).toEqual(['mitigated', 'open']);
   });
 
-  it.each(['r-ghost', 'r-p-02-1', 'r-p-01-2'])('R-10：初审 unresolved=%s 不存在/越界/非 blocker，整份审查无效', async (invalidId) => {
+  it.each(['r-ghost', 'r-p-02-1'])('R-10：初审 unresolved=%s 不存在或越界，整份审查无效', async (invalidId) => {
     const props = blockerProposals();
     props[0].key_risks.push({ text: '非阻断观察项', severity: 'major' });
     props[1].key_risks = [{ text: '仅其他方向的 blocker', severity: 'blocker' }];
@@ -1401,9 +1401,42 @@ describe('R3：四个 P1 的状态与终态回归', () => {
     } });
     expectOpenBlocked(result, 'r-p-01-1');
     expect(result.audit.events.filter((e) => e.kind === 'risk_review')).toHaveLength(0);
+    expect(result.audit.events.some((e) => e.kind === 'blocking_unresolved_non_blocker_dropped')).toBe(false);
+    expect(result.parseErrors.some((e) => e.includes('unknown or out-of-scope'))).toBe(true);
     expect(result.risks.some((r) => r.text === '非法审查不得登记此风险')).toBe(false);
     expect(trace.filter((c) => c.marker === 'phase-4-critic')).toHaveLength(2);
     expect(JSON.stringify(result.audit.events.find((e) => e.kind === 'phase4_viable')!.data)).not.toContain('"peer_review":"ok"');
+  });
+
+  it('初审把 major 写入 blocking_unresolved：丢掉该 ID 并保留审查', async () => {
+    const props = blockerProposals();
+    props[0].key_risks.push({ text: '非阻断观察项', severity: 'major' });
+    const { result, trace } = await runCase({ proposals: props, config: { require_peer_review: true }, reply: ({ marker }) => {
+      if (marker === 'phase-4-advocate') return draft([handling('r-p-01-1')]);
+      if (marker === 'phase-4-critic') return {
+        verdict: 'pass',
+        blocking_unresolved: ['r-p-01-2'],
+        new_risks: [{ text: '审查仍应登记的观察项', severity: 'minor' }],
+      };
+    } });
+    expect(result.status, result.conclusion).toBe('completed');
+    const criticPrompts = trace.filter((c) => c.marker === 'phase-4-critic');
+    expect(criticPrompts).toHaveLength(1);
+    const allow = criticPrompts[0].prompt.match(/当前允许的阻断风险 ID：(.+)/)?.[1];
+    expect(allow).toBe('r-p-01-1');
+    expect(criticPrompts[0].prompt).toContain('只能填写上方风险台账中标记为 [blocker/…] 的 ID');
+    expect(criticPrompts[0].prompt).toContain('r-p-01-2 [major/');
+    const note = result.audit.events.find((e) => e.kind === 'blocking_unresolved_non_blocker_dropped');
+    expect(note?.data).toMatchObject({
+      what: expect.stringMatching(/:critic$/),
+      dropped: [{ risk_id: 'r-p-01-2', severity: 'major' }],
+    });
+    expect(result.audit.events.filter((e) => e.kind === 'risk_review')).toHaveLength(1);
+    expect(JSON.stringify(result.audit.events.find((e) => e.kind === 'phase4_viable')!.data)).toContain('"peer_review":"ok"');
+    expect(result.risks.find((r) => r.source_risk_id === 'r-p-01-1')?.status).toBe('mitigated');
+    expect(result.risks.find((r) => r.source_risk_id === 'r-p-01-2')?.status).toBe('open');
+    expect(result.risks.some((r) => r.text === '审查仍应登记的观察项' && r.severity === 'minor')).toBe(true);
+    expect(result.audit.events.some((e) => e.kind === 'direction_blocked')).toBe(false);
   });
 
   it('R-10：修正复核的 ghost 引用不能关闭真实 blocker 或登记新风险', async () => {

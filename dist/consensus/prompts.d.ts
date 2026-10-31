@@ -19,8 +19,8 @@ export interface BallotMaterial {
 export declare function PHASE2_PROMPT(topic: string, materials: BallotMaterial[], ownLabel: string, kTop: number): string;
 /** Phase 4 主张者：产出行动草案。 */
 export declare function ADVOCATE_PROMPT(topic: string, direction: string, proposalText: string, risks: string): string;
-/** Phase 4 批评者：独立审查。 */
-export declare function CRITIC_PROMPT(topic: string, direction: string, draftActions: string, riskLedger: string, independent: boolean): string;
+/** Phase 4 批评者：独立审查。blockerIds 是本台账中 severity 为 blocker 的 ID，写入允许列表。 */
+export declare function CRITIC_PROMPT(topic: string, direction: string, draftActions: string, riskLedger: string, independent: boolean, blockerIds: readonly string[]): string;
 /** Phase 4 修正：主张者修订。 */
 export declare function FIX_PROMPT(topic: string, direction: string, criticVerdict: string, draftContent?: string): string;
 /** 有界风险处置：完整风险文本、共享约束与当前行动均为待评估材料。 */

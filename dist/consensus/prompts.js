@@ -85,8 +85,9 @@ ${risks}
 
 ${ADVOCATE_OUTPUT_FORMAT(direction)}`;
 }
-/** Phase 4 批评者：独立审查。 */
-export function CRITIC_PROMPT(topic, direction, draftActions, riskLedger, independent) {
+/** Phase 4 批评者：独立审查。blockerIds 是本台账中 severity 为 blocker 的 ID，写入允许列表。 */
+export function CRITIC_PROMPT(topic, direction, draftActions, riskLedger, independent, blockerIds) {
+    const allowed = blockerIds.length > 0 ? blockerIds.join('、') : '（无）';
     return `[witan-v2:phase-4-critic]
 你是某合议方向的批评者${independent ? '（独立审查者：你并未反对该方向，请做中立审查）' : ''}。请审查以下行动草案。
 
@@ -102,9 +103,13 @@ ${riskLedger}
 1. 逐项检查既有**阻断风险**是否被真正处理（只看字符串去重不算，必须看处理意见是否实质覆盖）；
 2. 可以提出**新的**实质性风险；如果没有新增， new_risks 返回空数组——这是合法结果，不许为了凑数编造。
 
+blocking_unresolved 只能填写上方风险台账中标记为 [blocker/…] 的 ID。
+当前允许的阻断风险 ID：${allowed}
+major、minor，以及不在上述列表中的 ID，都不得写入。没有未解决的阻断风险时返回空数组。
+
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
-  "blocking_unresolved": ["仍未解决的阻断风险ID"],
+  "blocking_unresolved": ["仍未解决的阻断风险 ID，且必须来自上方允许列表"],
   "new_risks": [{"text": "新风险描述", "severity": "blocker|major|minor"}],
   "verdict": "pass|needs_fix"
 }
