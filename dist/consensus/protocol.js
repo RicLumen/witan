@@ -4,7 +4,8 @@ import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.j
 import { QuotaScheduler } from '../deliberation/scheduler.js';
 import { verifyCallDocs } from '../admission/manifest.js';
 import { abortError, currentSignal, withAbortSignal } from '../utils/cancellation.js';
-import { blockedResult, completedResult, deadlockResult, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
+import { resolveCallTimeoutMs } from '../providers/deadline.js';
+import { blockedResult, completedResult, deadlockResult, defaultBudgetCapTokens, resolveConsensusV2Config, validateConsensusV2Config, } from './types.js';
 import { aggregateBallots, aggregateConfirmationGaps, canonicalize, checkQuorum, computeConsensusLevel, cosineSim, majorityProtected, materialHash, rankCandidates, requiredDissentIds, riskKey, selectRepresentative, sha256Hex, structuralEquivalent, validateBallot, } from './host.js';
 import { ADVOCATE_PROMPT, AUTHORIZE_PROMPT, CONFIRM_PROMPT, CRITIC_PROMPT, DECIDER_SELECT_PROMPT, FIX_PROMPT, GRAY_ZONE_PROMPT, PHASE1_PROMPT, PHASE2_PROMPT, RISK_DISPOSITION_PROMPT, TIEBREAK_PROMPT, } from './prompts.js';
 import { NullEmbeddingProvider } from './embedding.js';
@@ -16,10 +17,14 @@ import { SecurityFailure } from '../admission/security.js';
 function parseJsonBlock(text, ctx, what) {
     if (text === null)
         return null;
-    const raw = extractJsonBlock(text);
-    if (raw === null)
-        ctx.parseErrors.push(`${what}: no \`\`\`json block found`);
-    return raw;
+    const block = extractJsonBlock(text);
+    if (!block.ok) {
+        ctx.parseErrors.push(block.reason === 'missing'
+            ? `${what}: no \`\`\`json block found`
+            : `${what}: invalid JSON`);
+        return null;
+    }
+    return block.value;
 }
 /**
  * 严格 CriticOutput 运行时校验（R-10）：
@@ -649,6 +654,11 @@ export async function deliberateV2(topic, config, opts = {}) {
         // §7.3 逻辑调用硬上限（R-13：fix4/fixReview4 与 revise6/revise6Review 独立计数器）。
         // N0 comes from the frozen roster on resume (never from fresh config).
         const N0 = Math.max((resume ? resume.roles.deliberators : config.roles.deliberators).length, 2);
+        // An omitted cap scales with N. An explicit value is kept. Resume
+        // uses the frozen cap (already on c2) and does not recompute.
+        if (!restored && config.consensus_v2?.budget_cap_tokens === undefined) {
+            c2 = { ...c2, budget_cap_tokens: defaultBudgetCapTokens(N0) };
+        }
         const R = c2.refine_rounds;
         const Mworst = N0;
         // R-13：候补上限 —— 每审查入口最多 (MAX_CRITIC_ATTEMPTS-1)=1 次候补；
@@ -864,6 +874,11 @@ export async function deliberateV2(topic, config, opts = {}) {
             inFlightCallDocs.delete(what);
             syncCallDocs();
         };
+        const callTimeoutOf = (providerId) => {
+            const participant = config.participants[providerId];
+            const connection = participant?.connection ? config.connections?.[participant.connection] : undefined;
+            return resolveCallTimeoutMs(participant?.call_timeout_ms, connection?.call_timeout_ms);
+        };
         const call = async (cls, providerId, provider, prompt, what, extra = {}) => {
             const restored = resumePending?.phase === pendingPhase && !suppressedRestores.has(what)
                 ? resumePending.responses?.[what]
@@ -875,8 +890,9 @@ export async function deliberateV2(topic, config, opts = {}) {
             // calls with frozen docs verify before scheduling.
             verifyResumeCallDocs(providerId, provider, what, resumePending?.phase === pendingPhase ? resumePending.callDocs?.[what] : undefined);
             const verifiedDocs = resumeVerifiedDocs.get(what);
+            const limit = callTimeoutOf(providerId);
             const text = await meteredCall(ctx, cls, providerId, provider, prompt, what, {
-                scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs,
+                scheduler: ctx.scheduler, timeoutMs: extra.timeoutMs === undefined ? limit : Math.min(extra.timeoutMs, limit),
                 // Per-call docs bound to participant × current phase (spec §6):
                 // pendingPhase is set by setPhasePending at each phase's start, so
                 // every fresh call carries its own phase key. Restored calls return
@@ -886,12 +902,11 @@ export async function deliberateV2(topic, config, opts = {}) {
                 phase: pendingPhase,
                 onCallSnapshot: (snap) => { inFlightCallDocs.set(what, snap); syncCallDocs(); },
             });
-            // Caller abort stops the run (v1 rule): meteredCall absorbs an
-            // abort as a per-call null, but a cancelled run must NOT degrade
-            // through the remaining phases into a blocked result — that would
-            // terminal-settle (and delete) the very pause checkpoint shutdown
-            // just flushed. Throw so the outer catch rethrows (below) and the
-            // caller (JobManager) pause-marks instead of settling.
+            // A run-level abort must not be recorded as a settled absence.
+            // meteredCall rethrows it; this check covers a null return that
+            // raced the abort. The outer catch rethrows so JobManager can
+            // pause (shutdown) or stop (max_duration) instead of settling a
+            // blocked result over the checkpoint.
             if (currentSignal()?.aborted)
                 throw abortError(currentSignal());
             // Record settled outcomes only: an abort-cancelled call is NOT a

@@ -13,6 +13,7 @@ import { GoogleGenerativeAI, type GenerationConfig } from '@google/generative-ai
 import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReceipt, ProviderReply } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
 
 /**
@@ -34,9 +35,10 @@ export class GeminiApiProvider implements AIProvider {
   readonly model: string;
   private readonly apiKey: string;
   private readonly effectiveReasoningEffort?: string;
+  private readonly timeoutMs: number;
   private client: GoogleGenerativeAI | null = null;
 
-  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string }) {
+  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string; timeoutMs?: number }) {
     if (opts.baseURL) {
       throw new Error(
         `Participant "${opts.name}": gemini-api transport does not support base_url. ` +
@@ -47,6 +49,7 @@ export class GeminiApiProvider implements AIProvider {
     this.model = opts.model;
     this.apiKey = opts.apiKey;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
   private getClient(): GoogleGenerativeAI {
@@ -78,9 +81,9 @@ export class GeminiApiProvider implements AIProvider {
     }));
     const chat = model.startChat({ history });
     const last = messages[messages.length - 1];
-    // Match the ten-minute generation bound used by CLI and OpenAI transports.
+    // Same generation bound as the CLI transports, overridable per participant.
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(new Error('Gemini generation timed out')), 10 * 60 * 1000);
+    const timer = setTimeout(() => deadline.abort(new CallTimeoutError(this.timeoutMs)), this.timeoutMs);
     const generationSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
     let result;
     try {

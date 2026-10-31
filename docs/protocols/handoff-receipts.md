@@ -114,7 +114,8 @@ v1 的 action id 是位置生成的（`action-N`，单份结果内唯一、跨 j
 | --- | --- | --- |
 | v1 completed / partial / blocked | 有 result | ✅ |
 | v2 completed / blocked / deadlock（job 层显示 partial，原生状态保留 deadlock，actions 可能为空） | 有 resultV2 | ✅ |
-| running / timeout（尚无结果；timeout 后台续跑、之后落真实结果，不存在临时结果替换） | 无 | ❌ 报错，不建单 |
+| running（尚无结果） | 无 | ❌ 报错，不建单 |
+| timeout（`max_duration_ms` 已中止，无协议结果，不会事后补上结果） | 无 | ❌ 报错，不建单 |
 | failed 且无结果 | 无 | ❌ |
 
 - **冻结**：首次建单成功即冻结快照；此后 job 结果对象再变（不存在此路径，但防御性地）不影响交接单。
@@ -180,7 +181,7 @@ receipt 与 disposition **互相独立**：receipt 可先于任何 disposition �
 ## 验收标准
 
 1. **建单与摘要**：对 mock 的 v1 completed job、v2 job（含 deadlock 空 actions）各建单成功；快照 actions 与结果行动项逐字段深相等；digest 用独立实现按本 spec 规范复算一致（含一组黄金向量：固定快照 → 固定 digest）；同 job 二次建单返回同一 `handoff_id` 且状态深相等；job 被驱逐后二次建单仍返回既有单。
-2. **资格矩阵**：running/timeout/failed-无结果 → 报错且无记录；timeout 的 job 在结果落地后可建单。
+2. **资格矩阵**：running、timeout、failed 且无结果 → 报错且无记录。timeout 是中止终态，不会事后补上协议结果。有结果的 completed/partial/blocked（及 v2 的对应 job）可建单。
 3. **disposition**：四种值均可记录；同 action 多条时 current 取 seq 最新；未知 action_key 拒绝；同 id 幂等/冲突两分支；**历史** disposition 重报不改 seq/计数/rollup。
 4. **receipt**：正常记录；同 id 同载荷幂等（含历史重报）；同 id 异载荷拒绝且导出状态与操作前深相等；attempt_id 被占 → 拒绝；未知 handoff/action → 拒绝；回带错误 digest → 拒绝。
 5. **host 行动项**：追加后 `host_added: true`、key 带 `host:` 标签（原生项带 `native:` 标签）；与原生同 id 不冲突，原生 id 字面为 `host:x` 时与 host 项 id `x` 也不冲突（专项用例）；同 id 同载荷重试幂等、异载荷冲突拒绝；可正常收 disposition/receipt；不进快照、digest 不变。

@@ -36,13 +36,13 @@ codex mcp add witan -- node "$PWD/dist/cli.js" mcp -c "$HOME/.witan/config.yaml"
 | `candidates` | `{label, description?}` 数组；label 为非空字符串 |
 | `protocol` | `v1` 或 `v2`，默认 v1 |
 | `effort` | quick/standard/deep，默认 standard；只在 v1 映射 1/2/3 轮 |
-| `max_duration_ms` | 正有限数，默认 900000，最大 3600000；软期限，不是停止花费的硬取消 |
+| `max_duration_ms` | 正有限数，默认 900000，最大 3600000。到期中止运行，job 成为终态 `timeout`，不制造结果，也不在后台继续调用模型。这不是 MCP 传输超时 |
 
 第一次调用返回 `{job_id, status, hint}`，之后用 `{job_id: "返回的ID"}` 调用 `deliberation_status`。参数/容量/未知 ID 错误不能当作已创建成功的任务；未提供 request_id 幂等去重，不要因 Host 等待超时就重复开会。
 
 ## 生命周期和结果
 
-job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之后可轮询到真实终态。活动任务含 running/timeout，最多 10 个；完成缓存最多 100 个，旧的完成任务会淘汰。
+job 初始为 `running`。`max_duration_ms` 到期则中止运行，状态成为终态 `timeout`（无结果）。活动任务只有 `running`，最多 10 个；完成缓存（含 `timeout`）最多 100 个，旧的完成任务会淘汰。
 
 默认持久：终态 job 写入 `jobs.json`（重启后恢复，上限 100），handoff 写入 `handoffs.jsonl`，quota 写入 `quota.json`，阶段断点写入 `checkpoints.json`。运行中 job 不作为 `running` 落盘；进程退出后内存里的 running/timeout 记录不在。优雅关闭会把进行中 job 刷成断点并暂停，而不是记失败。`WITAN_STATE_VOLATILE=1` 不落盘，进程结束即丢失。
 
@@ -55,13 +55,13 @@ job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之�
 | v1 结果 | `protocol: v1`、topic、conclusion、confidence、dissent、action_items、participants、stages、calls_made、parse_errors、verification_status、receipts、information_gaps、gaps_block_conclusion |
 | v2 结果 | `protocol: v2`、protocol_version、status_v2、consensus_level、information_gaps、gaps_block_conclusion、外层 `receipts`（`collectV2Receipts`，与结果里的 `usage` 账本同一批记录；旧结果没有 `usage` 时为 `[]`）、完整 `v2_result`，不强行变为 v1 形状 |
 
-v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。其中终态是 completed/partial/blocked/failed；`timeout` 不是终态。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
+v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。终态是 completed/partial/blocked/failed/`timeout`。`timeout` 表示 `max_duration_ms` 已中止运行，没有协议结果，断点已删除，不能靠再轮询等到结论。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
 `quota_pools` 与 v1/v2 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`pool_state: verified` 在这个对象里仍是配置声明。v2 外层 `receipts` 从结果的 `usage` 账本投影，不另记一笔用量。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08、UAA-L14、UAA-L15。
 
 ## 断点续跑与 checkpointed 视图
 
-审议跑到一半时（崩溃或 graceful shutdown），最后一个已完成阶段的断点落在 `checkpoints.json`（每 job 仅最新一个，终态结算后删除）。Host 用 `{job_id}` 调用 `resume_deliberation` 续跑：已完成阶段不重跑、已结算调用不重发（v1 轮次文本、v2 阶段调用按 `what` 键恢复，含失败 null；phase 2 的匿名标签映射冻结复用，不重洗）；缺失的调用才发新请求并正常扣账；冻结的 roster/config 不读改动后的配置，凭据从当前来源新鲜解析。resume 的占用在首个异步操作前完成：已有运行任务（含 `timeout` 态）、已终态、无断点、断点无效都会明确报错，绝不静默新开一局。
+审议跑到一半时（崩溃或 graceful shutdown），最后一个已完成阶段的断点落在 `checkpoints.json`（每 job 仅最新一个，终态结算后删除）。Host 用 `{job_id}` 调用 `resume_deliberation` 续跑：已完成阶段不重跑、已结算调用不重发（v1 轮次文本、v2 阶段调用按 `what` 键恢复，含失败 null；phase 2 的匿名标签映射冻结复用，不重洗）；缺失的调用才发新请求并正常扣账；冻结的 roster/config 不读改动后的配置，凭据从当前来源新鲜解析。resume 的占用在首个异步操作前完成：已有运行任务、已终态（含 `timeout`）、无断点、断点无效都会明确报错，绝不静默新开一局。
 
 内存中无该 job 且磁盘断点有效时，`deliberation_status` 返回派生视图 `status: "checkpointed"`（附断点 phase 与 updated_at，不写回 jobs.json，不占用 `Job.status`）；只要内存中有 job（含 timeout 与全部终态），一律返回其真实状态。CLI 首版不提供 `witan resume`，续跑走 MCP。
 

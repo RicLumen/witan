@@ -1,10 +1,11 @@
 import { validateConfig } from '../config/loader.js';
-import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
 import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
-import { extractJsonBlock, parseSummary, parseDecision, parseVerification, } from './output.js';
+import { takeJsonBlock, parseSummary, parseDecision, parseVerification, } from './output.js';
 import { checkResumedConnectionBinding, projectFrozenParticipant, ResumeRefusedError, validateCheckpoint, validateV1CheckpointState, } from './checkpoint.js';
 import { isAdmissibleProvider } from '../admission/evidence.js';
 import { verifyCallDocs } from '../admission/manifest.js';
@@ -361,7 +362,43 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         emitCheckpointFor('preflight');
     }
     const quotaOf = (id) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
-    const call = (participantId, fn) => scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
+    // Current config, not the frozen roster: a deadline is operational,
+    // like a credential, and resume should pick up a corrected value.
+    const timeoutOf = (id) => {
+        const participant = config.participants[id];
+        const connection = participant?.connection ? config.connections?.[participant.connection] : undefined;
+        return resolveCallTimeoutMs(participant?.call_timeout_ms, connection?.call_timeout_ms);
+    };
+    // Every v1 call has a deadline, including CLI transports and gateway.
+    // The deadline aborts the provider signal and rejects even if the
+    // provider ignores the signal. A timeout is a failed attempt; it does
+    // not abort the run. A run-level abort still skips recordPending.
+    const call = (participantId, fn) => {
+        const timeoutMs = timeoutOf(participantId);
+        const deadline = new AbortController();
+        const timer = setTimeout(() => deadline.abort(new CallTimeoutError(timeoutMs)), timeoutMs);
+        const combined = AbortSignal.any([signal, deadline.signal]);
+        // Watch the combined signal, not only the call deadline: a run abort
+        // (max_duration, shutdown) must reject even when the provider ignores
+        // its signal and keeps the schedule promise pending.
+        return abortable(scheduler.schedule(participantId, quotaOf(participantId), () => withAbortSignal(combined, fn), combined), combined).finally(() => clearTimeout(timer));
+    };
+    const readSummary = (text) => {
+        const raw = takeJsonBlock(text, parseErrors, 'summarizer');
+        return raw === null ? { valid: false, conclusion: '', candidates: [] } : parseSummary(raw, parseErrors);
+    };
+    const readVerification = (text) => {
+        const raw = takeJsonBlock(text, parseErrors, 'verifier');
+        return raw === null
+            ? { valid: false, status: 'unknown', issues: ['Verification could not be parsed; see rawText'], correctedSummary: '' }
+            : parseVerification(raw, parseErrors);
+    };
+    const readDecision = (text) => {
+        const raw = takeJsonBlock(text, parseErrors, 'decider');
+        return raw === null
+            ? { valid: false, conclusion: '', confidence: 'unknown', dissent: ['Decision could not be parsed; see rawText'], approvedActions: [], informationGaps: [], gapsBlockConclusion: false, gapErrors: [] }
+            : parseDecision(raw, parseErrors);
+    };
     /** Restricted-read docs for one call. The phase ALWAYS travels with the
      * docs (possibly empty), so a restricted provider binds every call's
      * snapshot to participant × phase — empty-docs calls no longer fall
@@ -562,7 +599,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             if (sumPending.result.ok) {
                 summaryMarkdown = sumPending.result.output;
                 summaryReceipt = sumPending.result.receipt;
-                const parsed = parseSummary(extractJsonBlock(summaryMarkdown), parseErrors);
+                const parsed = readSummary(summaryMarkdown);
                 summaryStatus = parsed.valid ? 'ok' : 'partial';
             }
             else {
@@ -587,8 +624,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 setPending({ phase: 'summarize', result: { ok: true, output: summaryText, ...(receipt ? { receipt } : {}) } });
                 summaryReceipt = receipt;
                 summaryMarkdown = summaryText;
-                const rawJson = extractJsonBlock(summaryText);
-                const parsed = parseSummary(rawJson, parseErrors);
+                const parsed = readSummary(summaryText);
                 if (!parsed.valid)
                     summaryStatus = 'partial';
             }
@@ -636,7 +672,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         }
         else if (verPending?.result) {
             if (verPending.result.ok) {
-                const parsed = parseVerification(extractJsonBlock(verPending.result.output), parseErrors);
+                const parsed = readVerification(verPending.result.output);
                 verification = {
                     status: parsed.status,
                     verifier: roster.verifier.id,
@@ -672,7 +708,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                     return reply.text;
                 });
                 setPending({ phase: 'verify', result: { ok: true, output: verificationText, ...(receipt ? { receipt } : {}) } });
-                const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
+                const parsed = readVerification(verificationText);
                 verification = {
                     status: parsed.status,
                     verifier: roster.verifier.id,
@@ -761,7 +797,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
         }
     }
     if (decisionText !== undefined) {
-        const parsed = parseDecision(extractJsonBlock(decisionText), parseErrors);
+        const parsed = readDecision(decisionText);
         decision = {
             decider: roles.decider,
             decidedBy: roster.decider.id,

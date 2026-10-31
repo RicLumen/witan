@@ -128,7 +128,7 @@ function waitTerminal(manager: JobManager, id: string, deadlineMs = 15000): Prom
     const deadline = Date.now() + deadlineMs;
     const tick = () => {
       const job = manager.get(id);
-      if (job && ['completed', 'partial', 'blocked', 'failed'].includes(job.status)) return resolve(job);
+      if (job && ['completed', 'partial', 'blocked', 'failed', 'timeout'].includes(job.status)) return resolve(job);
       if (Date.now() > deadline) return reject(new Error(`job ${id} did not reach a terminal state`));
       setTimeout(tick, 10);
     };
@@ -260,7 +260,7 @@ function proposalJson(tag: string, direction: string, riskText: string): string 
 
 function ballotJson(text: string, who: string): string {
   const labelOf = (tag: string): string => {
-    const parts = text.split(/--- 方案 (\S+) ---/);
+    const parts = text.split(/--- (\S+) ---/);
     for (let i = 1; i + 1 < parts.length; i += 2) {
       if (parts[i + 1].includes(tag)) return parts[i];
     }
@@ -473,7 +473,7 @@ describe('config → generation integration (acceptance §9)', () => {
     expect(snapshot?.[0]).toMatchObject({ participant: 'alice', requested: 'high', effective: 'high', state: 'ok' });
   }, 60000);
 
-  it('timeout outcome: the snapshot is readable on the job while it is still active (acceptance §11)', async () => {
+  it('duration abort persists the snapshot on the terminal timeout job (acceptance §11)', async () => {
     cap = await startCaptureServer({ delayMs: 300 });
     const dir = mkdtempSync(join(tmpdir(), 'witan-effort-jobs-'));
     const path = join(dir, 'jobs.json');
@@ -488,46 +488,24 @@ describe('config → generation integration (acceptance §9)', () => {
       consensus_v2: { K_select: 1, confirm_window_ms: 5000 },
     };
     const manager = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
-    const started = manager.start({ question: '如何降低系统 P99 延迟？', protocol: 'v2', max_duration_ms: 50 });
+    const started = manager.start({ question: '如何降低系统 P99 延迟？', protocol: 'v2', max_duration_ms: 800 });
 
-    // Poll until the job is in 'timeout' AND the preparation snapshot
-    // is readable — the job must still be active at that moment.
-    const deadline = Date.now() + 10000;
-    let active: Job | undefined;
-    for (;;) {
-      const job = manager.get(started.id);
-      if (job && job.status === 'timeout' && job.runtime_metadata) { active = job; break; }
-      if (Date.now() > deadline) throw new Error('snapshot was not readable while the job was in timeout');
-      await new Promise((r) => setTimeout(r, 10));
-    }
-    // Independent copy, taken NOW (round-1 P2): every later
-    // comparison runs against this copy, never against the live job
-    // object — a mid-run replacement of the snapshot would otherwise
-    // compare the object with itself and pass silently.
-    const frozenCopy = structuredClone(active.runtime_metadata);
+    const finished = await waitTerminal(manager, started.id, 15000);
+    expect(finished.status).toBe('timeout');
+    expect(finished.error).toMatch(/max_duration_ms exceeded/);
+    expect(finished.resultV2).toBeUndefined();
+    const frozenCopy = structuredClone(finished.runtime_metadata);
     expect(frozenCopy?.map((d) => d.participant)).toEqual(['alice', 'bob', 'carol']);
     expect(frozenCopy?.[0]).toMatchObject({ requested: 'high', effective: 'high', state: 'ok' });
-    expect(jobToResult(active).runtime_metadata).toEqual(frozenCopy);
-    // The terminal-only persistence contract, observed WHILE ACTIVE:
-    // the store must not contain this job at all yet. (A wrongful
-    // mid-run write later overwritten by the terminal write would be
-    // invisible to a post-hoc check — so the check happens now.)
-    expect(new FileJobStore(path).load().map((j) => j.id)).not.toContain(started.id);
-    if (existsSync(path)) {
-      const rawNow = JSON.parse(readFileSync(path, 'utf8')) as { jobs: { id: string }[] };
-      expect(rawNow.jobs.map((j) => j.id)).not.toContain(started.id);
-    }
-    // Still active after the disk check: the absence above was
-    // observed against a genuinely non-terminal job, not a vacuous one.
-    expect(manager.get(started.id)?.status).toBe('timeout');
-
-    const finished = await waitTerminal(manager, started.id, 45000);
-    expect(finished.status).toBe('completed');
-    expect(finished.runtime_metadata).toEqual(frozenCopy);
+    expect(jobToResult(finished).runtime_metadata).toEqual(frozenCopy);
+    expect(jobToResult(finished).status).toBe('timeout');
     const rawDone = JSON.parse(readFileSync(path, 'utf8')) as { jobs: Record<string, unknown>[] };
     expect(rawDone.jobs.find((j) => j.id === started.id)?.runtime_metadata).toEqual(frozenCopy);
     const second = new JobManager(() => cfg, { jobStore: new FileJobStore(path) });
+    expect(second.get(started.id)?.status).toBe('timeout');
     expect(second.get(started.id)?.runtime_metadata).toEqual(frozenCopy);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(manager.get(started.id)?.status).toBe('timeout');
   }, 60000);
 
   it('§11 a job that fails AFTER preparation persists the frozen snapshot', async () => {

@@ -95,7 +95,7 @@ durable 模式启动顺序（任何一步失败 ⇒ 启动失败、不提供服�
 
 ### JobManager
 
-- 只落**终态** job（completed / partial / blocked / failed）。running / timeout 不落盘：它们不是事实，是进程内活动。
+- 只落**终态** job（completed / partial / blocked / failed / timeout）。`timeout` 是 `max_duration_ms` 中止后的终态，带错误说明、没有协议结果。running 不落盘：它不是事实，是进程内活动。
 - 落盘时机：job 的终态结算（状态 + 最终 progress + 驱逐）全部完成后，整表同步快照。覆盖全部终态路径，包括运行失败的外层转换。终态量级 ≤ 保留上限，整表写足够便宜（体量实测见验收 9）。
 - 回灌：终态 job 按文件数组序装回内存表（数组序 = 插入序，保住「finishedAt 相等时以插入序定驱逐先后」的现有口径），继续受 `MAX_FINISHED_JOBS = 100` 与「最旧终态先驱逐」管辖——跨重启驱逐口径与内存一致。
 - 回灌后 `create_handoff` 按既有「先查 handoff store、再查 job」顺序工作，job 被驱逐后建单仍命中旧单（既有语义跨重启保持）。
@@ -151,7 +151,8 @@ durable 模式启动顺序（任何一步失败 ⇒ 启动失败、不提供服�
 | 重启前状态 | 重启后 |
 | --- | --- |
 | 终态 job（保留上限内） | 原样可查（含 v1/v2 结果与审计账本） |
-| running / timeout job | **不存在**——不落盘即不存在。host 轮询得到「job 不存在」，与驱逐后查询同一口径；绝不伪造 interrupted 结果 |
+| running job | **不存在**——不落盘即不存在。host 轮询得到「job 不存在」，与驱逐后查询同一口径；绝不伪造 interrupted 结果 |
+| timeout job | 终态可查：运行已中止，无协议结果。断点在结算时删除，不能靠这条记录续跑 |
 | handoff 记录 | 全量重放恢复，id/seq/幂等语义保持 |
 | quota 计数与节流 | 当日计数延续；RPM 间隔与冷却延续 |
 

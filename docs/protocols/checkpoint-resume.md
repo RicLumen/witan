@@ -22,7 +22,7 @@ applies_to: main
 3. **P1 quota 对齐**：区分「恢复已保存输出（不调 scheduler、不扣账）」与「重发丢失输出（新尝试、正常扣账）」；`calls_made` 为报告口径（断点值作种子 + 续跑新尝试），200 次预算跨恢复延续；崩溃时在途调用的账本级重复扣账如实声明为例外。
 4. **P1 终态提交协议**：终态落盘确认成功后才删断点；启动时先对账（终态集合中的 job 的残留断点删除）再开放 resume；驱逐同时删断点；续跑的终态判定按 status（四种终态全覆盖），不只看 result 是否存在。
 5. **P2 匿名视图冻结**：轮次开始时一次算好每位接收者的匿名视图、存入 pending，重发原样复用；R02 只保证独立性，不保证重发请求相同。
-6. **P2 checkpointed 契约**：`checkpointed` 是派生响应类型，永不赋给 `Job.status`；查询优先级：已存在 job（含 timeout 与全部终态）优先，仅无 job 且断点有效时返回 checkpointed；resume 拒绝已有运行任务的 job。
+6. **P2 checkpointed 契约**：`checkpointed` 是派生响应类型，永不赋给 `Job.status`；查询优先级：已存在 job（含全部终态，`timeout` 也是终态）优先，仅无 job 且断点有效时返回 checkpointed；resume 拒绝已有运行任务或已终态的 job。
 
 ## 设计修订第二轮（2026-10-24，增量复核后）
 
@@ -33,7 +33,7 @@ applies_to: main
 3. **P1 驱逐耐久顺序**：断点删除耐久成功之前，不得从耐久终态集合移除该 job；启动对账必须用完整加载集合、在任何裁剪前完成；清理节「驱逐不影响断点」为旧文，已修正。
 4. **P2 单调用 pending 判别联合**：`output?: string` 改为成功/失败判别联合，缺失才表示重发；pending 消费时其确定性后果（parseErrors、stages）只合并一次。
 5. **P2 预算种子接口与口径**：明确 `SchedulerOptions.initialCallsMade`（非负整数校验、预算边界、reservations 清零、复用共享 ledger、种子不触发 charge）；「200 次跨恢复」限制的是种子报告口径，崩溃前未进断点的尝试不在种子内，实际总尝试可能超 200（真总尝试上限需逐 job 耐久计数，另立项）。
-6. **范围澄清**：匿名视图冻结保证仅适用于优雅暂停路径；崩溃路径无 pending，不承诺视图与崩溃前相同。resume 并发拒绝须在首个异步操作前占用该 job（含 timeout 态）。
+6. **范围澄清**：匿名视图冻结保证仅适用于优雅暂停路径；崩溃路径无 pending，不承诺视图与崩溃前相同。resume 并发拒绝须在首个异步操作前占用该 job。`timeout` 是终态，不是仍在执行的任务。
 
 ## 设计修订第三轮（2026-10-24，三审后，未单开四审）
 
@@ -158,14 +158,14 @@ interface PendingStage {
 3. **quota 不重收（区分恢复与重发）**：已完成调用在 v0.4 纪律下早已记账（quota.json durable）。恢复已保存输出时**不调 scheduler、不产生新调用、不扣账**；重发丢失输出是新尝试，**正常走 scheduler 扣账**。`callsMade` 是报告口径：续跑时新 scheduler 以 `SchedulerOptions.initialCallsMade`（断点 `calls_made`，校验非负整数及预算边界）初始化 `totalCalls`、`reservations` 清零、复用共享 ledger，种子本身不触发 charge（200 次预算跨恢复延续）；种子等于上限时仍可恢复已有输出，仅新尝试被预算拒绝。**口径声明**：「200 次跨恢复」限制的是种子报告口径；崩溃前未进断点的尝试不在种子内，实际总尝试可能超 200——真总尝试上限需逐 job 耐久尝试计数，另立项。**如实声明的例外**：崩溃时在途调用（已扣账、输出已丢）重发时会在账本级再扣一次——quota 账本按账户/日期聚合、无调用标识，无法事后对冲；「不重收」承诺覆盖恢复的输出，不覆盖在途调用的账本级重复扣账。
 4. **审计只追加**：续跑产生的新审计事件序号接在断点前缀之后；前缀事件（v2）不重写、不重排、不删除。断点恢复时先校验前缀摘要，不匹配 ⇒ 拒绝续跑并报错（不以损坏断点续跑）。
 5. **配置冻结**：续跑用断点的 `frozen_roster`：请求配置与成员资格用冻结值，**仅凭据读取当前来源**。用户改了配置后，旧断点仍按冻结 roster 续跑；如需新配置，正确动作是新开审议，不是续跑。
-6. **终态优先**：job 已有终态时断点视为过期。判定按 **status**（completed/partial/blocked/failed 四种全覆盖），不只看 result 是否存在——failed job 没有 result，同样否决续跑。
+6. **终态优先**：job 已有终态时断点视为过期。判定按 **status**（completed/partial/blocked/failed/timeout），不只看 result 是否存在——failed 与 timeout 没有协议结果，同样否决续跑。`timeout` 是 `max_duration_ms` 中止，结算时删除断点。
 7. **终态提交协议（P1-4）**：终态结算顺序为：终态集合落盘 → **确认成功** → 删断点。`persistFinished()` 现状吞掉保存异常、调用方无法确认成功——结算路径必须改用可确认的保存（失败则不断点、不推进）。**驱逐耐久顺序**：断点删除耐久成功之前，不得从耐久终态集合移除该 job——驱逐路径须先删断点并确认，再保存裁剪后的集合；否则「先持久化移除终态、再删断点」两步间崩溃，重启后已无终态证明可供对账（停写态覆盖不了进程直接崩溃）。**启动对账**：用完整加载集合对账（删终态 job 的残留断点），在任何裁剪（`slice(-MAX_FINISHED_JOBS)`）前完成；内存裁剪本身不写盘，后续保存只移除断点已删的 job。断点删除失败时走 v0.4 停写态（health.failed halt 后续变更），断点保留但终态优先仍由启动对账与 status 判定兜底——残留断点永远不能使已终态 job 复活。断点写盘（sink 保存、驱逐删除、结算删除）同样受 JobManager 停写态约束：shutdown 超时后不再写盘，跳过写盘留下的旧边界仍是合法恢复点。
 
 ### Job 状态与接口
 
 - Job 增加可选字段 `checkpoint?: { phase: string; updated_at: string }`（摘要，不含 state 全量——state 全量只活在 `checkpoints.json`）。
-- **不新增 `paused` 状态值**：`checkpointed` 是**派生响应类型**，永不赋给 `Job.status`（`JobStatus` 与文件存储的终态契约都不含它；`jobToResult()` 透传 status 的现状不受影响）。查询优先级：已存在 job（含仍执行的 `timeout` 与全部终态）优先返回其真实状态；**仅**内存中无 job 且磁盘断点有效时，`deliberation_status` 返回 `status: "checkpointed"` 派生视图（不写回 jobs.json）与断点摘要。
-- 新 MCP 工具 `resume_deliberation`：参数 `{ job_id }`；校验：断点存在、摘要匹配、协议版本支持、**该 job 无运行中任务**（同一断点并发执行必须拒绝；拒绝须在首个异步操作前占用该 job，且包含仍在执行的 `timeout` 态）；成功后该 job 回到 running，后续 `deliberation_status` 照常轮询。断点不存在 / 已终态 / 摘要不匹配 / 已有运行任务 ⇒ 明确报错（不静默新开审议——新开与续跑是两种动作，绝不混淆）。
+- **不新增 `paused` 状态值**：`checkpointed` 是**派生响应类型**，永不赋给 `Job.status`（`JobStatus` 与文件存储的终态契约都不含它；`jobToResult()` 透传 status 的现状不受影响）。查询优先级：已存在 job（含全部终态；`timeout` 是 `max_duration_ms` 中止后的终态，不是仍在执行）优先返回其真实状态；**仅**内存中无 job 且磁盘断点有效时，`deliberation_status` 返回 `status: "checkpointed"` 派生视图（不写回 jobs.json）与断点摘要。
+- 新 MCP 工具 `resume_deliberation`：参数 `{ job_id }`；校验：断点存在、摘要匹配、协议版本支持、**该 job 无运行中任务**（同一断点并发执行必须拒绝；拒绝须在首个异步操作前占用该 job）；成功后该 job 回到 running，后续 `deliberation_status` 照常轮询。断点不存在 / 已终态（含 `timeout`）/ 摘要不匹配 / 已有运行任务 ⇒ 明确报错（不静默新开审议——新开与续跑是两种动作，绝不混淆）。
 - CLI：首版不加 `witan resume`（MCP 先行；CLI 续跑为后续切片，由用户定优先级）。
 
 ### 关闭路径的行为变更（已采纳，切片 3 落地）

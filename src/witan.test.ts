@@ -4,7 +4,7 @@ import { MockProvider } from './providers/mock.js';
 import { createProvider, resolveParticipants } from './providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './deliberation/scheduler.js';
 import type { ParticipantConfig, WitanConfig } from './config/types.js';
-import { extractJsonBlock, parseActionItems, parseDecision, parseVerification } from './deliberation/output.js';
+import { extractJsonBlock, parseActionItems, parseDecision, parseVerification, takeJsonBlock } from './deliberation/output.js';
 import { loadConfig, validateConfig } from './config/loader.js';
 
 function testConfig(): WitanConfig {
@@ -244,8 +244,28 @@ describe('output parsing', () => {
     expect(errors.length).toBeGreaterThanOrEqual(5);
   });
 
-  it('extractJsonBlock returns null when absent', () => {
-    expect(extractJsonBlock('no json here')).toBeNull();
+  it('extractJsonBlock distinguishes a missing fence from invalid JSON', () => {
+    expect(extractJsonBlock('no json here')).toEqual({ ok: false, reason: 'missing' });
+    expect(extractJsonBlock('```json\n{"a":1}')).toEqual({ ok: false, reason: 'missing' });
+    const invalid: string[] = [];
+    expect(takeJsonBlock('```json\n{ not json }\n```', invalid, 'phase1:alice')).toBeNull();
+    expect(invalid).toEqual(['phase1:alice: invalid JSON']);
+    const missing: string[] = [];
+    expect(takeJsonBlock('plain text', missing, 'phase1:alice')).toBeNull();
+    expect(missing).toEqual(['phase1:alice: no ```json block found']);
+  });
+
+  it('extractJsonBlock keeps a ```typescript sample inside a JSON string', () => {
+    const value = {
+      direction: '示例',
+      proposal: '见：\n```typescript\nconst x = 1;\n```\n继续',
+      summary: 'ok',
+    };
+    const text = '说明\n```json\n' + JSON.stringify(value, null, 2) + '\n```\n尾部';
+    const block = extractJsonBlock(text);
+    expect(block.ok).toBe(true);
+    if (!block.ok) return;
+    expect(block.value).toMatchObject({ proposal: value.proposal, summary: 'ok' });
   });
 
   it('parseVerification rejects non-boolean passed', () => {
@@ -259,6 +279,31 @@ describe('output parsing', () => {
     const errors: string[] = [];
     const d = parseDecision({ conclusion: 'c', confidence: 'extreme', dissent: [], approved_actions: [] }, errors);
     expect(d.confidence).toBe('unknown');
+  });
+});
+
+describe('v1 call deadline', () => {
+  it('records a stalled participant as a failed attempt and finishes', async () => {
+    const config = testConfig();
+    config.deliberation = { max_rounds: 1 };
+    config.participants = { alice: { transport: 'mock', call_timeout_ms: 40 } };
+    config.roles = { deliberators: ['alice'], decider: 'alice', summarizer: 'alice', verifier: 'alice' };
+    const result = await deliberate('topic', config, {
+      createProvider: () => ({
+        name: 'alice',
+        transport: 'mock',
+        model: 'm',
+        toolPolicy: 'disabled' as const,
+        async chat() { return new Promise<string>(() => {}); },
+        async chatWithReceipt() { return new Promise(() => {}); },
+        async checkAvailability() { return { available: true, detail: 'mock' }; },
+      }),
+    });
+    expect(result.status).toBe('blocked');
+    expect(result.rounds[0].responses[0].ok).toBe(false);
+    expect(result.rounds[0].responses[0].error).toMatch(/timed out after 40ms/);
+    expect(result.callsMade).toBeGreaterThan(0);
+    expect(result.finishedAt).toBeTruthy();
   });
 });
 

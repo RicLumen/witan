@@ -12,6 +12,7 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
 export class GeminiApiProvider {
     name;
@@ -21,6 +22,7 @@ export class GeminiApiProvider {
     model;
     apiKey;
     effectiveReasoningEffort;
+    timeoutMs;
     client = null;
     constructor(opts) {
         if (opts.baseURL) {
@@ -31,6 +33,7 @@ export class GeminiApiProvider {
         this.model = opts.model;
         this.apiKey = opts.apiKey;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+        this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     }
     getClient() {
         if (!this.apiKey)
@@ -60,9 +63,9 @@ export class GeminiApiProvider {
         }));
         const chat = model.startChat({ history });
         const last = messages[messages.length - 1];
-        // Match the ten-minute generation bound used by CLI and OpenAI transports.
+        // Same generation bound as the CLI transports, overridable per participant.
         const deadline = new AbortController();
-        const timer = setTimeout(() => deadline.abort(new Error('Gemini generation timed out')), 10 * 60 * 1000);
+        const timer = setTimeout(() => deadline.abort(new CallTimeoutError(this.timeoutMs)), this.timeoutMs);
         const generationSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
         let result;
         try {

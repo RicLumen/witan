@@ -33,6 +33,8 @@ export interface GatewayApiProviderOptions {
     effectiveReasoningEffort?: string;
     /** Re-resolves the connection and checks admission currency. */
     checkConnection: () => Promise<ProviderStatus>;
+    /** Generation deadline. Default matches the CLI transports (10 minutes). */
+    timeoutMs?: number;
 }
 export declare class GatewayApiProvider implements AIProvider {
     readonly name: string;
@@ -43,6 +45,7 @@ export declare class GatewayApiProvider implements AIProvider {
     private readonly incomingPath;
     private readonly effectiveReasoningEffort?;
     private readonly checkConnection;
+    private readonly timeoutMs;
     constructor(opts: GatewayApiProviderOptions);
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
     chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;

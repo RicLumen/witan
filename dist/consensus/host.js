@@ -52,9 +52,35 @@ export function validateBallot(raw, ctx) {
         errors.push('ballot must be an object');
         return fail(false);
     }
-    const b = raw;
+    const b = { ...raw };
     const validLabels = new Set(ctx.labelToProposal.keys());
     const ownLabel = [...ctx.labelToProposal.entries()].find(([, pid]) => pid === ctx.ownProposalId)?.[0];
+    // The prompt demands the bare label. Models still answer "方案 C";
+    // that one prefix is accepted. Anything else stays an unknown label.
+    const bare = (label) => {
+        if (validLabels.has(label))
+            return label;
+        const stripped = label.replace(/^方案\s*/, '');
+        return stripped !== label && validLabels.has(stripped) ? stripped : label;
+    };
+    if (Array.isArray(b.ranked)) {
+        b.ranked = b.ranked.map((entry) => (typeof entry === 'string' ? bare(entry) : entry));
+    }
+    for (const field of ['scores', 'reasons']) {
+        const value = b[field];
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+            continue;
+        const remapped = {};
+        for (const [key, entry] of Object.entries(value)) {
+            const label = bare(key);
+            if (Object.prototype.hasOwnProperty.call(remapped, label)) {
+                errors.push(`${field} has duplicate label "${label}"`);
+                return fail(false);
+            }
+            remapped[label] = entry;
+        }
+        b[field] = remapped;
+    }
     // ranked
     if (!Array.isArray(b.ranked)) {
         errors.push('ranked must be an array');

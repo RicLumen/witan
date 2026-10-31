@@ -8,6 +8,7 @@ export declare class OpenAICompatibleProvider implements AIProvider {
     private readonly apiKey;
     private readonly baseURL?;
     private readonly effectiveReasoningEffort?;
+    private readonly timeoutMs;
     /**
      * Receipt provenance is the transport's endpoint, not a config
      * declaration (UAA-L06). 'direct' only for the SDK's default endpoint
@@ -28,6 +29,7 @@ export declare class OpenAICompatibleProvider implements AIProvider {
         model: string;
         baseURL?: string;
         effectiveReasoningEffort?: string;
+        timeoutMs?: number;
     });
     /** Receipt source resolved when the client is first created. */
     private resolvedReceiptSource;

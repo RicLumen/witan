@@ -28,7 +28,8 @@
  */
 import type { ParticipantConfig, SubscriptionQuota, WitanConfig } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
-import { currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions } from '../providers/types.js';
 import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
@@ -43,7 +44,7 @@ import {
   VERIFIER_PROMPT,
 } from './prompts.js';
 import {
-  extractJsonBlock,
+  takeJsonBlock,
   parseSummary,
   parseDecision,
   parseVerification,
@@ -490,8 +491,46 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
   }
 
   const quotaOf = (id: string) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
-  const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> =>
-    scheduler.schedule(participantId, quotaOf(participantId), fn, signal);
+  // Current config, not the frozen roster: a deadline is operational,
+  // like a credential, and resume should pick up a corrected value.
+  const timeoutOf = (id: string): number => {
+    const participant = config.participants[id];
+    const connection = participant?.connection ? config.connections?.[participant.connection] : undefined;
+    return resolveCallTimeoutMs(participant?.call_timeout_ms, connection?.call_timeout_ms);
+  };
+  // Every v1 call has a deadline, including CLI transports and gateway.
+  // The deadline aborts the provider signal and rejects even if the
+  // provider ignores the signal. A timeout is a failed attempt; it does
+  // not abort the run. A run-level abort still skips recordPending.
+  const call = <T>(participantId: string, fn: () => Promise<T>): Promise<T> => {
+    const timeoutMs = timeoutOf(participantId);
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(new CallTimeoutError(timeoutMs)), timeoutMs);
+    const combined = AbortSignal.any([signal, deadline.signal]);
+    // Watch the combined signal, not only the call deadline: a run abort
+    // (max_duration, shutdown) must reject even when the provider ignores
+    // its signal and keeps the schedule promise pending.
+    return abortable(
+      scheduler.schedule(participantId, quotaOf(participantId), () => withAbortSignal(combined, fn), combined),
+      combined,
+    ).finally(() => clearTimeout(timer));
+  };
+  const readSummary = (text: string) => {
+    const raw = takeJsonBlock(text, parseErrors, 'summarizer');
+    return raw === null ? { valid: false, conclusion: '', candidates: [] } : parseSummary(raw, parseErrors);
+  };
+  const readVerification = (text: string) => {
+    const raw = takeJsonBlock(text, parseErrors, 'verifier');
+    return raw === null
+      ? { valid: false as const, status: 'unknown' as const, issues: ['Verification could not be parsed; see rawText'], correctedSummary: '' }
+      : parseVerification(raw, parseErrors);
+  };
+  const readDecision = (text: string) => {
+    const raw = takeJsonBlock(text, parseErrors, 'decider');
+    return raw === null
+      ? { valid: false, conclusion: '', confidence: 'unknown' as const, dissent: ['Decision could not be parsed; see rawText'], approvedActions: [], informationGaps: [] as InformationGap[], gapsBlockConclusion: false, gapErrors: [] as string[] }
+      : parseDecision(raw, parseErrors);
+  };
   /** Restricted-read docs for one call. The phase ALWAYS travels with the
    * docs (possibly empty), so a restricted provider binds every call's
    * snapshot to participant × phase — empty-docs calls no longer fall
@@ -697,7 +736,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       if (sumPending.result.ok) {
         summaryMarkdown = sumPending.result.output;
         summaryReceipt = sumPending.result.receipt;
-        const parsed = parseSummary(extractJsonBlock(summaryMarkdown), parseErrors);
+        const parsed = readSummary(summaryMarkdown);
         summaryStatus = parsed.valid ? 'ok' : 'partial';
       } else {
         summaryMarkdown = '';
@@ -724,8 +763,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         setPending({ phase: 'summarize', result: { ok: true, output: summaryText, ...(receipt ? { receipt } : {}) } });
         summaryReceipt = receipt;
         summaryMarkdown = summaryText;
-        const rawJson = extractJsonBlock(summaryText);
-        const parsed = parseSummary(rawJson, parseErrors);
+        const parsed = readSummary(summaryText);
         if (!parsed.valid) summaryStatus = 'partial';
       } catch (err) {
         // Abort-cancel is NOT a settled failure: rethrow before recording
@@ -769,7 +807,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       stages.push({ stage: 'verify', status: 'skipped', detail: `verifier "${roles.verifier}" unavailable` });
     } else if (verPending?.result) {
       if (verPending.result.ok) {
-        const parsed = parseVerification(extractJsonBlock(verPending.result.output), parseErrors);
+        const parsed = readVerification(verPending.result.output);
         verification = {
           status: parsed.status,
           verifier: roster.verifier.id,
@@ -807,7 +845,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
           return reply.text;
         });
         setPending({ phase: 'verify', result: { ok: true, output: verificationText, ...(receipt ? { receipt } : {}) } });
-        const parsed = parseVerification(extractJsonBlock(verificationText), parseErrors);
+        const parsed = readVerification(verificationText);
         verification = {
           status: parsed.status,
           verifier: roster.verifier.id,
@@ -893,7 +931,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
     }
   }
   if (decisionText !== undefined) {
-    const parsed = parseDecision(extractJsonBlock(decisionText), parseErrors);
+    const parsed = readDecision(decisionText);
     decision = {
       decider: roles.decider,
       decidedBy: roster.decider.id,

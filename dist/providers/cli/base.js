@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { abortError, currentSignal, delay, throwIfAborted, withoutAbortSignal } from '../../utils/cancellation.js';
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+import { DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 const TERM_GRACE_MS = 500;
 const KILL_GRACE_MS = 1500;
 class CliCleanupError extends Error {
@@ -133,7 +133,7 @@ export class CliProviderBase {
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
         this.ownsCwd = opts.cwd === undefined;
         this.cwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'witan-delib-'));
-        this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     }
     async chat(messages, systemPrompt, options) {
         return this.runCli(this.buildPrompt(messages, systemPrompt), currentSignal(options?.signal));

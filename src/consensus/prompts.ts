@@ -46,7 +46,7 @@ export function PHASE2_PROMPT(topic: string, materials: BallotMaterial[], ownLab
   const blocks = materials
     .map(
       (m) =>
-        `--- 方案 ${m.label} ---\n摘要：${m.summary}\n关键风险：${m.keyRisks}\n适用条件：${m.appliesWhen}\n不适用条件：${m.notAppliesWhen}`
+        `--- ${m.label} ---\n摘要：${m.summary}\n关键风险：${m.keyRisks}\n适用条件：${m.appliesWhen}\n不适用条件：${m.notAppliesWhen}`
     )
     .join('\n\n');
   return `[witan-v2:phase-2-ballot]
@@ -54,6 +54,7 @@ export function PHASE2_PROMPT(topic: string, materials: BallotMaterial[], ownLab
 规则（必须遵守）：
 - 方案标签是匿名的，你看不到作者是谁，也看不到其他人的投票；
 - **禁止给自己投**：标签 ${ownLabel} 是你自己的方案，不得出现在你的排名或打分中；
+- 排名、打分和理由的键必须是材料标题里的裸标签（如 B），原样抄写，不要加「方案」前缀；
 - 最多选 ${kTop} 个（top-k 上限，可少不可多）。
 
 议题：
@@ -64,9 +65,9 @@ ${blocks}
 
 要求：输出 JSON（放在 \`\`\`json 代码块中）——
 {
-  "ranked": ["标签", "..."],           // 按偏好排序，最多 ${kTop} 个
-  "scores": {"标签": 8},              // 整数 1..10；ranked 与 scores 必须覆盖相同候选集合，且排名顺序与分数顺序一致
-  "reasons": {"标签": "选择它的一句话理由"},  // 可选，但建议为每个选项写
+  "ranked": ["B", "D"],           // 裸标签，按偏好排序，最多 ${kTop} 个
+  "scores": {"B": 8, "D": 6},     // 整数 1..10；ranked 与 scores 必须覆盖相同候选集合，且排名顺序与分数顺序一致
+  "reasons": {"B": "选择它的一句话理由"},  // 可选，但建议为每个选项写；键同样是裸标签
   "reason": "整票一句话理由（≤100字）"
 }
 只输出 JSON 代码块，不要其他解释。`;

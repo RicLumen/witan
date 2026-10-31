@@ -85,6 +85,13 @@ export interface ParticipantConfig {
    * pair is reported per run (MCP job runtime_metadata, CLI summary).
    */
   reasoning_effort?: string;
+  /**
+   * Per-call generation deadline in milliseconds. Omit for 10 minutes,
+   * the same bound the CLI transports use. A positive integer no larger
+   * than Node's setTimeout ceiling. Wins over the connection's value.
+   * There is no "disable": a call without a deadline hangs.
+   */
+  call_timeout_ms?: number;
   /** System prompt for this participant (anti-sycophancy etc.). */
   system_prompt?: string;
   /**
@@ -135,6 +142,12 @@ export interface ConnectionConfig {
   wire_protocol: string;
   route_profile: string;
   auth_ref?: string;
+  /**
+   * Generation deadline for participants on this connection, in
+   * milliseconds. A participant `call_timeout_ms` wins. Omit for the
+   * 10-minute default. Same range as the participant field.
+   */
+  call_timeout_ms?: number;
 }
 
 /**

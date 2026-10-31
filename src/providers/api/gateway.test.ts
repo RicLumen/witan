@@ -257,4 +257,38 @@ describe('gateway API provider (S3 production wiring)', () => {
       await close();
     }
   });
+
+  it('aborts a stalled upstream when the call deadline elapses', async () => {
+    let closed = false;
+    const server = createServer((req) => {
+      req.on('close', () => { closed = true; });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('upstream failed to bind');
+    const profile = getProfile('openai-chat-v1');
+    const client = createGatewayClient({
+      table: compileRoutes(`http://127.0.0.1:${address.port}`, profile),
+      auth: {
+        acquire: async () => ({ credentialVersion: 'none', apply: () => {} }),
+        afterUnauthorized: async () => { throw new Error('no-auth connection cannot refresh'); },
+      },
+    });
+    const provider = new GatewayApiProvider({
+      name: 'gw-stall',
+      model: 'm',
+      client,
+      incomingPath: '/v1/chat/completions',
+      checkConnection: async () => ({ available: true }),
+      timeoutMs: 50,
+    });
+    try {
+      await expect(provider.chatWithReceipt([{ role: 'user', content: 'hi' }])).rejects.toThrow(/timed out after 50ms/);
+      const until = Date.now() + 1000;
+      while (!closed && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+      expect(closed).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
 });

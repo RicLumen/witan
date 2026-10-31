@@ -179,6 +179,23 @@ describe('票面校验', () => {
     expect(check.ok).toBe(true);
     expect(check.ballot?.rankedIds).toEqual(['p-02', 'p-03']);
   });
+
+  it('accepts a bare label and the 方案 prefix models actually emit', () => {
+    const ctx = ballotCtx('alice', 'p-01', ['p-01', 'p-02', 'p-03']);
+    const check = validateBallot({
+      ranked: ['方案 C'],
+      scores: { '方案 C': 8 },
+      reasons: { '方案 C': '更稳' },
+      reason: '选 C',
+    }, ctx);
+    expect(check.ok).toBe(true);
+    expect(check.ballot?.rankedIds).toEqual(['p-03']);
+    expect(check.ballot?.reasonsById['p-03']).toBe('更稳');
+    expect(validateBallot({
+      ranked: ['候选 C'],
+      scores: { '候选 C': 8 },
+    }, ctx).ok).toBe(false);
+  });
 });
 
 describe('quorum', () => {
@@ -266,7 +283,7 @@ function ballotReply(ownTag: string, firstTag: string, secondTag: string) {
       const text = messages.map((m) => m.content).join('\n');
       const labelOf = (tag: string): string => {
         // 按块切分：[pre, label1, body1, label2, body2, ...]，找 body 含 tag 的块
-        const parts = text.split(/--- 方案 (\S+) ---/);
+        const parts = text.split(/--- (\S+) ---/);
         for (let i = 1; i + 1 < parts.length; i += 2) {
           if (parts[i + 1].includes(tag)) return parts[i];
         }

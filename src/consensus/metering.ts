@@ -14,6 +14,16 @@
  * 对 CJK 偏乐观；上界的保守性来自输出上限 output_cap（协议固定值）
  * 与重试因子。usage 缺失时按上界计入（§7.3）。
  *
+ * 输出帽比对可见回答，不比对推理 token。OpenAI 兼容 usage 的
+ * completion_tokens 含 reasoning_tokens（deepseek 试点：completion
+ * 3557，其中 reasoning 2826）。帽只用 completion − reasoning，且仅当
+ * reasoning ≤ completion（否则那份 reasoning 不是子集，帽看完整
+ * completion）。结算与账本仍用完整 completion，推理计入账单。
+ * T_upper 的 O_j 是 OUTPUT_CAPS（可见回答上限），不为推理另留额度：
+ * 推理量在调用前不可知，编一个数要么误拦正常运行，要么仍然不准。
+ * 推理在结算时全额计入 consumed，可以超过该次预留；下一次 reserve()
+ * 若因此超过 cap 则 fail-closed，不再发新请求。
+ *
  * R-13：Phase 4 修正（fix4/fixReview4）与 Phase 6 修订（revise6/revise6Review）
  * 使用独立调用类与计数器，不共用。
  *
@@ -27,6 +37,7 @@ import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
+import { CallTimeoutError, isCallTimeout } from '../providers/deadline.js';
 import type { AuditLedger } from './audit.js';
 
 /** token 估算：启发式，非账单口径（见文件头说明）。 */
@@ -114,8 +125,8 @@ export class TokenBudget {
     this.upperBound = upper;
     if (upper > this.cap) {
       throw new BudgetExceeded(
-        `token budget admission failed: T_upper=${upper} > cap=${this.cap}`,
-        `T_upper=${upper} tokens (worst case incl. provider retries ×${PROVIDER_RETRY_FACTOR}) exceeds budget_cap_tokens=${this.cap}; no model calls were made`
+        `token budget admission failed: T_upper=${upper} > consensus_v2.budget_cap_tokens=${this.cap}`,
+        `T_upper=${upper} tokens (worst case incl. provider retries ×${PROVIDER_RETRY_FACTOR}) exceeds consensus_v2.budget_cap_tokens=${this.cap}. Raise consensus_v2.budget_cap_tokens to at least ${upper}; no model calls were made`,
       );
     }
     return { upper, nominal };
@@ -127,7 +138,7 @@ export class TokenBudget {
     if (this.reservedTotal + this.consumedTotal + amount > this.cap) {
       throw new BudgetExceeded(
         `token budget exhausted at attempt reservation (class ${cls}, need ${amount})`,
-        `reserved=${this.reservedTotal} consumed=${this.consumedTotal} need=${amount} cap=${this.cap}`
+        `reserved=${this.reservedTotal} consumed=${this.consumedTotal} need=${amount} consensus_v2.budget_cap_tokens=${this.cap}`
       );
     }
     this.reservedTotal += amount;
@@ -345,6 +356,8 @@ export async function meteredCall(
       ...(opts.connectionRef ? { connectionRef: opts.connectionRef } : {}),
     };
     mctx.audit.record('attempt_start', { cls, provider: providerId, inputTokens, reserved: res.amount, what });
+    let visibleOutput = 0;
+    let callTimedOut = false;
     const applyReceipt = (r: ProviderReceipt, outputText?: string): void => {
       usage.requestedModel = r.requestedModel;
       usage.reportedModel = r.reportedModel;
@@ -376,7 +389,14 @@ export async function meteredCall(
       // No output text means the attempt did not yield an answer
       // (truncated completion). Settle the reported output, or zero
       // when the endpoint omitted it — never estimate from discarded text.
-      usage.outputTokens = repOutput ?? (outputText !== undefined ? estimateTokens(outputText) : 0);
+      // outputTokens is the billed completion, reasoning included.
+      // visibleOutput is what the class cap compares (see file header).
+      const estimated = outputText !== undefined ? estimateTokens(outputText) : 0;
+      usage.outputTokens = repOutput ?? estimated;
+      const reasoningInOutput = repOutput !== undefined && repReasoning !== undefined && repReasoning <= repOutput
+        ? repReasoning
+        : 0;
+      visibleOutput = repOutput !== undefined ? repOutput - reasoningInOutput : usage.outputTokens;
       usage.usageSource = repInput !== undefined && repOutput !== undefined ? 'reported'
         : repInput !== undefined || repOutput !== undefined ? 'mixed' : outputText !== undefined ? 'estimated' : 'unknown';
     };
@@ -427,13 +447,16 @@ export async function meteredCall(
         if (securityErr) throw securityErr;
         throw err;
       }
-      if (usage.outputTokens > OUTPUT_CAPS[cls]) {
-        mctx.audit.record('output_overrun', { cls, provider: providerId, outputTokens: usage.outputTokens, cap: OUTPUT_CAPS[cls], what });
-        throw new Error(`output ~${usage.outputTokens} tokens exceeded class cap ${OUTPUT_CAPS[cls]}`);
+      if (visibleOutput > OUTPUT_CAPS[cls]) {
+        mctx.audit.record('output_overrun', {
+          cls, provider: providerId, outputTokens: usage.outputTokens, visibleOutputTokens: visibleOutput, cap: OUTPUT_CAPS[cls], what,
+        });
+        throw new Error(`visible output ~${visibleOutput} tokens exceeded class cap ${OUTPUT_CAPS[cls]}`);
       }
       usage.ok = true;
       return text;
     } catch (err) {
+      if (isCallTimeout(err, signal.aborted)) callTimedOut = true;
       usage.note = `failed: ${((err as Error).message ?? 'unknown').slice(0, 200)}`;
       // A truncated completion has no answer text, but the endpoint
       // already reported usage. Settle that. Other failures before a
@@ -451,7 +474,7 @@ export async function meteredCall(
       usage.settled = signal.aborted ? res.amount : (usage.reportedInputTokens ?? inputTokens) + usage.outputTokens;
       mctx.tokens.settle(res, usage.settled);
       mctx.usage.push(usage);
-      mctx.audit.record(usage.ok ? 'attempt_ok' : signal.aborted ? 'attempt_timeout' : 'attempt_failed', {
+      mctx.audit.record(usage.ok ? 'attempt_ok' : callTimedOut || signal.aborted ? 'attempt_timeout' : 'attempt_failed', {
         cls, provider: providerId, inputTokens, outputTokens: usage.outputTokens,
         settled: usage.settled, what, ...(usage.note ? { detail: usage.note } : {}),
       });
@@ -466,8 +489,12 @@ export async function meteredCall(
     if (err instanceof BudgetExceeded) throw err;
     // Security failures are run-fatal: never absorbed as an absent vote.
     if (err instanceof SecurityFailure) throw err;
-    if (deadline.signal.aborted) {
-      mctx.parseErrors.push(`${what}: timed out after ${opts.timeoutMs}ms (counted as absent)`);
+    // A run-level abort (shutdown, max_duration) is not an absent vote.
+    // Returning null here would let the phase keep scheduling calls.
+    if (callerSignal?.aborted) throw err;
+    if (isCallTimeout(err, deadline.signal.aborted)) {
+      const ms = opts.timeoutMs ?? (err instanceof CallTimeoutError ? err.timeoutMs : undefined);
+      mctx.parseErrors.push(`${what}: timed out after ${ms ?? 'the call deadline'}ms (counted as absent)`);
     } else if (err instanceof QuotaExceededError) {
       mctx.audit.record('attempt_quota', { cls, provider: providerId, what, detail: err.message });
       mctx.parseErrors.push(`${what}: quota exhausted for "${providerId}" (${err.message})`);

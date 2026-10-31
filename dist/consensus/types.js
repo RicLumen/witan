@@ -31,6 +31,22 @@ export function deadlockResult(init) {
         ...init,
     };
 }
+// ---------------------------------------------------------------------------
+// 配置（§9）
+// ---------------------------------------------------------------------------
+/**
+ * Default cap when `budget_cap_tokens` is omitted. Scales with the
+ * deliberator count. A fixed 205000 blocked a normal 3-deliberator run
+ * (T_upper 209058 on a ~330-character topic). 100_000 per deliberator
+ * admits that run (3 → 300000) and the historical 4-person bound
+ * (~253000 → 400000). A longer topic or a larger roster can still
+ * exceed it; admission then names `consensus_v2.budget_cap_tokens`
+ * and the minimum to set. N is at least 2, the same floor the
+ * admission bound uses.
+ */
+export function defaultBudgetCapTokens(deliberators) {
+    return 100_000 * Math.max(2, deliberators);
+}
 /** §9 默认值（文档字面）。 */
 export const DEFAULT_CONSENSUS_V2 = {
     k_top: 2,
@@ -48,12 +64,9 @@ export const DEFAULT_CONSENSUS_V2 = {
     max_pairs: 66,
     risk_accept_authority: 'decider',
     weights: 'equal',
-    // Recalibrated 2026-10-24 (information-gaps slice 2): the Phase 6
-    // confirmation prompt gained the gap fields, moving the 3-participant
-    // worst-case upper bound 199371 -> 200541, over the old 200000 default
-    // (admission would block with zero calls). Heuristic cap only; users
-    // may override it in consensus_v2 config.
-    budget_cap_tokens: 205000,
+    // 3-deliberator illustration. The engine replaces an omitted cap
+    // with defaultBudgetCapTokens(N) before admission. Heuristic only.
+    budget_cap_tokens: defaultBudgetCapTokens(3),
 };
 /** 合并配置与默认值。 */
 export function resolveConsensusV2Config(cfg) {

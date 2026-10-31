@@ -302,7 +302,7 @@ describe('review R1 hardening', () => {
     expect(canonicalStringify(Array(2))).toBe('[null,null]');
   });
 
-  it('timeout jobs are ineligible until the result lands', () => {
+  it('a timeout job has no result and cannot open a handoff', () => {
     const store = new HandoffStore();
     const waiting = v1Job({ id: 'job-t', status: 'timeout', result: undefined });
     expect(() => store.createHandoff(() => waiting, 'job-t')).toThrow(/status: timeout/);

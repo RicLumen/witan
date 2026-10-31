@@ -14,6 +14,16 @@
  * 对 CJK 偏乐观；上界的保守性来自输出上限 output_cap（协议固定值）
  * 与重试因子。usage 缺失时按上界计入（§7.3）。
  *
+ * 输出帽比对可见回答，不比对推理 token。OpenAI 兼容 usage 的
+ * completion_tokens 含 reasoning_tokens（deepseek 试点：completion
+ * 3557，其中 reasoning 2826）。帽只用 completion − reasoning，且仅当
+ * reasoning ≤ completion（否则那份 reasoning 不是子集，帽看完整
+ * completion）。结算与账本仍用完整 completion，推理计入账单。
+ * T_upper 的 O_j 是 OUTPUT_CAPS（可见回答上限），不为推理另留额度：
+ * 推理量在调用前不可知，编一个数要么误拦正常运行，要么仍然不准。
+ * 推理在结算时全额计入 consumed，可以超过该次预留；下一次 reserve()
+ * 若因此超过 cap 则 fail-closed，不再发新请求。
+ *
  * R-13：Phase 4 修正（fix4/fixReview4）与 Phase 6 修订（revise6/revise6Review）
  * 使用独立调用类与计数器，不共用。
  *

@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- ```json 代码块在字符串值里再出现 ```（例如字段中的 ```typescript 示例）时，提取器不再停在第一处结束围栏。结束围栏按先后尝试，第一段能 `JSON.parse` 的内容胜出。没有 ```json 围栏报 `no ```json block found`；围栏合上了但解析失败报 `invalid JSON`。
+- v2 输出帽只比较可见回答。OpenAI 兼容 usage 的 `completion_tokens` 含 `reasoning_tokens` 时，帽用两者之差（reasoning 不超过 completion）；结算和预算仍按完整 completion 记账。`T_upper` 不为推理另留额度：推理量调用前不可知，结算可以超过该次预留，下一次预留若因此超过 `consensus_v2.budget_cap_tokens` 则不再发请求。
+- Phase 2 票面要求裸标签（材料标题里的 A/B/C）。提示词不再写成「方案 C」。解析只额外接受「方案」这一个前缀；其他前缀仍是未知标签，整票作废。
+- 每次模型调用有期限，默认 10 分钟，与 CLI transport 相同。参与者 `call_timeout_ms` 优先于连接上的同名字段。gateway、openai-compatible、gemini-api 与 v1 引擎都执行它；超时记为失败尝试，不挂起运行。MCP `max_duration_ms` 到期会中止运行，job 成为终态 `timeout`（无结果、断点删除），不再在后台继续花钱。
+- 未设置 `consensus_v2.budget_cap_tokens` 时，默认按审议人数缩放（每人 100000，至少按 2 人计；3 人为 300000）。旧的固定 205000 会拦住一次普通的 3 人运行（约 330 字议题的 T_upper 为 209058）。准入被拒时，结论写明要提高的配置键 `consensus_v2.budget_cap_tokens` 以及至少要设的值。
+- 用量已报告时，回执来源不再把直连和未知都写成「回执报告」：`direct` 为「直连报告」，`unknown` 为「来源未知」，`gateway` 仍为「网关报告」。
+
 ### Changed
 
 - 统一 API spec 仍是 draft。`docs/protocols/unified-api-access.md` 的生产就绪验收（UAA-L01–L20）里，UAA-L05、UAA-L06、UAA-L15 已满足，UAA-L19 改为范围外（生产生成仅 chat，不是 responses / anthropic / gemini 已实现）。仍未满足的是 UAA-L08、UAA-L11、UAA-L16、UAA-L17、UAA-L18。ROADMAP / README 指向该清单，不把 S0–S4 写成生产接入已就绪。

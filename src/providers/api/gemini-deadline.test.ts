@@ -27,7 +27,7 @@ it('bounds a stalled SDK generation to ten minutes and aborts its signal', async
   vi.useFakeTimers();
   const { signals, sendMessage } = stallSdk();
   const pending = stalledProvider('p').chat([{ role: 'user', content: 'q' }]);
-  const rejected = expect(pending).rejects.toThrow('Gemini generation timed out');
+  const rejected = expect(pending).rejects.toThrow('timed out after 600000ms');
   await vi.advanceTimersByTimeAsync(600000);
   await rejected;
   expect(sendMessage).toHaveBeenCalledTimes(1);
