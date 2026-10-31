@@ -76,6 +76,13 @@ describe('S4 ledger pool observations', () => {
     expect(ledger.poolObservation('group:g')?.remaining).toBe(8);
   });
 
+  it('does not gate calls on remaining or max_concurrency', async () => {
+    const ledger = new QuotaLedger();
+    await ledger.acquire('group:g', { remaining: 0, remaining_source: 'manual', max_concurrency: 1 });
+    await ledger.acquire('group:g', { remaining: 0, remaining_source: 'manual', max_concurrency: 1 });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ remaining: 0, max_concurrency: 1 });
+  });
+
   it('persists pool observations and restores them', async () => {
     const { persistence, saved } = memoryStore();
     const ledger = new QuotaLedger({ persistence });

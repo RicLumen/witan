@@ -57,6 +57,8 @@ job 初始为 `running`，软期限先到则为 `timeout`，后台继续，之�
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。其中终态是 completed/partial/blocked/failed；`timeout` 不是终态。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
+`quota_pools` 与 v1 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`pool_state: verified` 在这个对象里仍是配置声明。v2 外层没有单独的 `receipts`。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08、UAA-L14、UAA-L15。
+
 ## 断点续跑与 checkpointed 视图
 
 审议跑到一半时（崩溃或 graceful shutdown），最后一个已完成阶段的断点落在 `checkpoints.json`（每 job 仅最新一个，终态结算后删除）。Host 用 `{job_id}` 调用 `resume_deliberation` 续跑：已完成阶段不重跑、已结算调用不重发（v1 轮次文本、v2 阶段调用按 `what` 键恢复，含失败 null；phase 2 的匿名标签映射冻结复用，不重洗）；缺失的调用才发新请求并正常扣账；冻结的 roster/config 不读改动后的配置，凭据从当前来源新鲜解析。resume 的占用在首个异步操作前完成：已有运行任务（含 `timeout` 态）、已终态、无断点、断点无效都会明确报错，绝不静默新开一局。
