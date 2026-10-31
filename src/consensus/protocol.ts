@@ -199,7 +199,9 @@ function parseJsonBlock(text: string | null, ctx: Ctx, what: string): unknown | 
 /**
  * 严格 CriticOutput 运行时校验（R-10）：
  * verdict 必填且为 pass|needs_fix；blocking_unresolved 若出现须为 string[]；
- * new_risks 若出现须为合法数组。任一不合规 → 整个审查无效（进有界候补）。
+ * new_risks 若出现须为合法数组。
+ * 未知或越界的 risk ID → 整个审查无效（进有界候补）。
+ * 台账里存在但不是 blocker 的 ID → 丢掉该 ID 并记审计，审查其余部分仍有效。
  */
 function validateCriticOutput(raw: unknown, reviewedRisks: readonly RiskRecord[], what: string, ctx: Ctx): CriticOutput | null {
   if (!raw || typeof raw !== 'object') {
@@ -212,22 +214,33 @@ function validateCriticOutput(raw: unknown, reviewedRisks: readonly RiskRecord[]
     return null;
   }
   let blocking: string[] | undefined;
+  const droppedNonBlockers: { risk_id: string; severity: string }[] = [];
   if (r.blocking_unresolved !== undefined) {
     if (!Array.isArray(r.blocking_unresolved) || !r.blocking_unresolved.every((x) => typeof x === 'string')) {
       ctx.parseErrors.push(`${what}: critic blocking_unresolved must be string[]`);
       return null;
     }
-    blocking = r.blocking_unresolved as string[];
     const scope = new Map(reviewedRisks.map((risk) => [risk.source_risk_id, risk.severity]));
-    for (const id of blocking) {
-      if (scope.get(id) !== 'blocker') {
-        ctx.parseErrors.push(`${what}: blocking_unresolved references unknown, out-of-scope or non-blocker risk "${id.slice(0, 60)}"`);
+    const kept: string[] = [];
+    for (const id of r.blocking_unresolved as string[]) {
+      const severity = scope.get(id);
+      if (severity === undefined) {
+        ctx.parseErrors.push(`${what}: blocking_unresolved references unknown or out-of-scope risk "${id.slice(0, 60)}"`);
         return null;
       }
+      if (severity !== 'blocker') {
+        droppedNonBlockers.push({ risk_id: id, severity });
+        continue;
+      }
+      kept.push(id);
     }
+    blocking = kept;
   }
   const newRisks = validateNewRisks(r.new_risks, `${what}: critic`, ctx);
   if (!newRisks.valid) return null;
+  if (droppedNonBlockers.length > 0) {
+    ctx.audit.record('blocking_unresolved_non_blocker_dropped', { what, dropped: droppedNonBlockers });
+  }
   return { verdict: r.verdict, blocking_unresolved: blocking, new_risks: newRisks.items };
 }
 
@@ -823,17 +836,17 @@ function estimateAdmissionInputs(
       inputEst: t(GRAY_ZONE_PROMPT(batchGray ? grayPairs : grayPairs.slice(0, 1))),
     },
     { cls: 'advocate', logicalMax: refineRounds * Mworst, inputEst: t(ADVOCATE_PROMPT(topic, '方向', sampleProposal, '- r-1 [blocker/open]: 风险')) },
-    { cls: 'critic', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'critic', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false, ['r-1'])) },
     { cls: 'fix4', logicalMax: refineRounds * Mworst, inputEst: t(FIX_PROMPT(topic, '方向', '未解决阻断风险: r-1')) },
-    { cls: 'fixReview4', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'fixReview4', logicalMax: refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false, ['r-1'])) },
     // R-13：候补逻辑上限与 CallBudget 一致（每审查入口最多 1 次候补）
-    { cls: 'substitute', logicalMax: (2 - 1) * 2 * refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false)) },
+    { cls: 'substitute', logicalMax: (2 - 1) * 2 * refineRounds * Mworst, inputEst: t(CRITIC_PROMPT(topic, '方向', '- a-01: 行动', '- r-1 [blocker/open]: 风险', false, ['r-1'])) },
     { cls: 'select', logicalMax: 1, inputEst: t(DECIDER_SELECT_PROMPT(topic, dirs, '证据', [{ id: 'd-01', top1: 1 }])) },
     { cls: 'riskDisposition', logicalMax: refineRounds * Mworst + 1, inputEst: t(RISK_DISPOSITION_PROMPT(topic, '方向、来源条件与行动草案：- a-01: 行动', '- r-1 [blocker/open]: 风险', true)) },
     { cls: 'authorize', logicalMax: 1, inputEst: t(AUTHORIZE_PROMPT(topic, 'sha256:x', 'A=1, W_E=3', '异议')) },
     { cls: 'confirm', logicalMax: N0 * (1 + revoteMax), inputEst: t(CONFIRM_PROMPT(topic, '行动包', 'sha256:x', '风险')) },
     { cls: 'revise6', logicalMax: Math.max(revoteMax, 1), inputEst: t(FIX_PROMPT(topic, 'd-01', '阻断风险')) },
-    { cls: 'revise6Review', logicalMax: Math.max(revoteMax, 1), inputEst: t(CRITIC_PROMPT(topic, 'd-01', '行动', '风险', false)) },
+    { cls: 'revise6Review', logicalMax: Math.max(revoteMax, 1), inputEst: t(CRITIC_PROMPT(topic, 'd-01', '行动', '风险', false, [])) },
   ];
   return specs;
 }
@@ -1633,6 +1646,9 @@ export async function deliberateV2(
      * 及关联行动正文（去标识），并绑定草案版本哈希，审查结论只对该版本有效。
      * （定义在 Phase 4 循环外，Phase 4 与 Phase 6 共用。）
      */
+    const criticBlockerIds = (list: readonly RiskRecord[]): string[] =>
+      list.filter((r) => r.severity === 'blocker').map((r) => r.source_risk_id);
+
     const riskTextFull = (list: RiskRecord[], actions: { id: string; text: string }[], draftHash: string): string =>
       list.map((r) => {
         const linkedDesc = (r.linked_actions ?? []).map((aid) => {
@@ -2290,7 +2306,8 @@ export async function deliberateV2(
                 topic, repEnv.data.direction,
                 draftActions.map((a) => `- ${a.id}: ${a.text} (owner: ${a.owner})`).join('\n'),
                 riskTextFull(reviewScope, draftActions, draftHash),
-                cid !== criticId || independent
+                cid !== criticId || independent,
+                criticBlockerIds(reviewScope),
               ),
               `role:phase4:${d.direction_id}:critic`
             );
@@ -2386,7 +2403,8 @@ export async function deliberateV2(
               reCls, cid, cp,
               CRITIC_PROMPT(topic, repEnv.data.direction,
                 draftActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
-                riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent),
+                riskTextFull(fixReviewScope, draftActions, fixDraftHash), cid !== criticId || independent,
+                criticBlockerIds(fixReviewScope)),
               `role:phase4:${d.direction_id}:fixReview`
             );
             const parsed = parseJsonBlock(reText, ctx, `phase4:${d.direction_id}:fixReview`) as CriticOutput | null;
@@ -2902,7 +2920,8 @@ export async function deliberateV2(
         'revise6Review', criticId, criProvider,
         CRITIC_PROMPT(topic, selectedDirectionId,
           revisedActions.map((a) => `- ${a.id}: ${a.text}`).join('\n'),
-          riskTextFull(revisionScope, revisedActions, revDraftHash), true),
+          riskTextFull(revisionScope, revisedActions, revDraftHash), true,
+          criticBlockerIds(revisionScope)),
         'role:phase6:review');
       const critRaw = parseJsonBlock(critText, ctx, 'phase6:review') as CriticOutput | null;
       // R-10：修订复核同样严格校验
