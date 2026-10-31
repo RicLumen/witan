@@ -7,7 +7,7 @@
 
 ### Added
 
-- 群聊式合议协议草案 `docs/protocols/group-chat-v3.md`（Protocol v3）。与已实现的 v1、v2 共存，用户自选；本文不实现运行时，也不改默认协议。草案含 Host 介导的单一共享沙箱，并写明不为每个审议者各开可写环境。索引见 `docs/README.md`。
+- 群聊式合议协议草案 `docs/protocols/group-chat-v3.md`（Protocol v3）。与已实现的 v1、v2 共存，用户自选；本文不实现运行时，也不改默认协议。负责人已锁定产品定位：witan 首先是 Host 侧合议层；Host 介导的共享沙箱与工具在范围内；按审议者拆开的私有可写环境不在范围内。协议正文仍是草案。索引见 `docs/README.md`。
 
 ### Fixed
 
