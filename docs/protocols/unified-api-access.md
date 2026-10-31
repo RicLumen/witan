@@ -184,6 +184,7 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
   `source === gateway` 且没有这份元数据时展示「上游是否报告未知」。
   `upstreamReported === true` 只取消后两则，不另写「上游已报」。
   非布尔的 `upstream_reported` 不是证明，字段保持缺省。
+- 用量 `basis === reported` 时，展示标签按 `source` 分开：`gateway` 为「网关报告」，`direct` 为「直连报告」，`unknown` 为「来源未知」。直连和未知不再共用「回执报告」。`basis` 为 estimated / unknown 时仍是「估算」/「未知」，与来源标签不是同一件事。
 - 回执 `source` 由传输判定，参与者配置 `receipt_source` 不能改写
   （UAA-L06）。`gateway` transport 恒为 `gateway`。
   `openai-compatible` 仅在没有自定义 `base_url` 且没有

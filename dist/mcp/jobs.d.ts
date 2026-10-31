@@ -219,7 +219,7 @@ export declare class JobManager {
     /**
      * Item 4 slice 3: resume a checkpointed job. Occupancy is synchronous,
      * BEFORE the first async op (spec P2): a job with a registered task —
-     * including a timed-out job whose background run continues — refuses
+     * including a terminal timeout job — refuses
      * resume, so the same checkpoint can never run twice. Resume never
      * starts a fresh deliberation: no checkpoint, a terminal job, or a
      * missing checkpoint store are all explicit errors, not fallbacks.

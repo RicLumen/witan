@@ -132,7 +132,7 @@ describe('v1 receipt capture', () => {
     const aliceEntry = entries.find((e) => e.participant === 'alice' && e.stage === 'round:1')!;
     expect(aliceEntry.mismatch).toBe(true);
     expect(aliceEntry.reportedModel).toBe('served-alice');
-    expect(aliceEntry.usageLabel).toBe('回执报告');
+    expect(aliceEntry.usageLabel).toBe('直连报告');
     expect(aliceEntry.receiptUnreported).toBe(false);
     expect(aliceEntry.upstreamUnreported).toBe(false);
     expect(aliceEntry.upstreamReportUnknown).toBe(false);
@@ -192,7 +192,8 @@ describe('v1 receipt capture', () => {
     expect(reported).toContain('请求 alice-req / 回执 served-alice');
     expect(reported).toContain('不一致');
     expect(reported).toContain('输入 20 / 输出 10');
-    expect(reported).toContain('回执报告');
+    expect(reported).toContain('直连报告');
+    expect(reported).not.toContain('来源未知');
     const unknown = formatReceipt('round 1 bob', {
       requestedModel: 'mock',
       reportedModel: null,
@@ -202,6 +203,15 @@ describe('v1 receipt capture', () => {
     expect(unknown).toContain('回执未报');
     expect(unknown).toContain('用量未知');
     expect(unknown).not.toContain(' 0');
+    const reportedUnknown = formatReceipt('direct-unknown', {
+      requestedModel: 'deepseek-flash',
+      reportedModel: 'deepseek-flash',
+      usage: { input: 12, output: 34, basis: 'reported' },
+      source: 'unknown',
+    })!;
+    expect(reportedUnknown).toContain('来源未知');
+    expect(reportedUnknown).not.toContain('直连报告');
+    expect(reportedUnknown).not.toContain('网关报告');
     expect(formatReceipt('x', undefined)).toBeNull();
     const missing = {
       requestedModel: 'mock',

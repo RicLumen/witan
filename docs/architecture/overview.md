@@ -47,7 +47,7 @@ API transport 当前不发送模型工具参数；自定义适配器也必须明
 
 v1 返回 `completed/partial/blocked`；v2 返回 `completed/blocked/deadlock`，两者结构不相同。MCP 把 job 生命周期包在协议结果外；v2 `deadlock` 在 job 层归为 `partial`，原生状态保留在 `status_v2` 与 `v2_result`。不要仅检查顶层是否返回了 JSON。
 
-终态 job、handoff、quota 与阶段断点默认落盘，重启可恢复；运行中 job 不作为 running 恢复。`WITAN_STATE_VOLATILE=1` 不落盘。软期限 `max_duration_ms` 到期只标 `timeout`，后台继续；EOF/信号关闭走独立的取消与资源清理路径，见 [MCP 集成](../guides/mcp-integration.md)。
+终态 job、handoff、quota 与阶段断点默认落盘，重启可恢复；运行中 job 不作为 running 恢复。`WITAN_STATE_VOLATILE=1` 不落盘。`max_duration_ms` 到期会中止运行，job 以终态 `timeout` 落盘，不制造结果，也不在后台继续；EOF/信号关闭走独立的取消与资源清理路径，见 [MCP 集成](../guides/mcp-integration.md)。
 
 ## 已验证范围与限制
 

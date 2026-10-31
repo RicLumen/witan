@@ -75,7 +75,7 @@ function ballotReply(ownTag: string, firstTag: string | null, secondTag: string 
     '[witan-v2:phase-2-ballot]': (messages) => {
       const text = messages.map((m) => m.content).join('\n');
       const labelOf = (tag: string): string => {
-        const parts = text.split(/--- 方案 (\S+) ---/);
+        const parts = text.split(/--- (\S+) ---/);
         for (let i = 1; i + 1 < parts.length; i += 2) {
           if (parts[i + 1].includes(tag)) return parts[i];
         }
@@ -286,6 +286,21 @@ describe('R-01：小预算零调用', () => {
     expect(result.callsMade).toBe(0);
     for (const m of Object.values(mocks)) expect(m.calls.length).toBe(0);
     expect(result.tokenUsage.upperBound).toBeGreaterThan(1);
+    expect(result.conclusion).toContain('consensus_v2.budget_cap_tokens');
+    expect(result.conclusion).toMatch(/Raise consensus_v2\.budget_cap_tokens to at least \d+/);
+  }, 30000);
+
+  it('default cap admits a 3-deliberator run on a 330-character topic', async () => {
+    const mocks = stdMocks(stdProposals(), {
+      alice: [advocateReply(null), criticReply(), confirmReply('accept')],
+      bob: [advocateReply(null), criticReply(), confirmReply('accept')],
+      carol: [advocateReply(null), criticReply(), confirmReply('accept')],
+    });
+    const topic = 'x'.repeat(330);
+    expect(topic.length).toBe(330);
+    const result = await deliberateV2(topic, baseConfig(), { createProvider: (id) => mocks[id] });
+    expect(result.stop_reason).not.toBe('budget_exhausted');
+    expect(result.conclusion).not.toContain('consensus_v2.budget_cap_tokens');
   }, 30000);
 });
 
@@ -1255,7 +1270,7 @@ describe('R3：四个 P1 的状态与终态回归', () => {
         if (response === undefined) {
           if (marker === 'phase-1-proposal') response = props[i];
           else if (marker === 'phase-2-ballot') {
-            const parts = prompt.split(/--- 方案 (\S+) ---/);
+            const parts = prompt.split(/--- (\S+) ---/);
             const labels = prefs[i].map((p) => {
               for (let j = 1; j + 1 < parts.length; j += 2) {
                 if (parts[j + 1].includes(`TAG-${p}摘要`)) return parts[j];

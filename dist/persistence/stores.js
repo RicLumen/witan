@@ -22,7 +22,7 @@ function parseVersioned(text, label) {
     return parsed;
 }
 // ---------------------------------------------------------------- jobs
-const TERMINAL_STATUSES = new Set(['completed', 'partial', 'blocked', 'failed']);
+const TERMINAL_STATUSES = new Set(['completed', 'partial', 'blocked', 'failed', 'timeout']);
 export class FileJobStore {
     path;
     health;

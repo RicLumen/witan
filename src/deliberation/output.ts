@@ -109,11 +109,20 @@ export interface DeliberationResult {
   finishedAt: string;
 }
 
-/** Usage provenance label for display (S0 §5). Unknown is never rendered as zero. */
-export type ReceiptUsageLabel = '网关报告' | '回执报告' | '估算' | '未知';
+/**
+ * Usage provenance label for display (S0 §5). Unknown usage is never
+ * rendered as zero. A reported usage names where it was observed:
+ * gateway, a direct endpoint, or a source the transport could not
+ * classify. Those three are different facts.
+ */
+export type ReceiptUsageLabel = '网关报告' | '直连报告' | '来源未知' | '估算' | '未知';
 
 export function receiptUsageLabel(receipt: ProviderReceipt): ReceiptUsageLabel {
-  if (receipt.usage.basis === 'reported') return receipt.source === 'gateway' ? '网关报告' : '回执报告';
+  if (receipt.usage.basis === 'reported') {
+    if (receipt.source === 'gateway') return '网关报告';
+    if (receipt.source === 'direct') return '直连报告';
+    return '来源未知';
+  }
   return receipt.usage.basis === 'estimated' ? '估算' : '未知';
 }
 
@@ -350,15 +359,45 @@ export function formatPoolObservation(label: string, obs?: PoolObservation): str
   return `${label}: ${parts.join(' / ')}${provenance}`;
 }
 
-/** Extract the first ```json fenced block; null when absent. */
-export function extractJsonBlock(text: string): unknown | null {
-  const match = text.match(/```json\s*([\s\S]*?)```/);
-  if (!match) return null;
-  try {
-    return JSON.parse(match[1]);
-  } catch {
-    return null;
+/**
+ * The first ```json fence.
+ * `missing`: no opening ```json, or an opening fence with no closing fence.
+ * `invalid`: a fence closed, but no candidate parsed. A closing fence is
+ * tried at every ```, not only the first: a ```typescript sample inside
+ * a JSON string is not the end of the block. The first slice that
+ * JSON.parses wins.
+ */
+export type JsonBlockResult =
+  | { ok: true; value: unknown }
+  | { ok: false; reason: 'missing' | 'invalid' };
+
+export function extractJsonBlock(text: string): JsonBlockResult {
+  const open = text.indexOf('```json');
+  if (open < 0) return { ok: false, reason: 'missing' };
+  const contentStart = open + '```json'.length;
+  let from = contentStart;
+  let sawClose = false;
+  while (from < text.length) {
+    const fence = text.indexOf('```', from);
+    if (fence < 0) break;
+    sawClose = true;
+    try {
+      return { ok: true, value: JSON.parse(text.slice(contentStart, fence)) };
+    } catch {
+      from = fence + 3;
+    }
   }
+  return { ok: false, reason: sawClose ? 'invalid' : 'missing' };
+}
+
+/** Record a missing fence and invalid JSON as different errors. */
+export function takeJsonBlock(text: string, errors: string[], what: string): unknown | null {
+  const block = extractJsonBlock(text);
+  if (block.ok) return block.value;
+  errors.push(block.reason === 'missing'
+    ? `${what}: no \`\`\`json block found`
+    : `${what}: invalid JSON`);
+  return null;
 }
 
 const VALID_OWNERS = new Set(['executor', 'user']);

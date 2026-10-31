@@ -299,6 +299,17 @@ export type ConsensusResultV2 = ConsensusResultCompleted | ConsensusResultBlocke
 export declare function completedResult(init: Omit<ConsensusResultCompleted, 'status' | 'protocol_version'>): ConsensusResultCompleted;
 export declare function blockedResult(init: Omit<ConsensusResultBlocked, 'status' | 'protocol_version' | 'consensus_level' | 'action_items'>): ConsensusResultBlocked;
 export declare function deadlockResult(init: Omit<ConsensusResultDeadlock, 'status' | 'protocol_version' | 'consensus_level' | 'action_items'>): ConsensusResultDeadlock;
+/**
+ * Default cap when `budget_cap_tokens` is omitted. Scales with the
+ * deliberator count. A fixed 205000 blocked a normal 3-deliberator run
+ * (T_upper 209058 on a ~330-character topic). 100_000 per deliberator
+ * admits that run (3 → 300000) and the historical 4-person bound
+ * (~253000 → 400000). A longer topic or a larger roster can still
+ * exceed it; admission then names `consensus_v2.budget_cap_tokens`
+ * and the minimum to set. N is at least 2, the same floor the
+ * admission bound uses.
+ */
+export declare function defaultBudgetCapTokens(deliberators: number): number;
 /** §9 配置项。 */
 export interface ConsensusV2Config {
     k_top?: number;

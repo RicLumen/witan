@@ -5,6 +5,7 @@ import { parse } from 'yaml';
 import { DEFAULT_CONFIG, type ParticipantConfig, type WitanConfig } from './types.js';
 import { validateConsensusV2Config } from '../consensus/types.js';
 import { resolveReasoningEffort } from '../models/catalog.js';
+import { MAX_CALL_TIMEOUT_MS } from '../providers/deadline.js';
 
 export function defaultConfigPath(): string {
   return join(homedir(), '.witan', 'config.yaml');
@@ -20,6 +21,13 @@ export function expandEnv(value: unknown): unknown {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expandEnv(v)]));
   }
   return value;
+}
+
+function requireCallTimeout(value: unknown, label: string): void {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_CALL_TIMEOUT_MS) {
+    throw new Error(`${label} must be an integer in [1, ${MAX_CALL_TIMEOUT_MS}], got ${String(value)}`);
+  }
 }
 
 export function loadConfig(explicitPath?: string): WitanConfig {
@@ -147,6 +155,7 @@ export function validateConfig(config: WitanConfig): void {
       if (c.auth_ref !== undefined && (typeof c.auth_ref !== 'string' || !c.auth_ref.trim())) {
         throw new Error(`Connection "${name}": auth_ref must be a non-empty string`);
       }
+      requireCallTimeout(c.call_timeout_ms, `Connection "${name}": call_timeout_ms`);
     }
   }
   if (config.auth !== undefined) {
@@ -222,6 +231,7 @@ export function validateConfig(config: WitanConfig): void {
     if (p.receipt_source !== undefined && p.receipt_source !== 'direct' && p.receipt_source !== 'gateway' && p.receipt_source !== 'unknown') {
       throw new Error(`Participant "${id}": receipt_source must be 'direct', 'gateway' or 'unknown', got ${String(p.receipt_source)}`);
     }
+    requireCallTimeout(p.call_timeout_ms, `Participant "${id}": call_timeout_ms`);
     if (p.quota_group !== undefined && !p.quota_group.trim()) throw new Error(`Participant "${id}": quota_group must be non-empty`);
     if (p.restricted_read !== undefined) {
       const r = p.restricted_read;

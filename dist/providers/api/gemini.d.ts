@@ -7,6 +7,7 @@ export declare class GeminiApiProvider implements AIProvider {
     readonly model: string;
     private readonly apiKey;
     private readonly effectiveReasoningEffort?;
+    private readonly timeoutMs;
     private client;
     constructor(opts: {
         name: string;
@@ -14,6 +15,7 @@ export declare class GeminiApiProvider implements AIProvider {
         model: string;
         baseURL?: string;
         effectiveReasoningEffort?: string;
+        timeoutMs?: number;
     });
     private getClient;
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;

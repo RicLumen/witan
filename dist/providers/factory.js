@@ -15,6 +15,7 @@ import { AuthError } from '../auth/errors.js';
 import { checkConnectionAdmissible } from '../connections/admission.js';
 import { resolveConnection } from '../connections/auth-resolver.js';
 import { currentSignal, throwIfAborted } from '../utils/cancellation.js';
+import { resolveCallTimeoutMs } from './deadline.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 const providerScopes = new AsyncLocalStorage();
 /** Own resources across every exit. A nonthrowing cleanup reporter preserves the run's outcome. */
@@ -92,11 +93,11 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
     let provider;
     switch (cfg.transport) {
         case 'codex-cli':
-            provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective });
+            provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective, timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms) });
             break;
         case 'claude-code':
             provider = new ClaudeCodeProvider({
-                name: id, binary: 'claude', model: cfg.model,
+                name: id, binary: 'claude', model: cfg.model, timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms),
                 restrictedRead: cfg.restricted_read ? {
                     proxyUrl: cfg.restricted_read.proxy_url,
                     proxyEnvVar: cfg.restricted_read.proxy_env_var,
@@ -113,6 +114,7 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 model: cfg.model ?? 'gemini-3.8-flash',
                 baseURL: cfg.base_url,
                 effectiveReasoningEffort: effective,
+                timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms),
             });
             break;
         case 'openai-compatible':
@@ -122,6 +124,7 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 model: cfg.model ?? '',
                 baseURL: cfg.base_url,
                 effectiveReasoningEffort: effective,
+                timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms),
             });
             break;
         case 'mock':
@@ -224,6 +227,7 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 incomingPath: chatRoute.incoming.path,
                 effectiveReasoningEffort: effective,
                 checkConnection,
+                timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms, conn.call_timeout_ms),
             });
             break;
         }

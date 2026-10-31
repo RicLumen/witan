@@ -158,13 +158,20 @@ describe('slice12 R2 regression coverage',()=>{
 });
 
 describe('MCP first review exact lifecycle and multi-job scenarios',()=>{
-  it('S2 R01/R05: timeout survives >100 finished jobs, later finishes, cap is restored; 11th active job rejected',async()=>{
+  it('S2 R01/R05: max_duration aborts; timeout is finished and does not hold an active slot',async()=>{
     let release!:()=>void;const gate=new Promise<void>(r=>release=r);const original=MockProvider.prototype.chat;
     vi.spyOn(MockProvider.prototype,'chat').mockImplementation(async function(this: MockProvider,messages,system){if(messages[0]?.content.includes('HOLD'))await gate;return original.call(this,messages,system);});
-    const manager=new JobManager(cfg);const slow=manager.start({question:'HOLD',effort:'quick',max_duration_ms:1});
-    await new Promise(r=>setTimeout(r,15));expect(slow.status).toBe('timeout');
-    for(let i=0;i<105;i++){const job=manager.start({question:'fast '+i,effort:'quick'});await done(job);expect(manager.get(slow.id)).toBe(slow);}
-    expect((manager as any).jobs.size).toBe(101);release();await done(slow);expect(manager.get(slow.id)).toBe(slow);expect((manager as any).jobs.size).toBe(100);
+    const manager=new JobManager(cfg);const slow=manager.start({question:'HOLD',effort:'quick',max_duration_ms:30});
+    await new Promise(r=>setTimeout(r,400));
+    expect(slow.status).toBe('timeout');
+    expect(slow.finishedAt).toBeTruthy();
+    expect(slow.result).toBeUndefined();
+    release();
+    await new Promise(r=>setTimeout(r,30));
+    expect(slow.status).toBe('timeout');
+    for(let i=0;i<105;i++){const job=manager.start({question:'fast '+i,effort:'quick'});await done(job);}
+    expect((manager as any).jobs.size).toBe(100);
+    expect(manager.get(slow.id)).toBeUndefined();
     let release2!:()=>void;const gate2=new Promise<void>(r=>release2=r);vi.mocked(MockProvider.prototype.chat).mockImplementation(async()=>{await gate2;return 'reply';});
     const jobs=Array.from({length:10},()=>manager.start({question:'slow'}));expect(()=>manager.start({question:'overflow'})).toThrow(/capacity/);release2();await Promise.all(jobs.map(done));expect((manager as any).jobs.size).toBe(100);
   });

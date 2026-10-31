@@ -13,6 +13,7 @@ import OpenAI from 'openai';
 import { upstreamReportedFrom } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration } from './stop-reason.js';
 export class OpenAICompatibleProvider {
     name;
@@ -23,6 +24,7 @@ export class OpenAICompatibleProvider {
     apiKey;
     baseURL;
     effectiveReasoningEffort;
+    timeoutMs;
     /**
      * Receipt provenance is the transport's endpoint, not a config
      * declaration (UAA-L06). 'direct' only for the SDK's default endpoint
@@ -43,6 +45,7 @@ export class OpenAICompatibleProvider {
         this.apiKey = opts.apiKey;
         this.baseURL = opts.baseURL;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+        this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     }
     /** Receipt source resolved when the client is first created. */
     resolvedReceiptSource() {
@@ -80,7 +83,7 @@ export class OpenAICompatibleProvider {
             params.reasoning_effort = this.effectiveReasoningEffort;
         let result;
         try {
-            result = await client.chat.completions.create(params, { signal });
+            result = await client.chat.completions.create(params, { signal, timeout: this.timeoutMs });
         }
         catch (err) {
             // Unverified-failure policy (spec §4): the ORIGINAL error object

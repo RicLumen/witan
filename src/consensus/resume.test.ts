@@ -63,7 +63,7 @@ function ballotReply(ownTag: string, firstTag: string, secondTag: string) {
     '[witan-v2:phase-2-ballot]': (messages) => {
       const text = messages.map((m) => m.content).join('\n');
       const labelOf = (tag: string): string => {
-        const parts = text.split(/--- 方案 (\S+) ---/);
+        const parts = text.split(/--- (\S+) ---/);
         for (let i = 1; i + 1 < parts.length; i += 2) {
           if (parts[i + 1].includes(tag)) return parts[i];
         }

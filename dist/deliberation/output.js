@@ -9,8 +9,13 @@
  * - Parse failures are explicit states, never silent defaults.
  */
 export function receiptUsageLabel(receipt) {
-    if (receipt.usage.basis === 'reported')
-        return receipt.source === 'gateway' ? '网关报告' : '回执报告';
+    if (receipt.usage.basis === 'reported') {
+        if (receipt.source === 'gateway')
+            return '网关报告';
+        if (receipt.source === 'direct')
+            return '直连报告';
+        return '来源未知';
+    }
     return receipt.usage.basis === 'estimated' ? '估算' : '未知';
 }
 export function receiptLabelFacts(receipt) {
@@ -181,17 +186,36 @@ export function formatPoolObservation(label, obs) {
         : '';
     return `${label}: ${parts.join(' / ')}${provenance}`;
 }
-/** Extract the first ```json fenced block; null when absent. */
 export function extractJsonBlock(text) {
-    const match = text.match(/```json\s*([\s\S]*?)```/);
-    if (!match)
-        return null;
-    try {
-        return JSON.parse(match[1]);
+    const open = text.indexOf('```json');
+    if (open < 0)
+        return { ok: false, reason: 'missing' };
+    const contentStart = open + '```json'.length;
+    let from = contentStart;
+    let sawClose = false;
+    while (from < text.length) {
+        const fence = text.indexOf('```', from);
+        if (fence < 0)
+            break;
+        sawClose = true;
+        try {
+            return { ok: true, value: JSON.parse(text.slice(contentStart, fence)) };
+        }
+        catch {
+            from = fence + 3;
+        }
     }
-    catch {
-        return null;
-    }
+    return { ok: false, reason: sawClose ? 'invalid' : 'missing' };
+}
+/** Record a missing fence and invalid JSON as different errors. */
+export function takeJsonBlock(text, errors, what) {
+    const block = extractJsonBlock(text);
+    if (block.ok)
+        return block.value;
+    errors.push(block.reason === 'missing'
+        ? `${what}: no \`\`\`json block found`
+        : `${what}: invalid JSON`);
+    return null;
 }
 const VALID_OWNERS = new Set(['executor', 'user']);
 /**

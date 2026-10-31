@@ -142,10 +142,11 @@ applies_to: release/v0.6
 ### 5. 报告面（不改协议输出结构）
 
 - **MCP 作业**：`Job` 增可选字段 `runtime_metadata`，承载 §2 的诊断快照。
-  快照在运行创建时冻结于内存（活动作业——含走向 timeout 的——查询时可读），
-  并随作业到达终态时按现有持久化契约一同落盘。**不得**为此把活动作业
+  快照在运行创建时冻结于内存（活动作业查询时可读），
+  并随作业到达终态时按现有持久化契约一同落盘。`timeout` 是
+  `max_duration_ms` 中止后的终态，诊断随该终态落盘。**不得**为此把活动作业
   写入作业文件：现有契约只存终态、读取器视非终态记录为损坏（见
-  `docs/architecture/persistence.md`），本 spec 不改变该契约。进程崩溃后
+  `docs/architecture/persistence.md`）。进程崩溃后
   非终态作业按既有语义不恢复，其诊断随之消失，不伪造补记；volatile
   模式（`WITAN_STATE_VOLATILE=1`）下诊断只在内存、不落盘。
   `jobToResult()` 在公共外层显式暴露该字段；`DeliberationResult`、
@@ -195,7 +196,8 @@ applies_to: release/v0.6
     invalid/省略路径；正向端到端用录制型 provider，且其记录的是解析
     后的生效配置，不是未经解析的原值。
 11. 报告：成功、失败、blocked 结局下诊断随终态作业落盘、重启后读取
-    一致；timeout 结局在作业活动期间内存可查，进程崩溃后该作业按既有
+    一致；`max_duration_ms` 中止的 timeout 同样是终态，诊断随该 job
+    落盘，运行不再继续。进程在中止结算前崩溃则该作业按既有
     语义不恢复、诊断不伪造补记；volatile 模式下不落盘。旧作业读取不
     报错、不伪造；协议结果结构与字段集合逐字不变（有回归断言锁定）。
 12. 原生字符串安全编码：含引号/反斜杠/换行的 unverified 值经 argv 与

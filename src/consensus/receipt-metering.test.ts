@@ -79,6 +79,60 @@ describe('meteredCall receipt recording', () => {
     expect(u.ok).toBe(true);
   });
 
+  it('caps visible output and still bills reasoning tokens', async () => {
+    const c = ctx();
+    const provider: AIProvider = {
+      name: 'deepseek',
+      transport: 'gateway',
+      model: 'deepseek-flash',
+      toolPolicy: 'disabled',
+      async chat() { return ''; },
+      async chatWithReceipt(): Promise<ProviderReply> {
+        return {
+          text: '可见回答，短于帽',
+          receipt: {
+            requestedModel: 'deepseek-flash',
+            reportedModel: 'deepseek-flash',
+            usage: { input: 400, output: 3557, reasoning: 2826, basis: 'reported' },
+            source: 'gateway',
+          },
+        };
+      },
+      async checkAvailability(): Promise<ProviderStatus> {
+        return { available: true, detail: 'mock' };
+      },
+    };
+    const text = await meteredCall(c, 'phase1', 'deepseek', provider, 'hello', 'phase1:deepseek');
+    expect(text).toBe('可见回答，短于帽');
+    const u = c.usage[0];
+    expect(u.ok).toBe(true);
+    expect(u.outputTokens).toBe(3557);
+    expect(u.reportedReasoningTokens).toBe(2826);
+    expect(u.settled).toBe(400 + 3557);
+    expect(c.parseErrors).toEqual([]);
+
+    const over = ctx();
+    const fat: AIProvider = {
+      ...provider,
+      async chatWithReceipt(): Promise<ProviderReply> {
+        return {
+          text: '仍然太长',
+          receipt: {
+            requestedModel: 'deepseek-flash',
+            reportedModel: 'deepseek-flash',
+            usage: { input: 10, output: 2000, reasoning: 100, basis: 'reported' },
+            source: 'gateway',
+          },
+        };
+      },
+    };
+    expect(await meteredCall(over, 'phase1', 'deepseek', fat, 'hello', 'phase1:deepseek')).toBeNull();
+    expect(over.usage[0].ok).toBe(false);
+    expect(over.usage[0].outputTokens).toBe(2000);
+    expect(over.usage[0].settled).toBe(10 + 2000);
+    expect(over.parseErrors.join()).toContain('exceeded class cap');
+  });
+
   it('falls back to estimates when the receipt reports nothing', async () => {
     const c = ctx();
     const text = await meteredCall(c, 'phase1', 'p1', new PlainProvider(), 'hello', 'phase1:p1');

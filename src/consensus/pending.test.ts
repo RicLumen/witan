@@ -59,7 +59,7 @@ const phase1: Record<string, string> = {
 function ballotFor(messages: ChatMessage[], ownTag: string, firstTag: string, secondTag: string): string {
   const text = messages.map((m) => m.content).join('\n');
   const labelOf = (tag: string): string => {
-    const parts = text.split(/--- 方案 (\S+) ---/);
+    const parts = text.split(/--- (\S+) ---/);
     for (let i = 1; i + 1 < parts.length; i += 2) {
       if (parts[i + 1].includes(tag)) return parts[i];
     }

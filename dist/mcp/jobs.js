@@ -6,12 +6,12 @@
  * immediately; `deliberation_status` polls for the fixed-shape result.
  *
  * max_duration_ms is a server-side budget (not the host transport timeout).
- * If the budget expires first, the job is marked 'timeout' but the
- * background run continues — a later poll picks up the real result when it
- * lands. We never fake a result to meet the budget.
+ * When it elapses the job's abort signal fires and the run stops. The
+ * job becomes terminal `timeout` with no fabricated result. It does not
+ * keep calling models in the background.
  *
- * Lifecycle (R01/R05): only TERMINAL jobs (completed/partial/blocked/failed)
- * are ever evicted. 'running' and 'timeout' are active and always queryable.
+ * Lifecycle (R01/R05): only TERMINAL jobs (completed/partial/blocked/failed/timeout)
+ * are ever evicted. 'running' is active and always queryable.
  * Two separate caps: max concurrent running jobs (new work is rejected when
  * full) and max stored finished jobs (oldest finished evicted first).
  */
@@ -30,7 +30,34 @@ const DEFAULT_BUDGET_MS = 15 * 60 * 1000;
 const MAX_BUDGET_MS = 60 * 60 * 1000; // setTimeout ceiling is ~24.8d; 1h is our product cap
 const MAX_RUNNING_JOBS = 10;
 const MAX_FINISHED_JOBS = 100;
-const TERMINAL = new Set(['completed', 'partial', 'blocked', 'failed']);
+const TERMINAL = new Set(['completed', 'partial', 'blocked', 'failed', 'timeout']);
+function durationExceeded(signal) {
+    if (!signal.aborted)
+        return undefined;
+    const reason = signal.reason;
+    const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
+    return message.startsWith('max_duration_ms exceeded') ? message : undefined;
+}
+function markDurationAbort(job, signal, push) {
+    const exceeded = durationExceeded(signal);
+    if (!exceeded)
+        return false;
+    job.status = 'timeout';
+    job.finishedAt = new Date().toISOString();
+    job.error = exceeded.slice(0, 500);
+    push(`timeout: ${job.error}; run aborted, no result`);
+    return true;
+}
+function armDuration(job, budgetMs, controller) {
+    const timer = setTimeout(() => {
+        if (job.status !== 'running')
+            return;
+        job.progress.push(`server-side budget exceeded (${budgetMs}ms); aborting the run`);
+        controller.abort(new Error(`max_duration_ms exceeded (${budgetMs}ms)`));
+    }, budgetMs);
+    timer.unref?.();
+    return timer;
+}
 /**
  * Shutdown flush errors must not escape this helper. A throw here
  * (null, a throwing message getter, or a Proxy whose getPrototypeOf
@@ -373,14 +400,8 @@ export class JobManager {
         };
         this.jobs.set(job.id, job);
         const budgetMs = args.max_duration_ms ?? DEFAULT_BUDGET_MS;
-        const budgetTimer = setTimeout(() => {
-            if (job.status === 'running') {
-                job.status = 'timeout';
-                job.progress.push(`server-side budget exceeded (${budgetMs}ms); background run continues, poll again for the real result`);
-            }
-        }, budgetMs);
-        budgetTimer.unref?.();
         const controller = new AbortController();
+        const budgetTimer = armDuration(job, budgetMs, controller);
         this.controllers.set(job.id, controller);
         const task = withAbortSignal(controller.signal, () => withProviderScope(() => this.run(job, args, budgetTimer, controller.signal)));
         // The task settles inside run(): terminal state, final progress and
@@ -520,8 +541,8 @@ export class JobManager {
                     checkpointJobId: checkpointStore ? job.id : undefined,
                     onCheckpoint: checkpointStore ? (cp) => this.recordCheckpoint(job, cp) : undefined,
                 });
-                throwIfAborted(signal);
                 clearTimeout(budgetTimer);
+                throwIfAborted(signal);
                 // R-20：保存原生 v2 结果（带 protocol_version 判别），不丢共识等级/哈希/确认/审计
                 job.resultV2 = v2;
                 job.protocol = 'v2';
@@ -551,8 +572,8 @@ export class JobManager {
                 checkpointJobId: checkpointStore ? job.id : undefined,
                 onCheckpoint: checkpointStore ? (cp) => this.recordCheckpoint(job, cp) : undefined,
             });
-            throwIfAborted(signal);
             clearTimeout(budgetTimer);
+            throwIfAborted(signal);
             job.result = result;
             job.finishedAt = new Date().toISOString();
             // A timed-out job still gets its real result when it lands.
@@ -579,6 +600,9 @@ export class JobManager {
             else if (this.pausing && signal.aborted) {
                 push('paused for resume');
             }
+            else if (markDurationAbort(job, signal, push)) {
+                // Terminal timeout. settleJob persists it and drops the checkpoint.
+            }
             else {
                 job.status = 'failed';
                 job.finishedAt = new Date().toISOString();
@@ -596,7 +620,7 @@ export class JobManager {
     /**
      * Item 4 slice 3: resume a checkpointed job. Occupancy is synchronous,
      * BEFORE the first async op (spec P2): a job with a registered task —
-     * including a timed-out job whose background run continues — refuses
+     * including a terminal timeout job — refuses
      * resume, so the same checkpoint can never run twice. Resume never
      * starts a fresh deliberation: no checkpoint, a terminal job, or a
      * missing checkpoint store are all explicit errors, not fallbacks.
@@ -637,14 +661,8 @@ export class JobManager {
             progress: [`resumed from checkpoint (${cp.protocol}:${cp.phase})`],
         };
         this.jobs.set(job.id, job);
-        const budgetTimer = setTimeout(() => {
-            if (job.status === 'running') {
-                job.status = 'timeout';
-                job.progress.push(`server-side budget exceeded (${DEFAULT_BUDGET_MS}ms); background run continues, poll again for the real result`);
-            }
-        }, DEFAULT_BUDGET_MS);
-        budgetTimer.unref?.();
         const controller = new AbortController();
+        const budgetTimer = armDuration(job, DEFAULT_BUDGET_MS, controller);
         this.controllers.set(job.id, controller);
         const task = withAbortSignal(controller.signal, () => withProviderScope(() => this.runResume(job, cp, budgetTimer, controller.signal)));
         this.trackTask(job, task);
@@ -763,8 +781,8 @@ export class JobManager {
                     // the frozen-binding checks still compare against it).
                     createProvider,
                 });
-                throwIfAborted(signal);
                 clearTimeout(budgetTimer);
+                throwIfAborted(signal);
                 job.resultV2 = v2;
                 job.protocol = 'v2';
                 job.finishedAt = new Date().toISOString();
@@ -791,8 +809,8 @@ export class JobManager {
                 // S3 follow-up: see the v2 resume call above.
                 createProvider,
             });
-            throwIfAborted(signal);
             clearTimeout(budgetTimer);
+            throwIfAborted(signal);
             job.result = result;
             job.finishedAt = new Date().toISOString();
             job.status = result.status === 'completed' ? 'completed'
@@ -839,6 +857,9 @@ export class JobManager {
             }
             else if (this.pausing && signal.aborted) {
                 push('paused for resume');
+            }
+            else if (markDurationAbort(job, signal, push)) {
+                // Terminal timeout. settleJob persists it and drops the checkpoint.
             }
             else {
                 job.status = 'failed';
@@ -972,8 +993,8 @@ export const DELIBERATE_TOOL = {
             max_duration_ms: {
                 type: 'number',
                 description: 'Server-side time budget for the deliberation (default 15 min, max 1h). ' +
-                    'This is NOT the MCP transport timeout — if the budget expires, the job is marked ' +
-                    'timeout but keeps running; poll again for the real result.',
+                    'This is NOT the MCP transport timeout. When it elapses the run is aborted and ' +
+                    'the job becomes terminal timeout with no result. It does not keep running.',
             },
             protocol: {
                 type: 'string',
@@ -989,7 +1010,8 @@ export const DELIBERATE_TOOL = {
 export const DELIBERATION_STATUS_TOOL = {
     name: 'deliberation_status',
     description: 'Poll a deliberation job started by deliberate. Status is running, timeout ' +
-        '(budget elapsed; the background run continues), completed, partial, blocked, or failed. ' +
+        '(max_duration_ms elapsed; the run was aborted and this status is terminal), ' +
+        'completed, partial, blocked, or failed. ' +
         'If no live job exists but a valid checkpoint does, status is checkpointed ' +
         '(a derived view, not a stored job status).',
     inputSchema: {

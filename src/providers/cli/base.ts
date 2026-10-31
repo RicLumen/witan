@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, ProviderReply } from '../types.js';
 import { abortError, currentSignal, delay, throwIfAborted, withoutAbortSignal } from '../../utils/cancellation.js';
+import { DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 
 export interface CliProviderOptions {
   name: string;
@@ -24,7 +25,6 @@ export interface CliProviderOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const TERM_GRACE_MS = 500;
 const KILL_GRACE_MS = 1500;
 
@@ -140,7 +140,7 @@ export abstract class CliProviderBase implements AIProvider {
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     this.ownsCwd = opts.cwd === undefined;
     this.cwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'witan-delib-'));
-    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
   protected abstract buildArgs(): string[];

@@ -13,6 +13,7 @@ import OpenAI from 'openai';
 import { upstreamReportedFrom, type AIProvider, type ChatMessage, type ProviderStatus, type ProviderCallOptions, type ProviderReply, type ReceiptSource } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration } from './stop-reason.js';
 
 export class OpenAICompatibleProvider implements AIProvider {
@@ -24,6 +25,7 @@ export class OpenAICompatibleProvider implements AIProvider {
   private readonly apiKey: string;
   private readonly baseURL?: string;
   private readonly effectiveReasoningEffort?: string;
+  private readonly timeoutMs: number;
   /**
    * Receipt provenance is the transport's endpoint, not a config
    * declaration (UAA-L06). 'direct' only for the SDK's default endpoint
@@ -39,12 +41,13 @@ export class OpenAICompatibleProvider implements AIProvider {
   private resolvedSource: ReceiptSource | undefined;
   private client: OpenAI | null = null;
 
-  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string }) {
+  constructor(opts: { name: string; apiKey: string; model: string; baseURL?: string; effectiveReasoningEffort?: string; timeoutMs?: number }) {
     this.name = opts.name;
     this.model = opts.model;
     this.apiKey = opts.apiKey;
     this.baseURL = opts.baseURL;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   }
 
   /** Receipt source resolved when the client is first created. */
@@ -92,7 +95,7 @@ export class OpenAICompatibleProvider implements AIProvider {
     try {
       result = await client.chat.completions.create(
         params as OpenAI.Chat.ChatCompletionCreateParamsNonStreaming,
-        { signal },
+        { signal, timeout: this.timeoutMs },
       );
     } catch (err) {
       // Unverified-failure policy (spec §4): the ORIGINAL error object

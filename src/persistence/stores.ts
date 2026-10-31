@@ -40,7 +40,7 @@ function parseVersioned(text: string, label: string): Record<string, unknown> {
 
 // ---------------------------------------------------------------- jobs
 
-const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'partial', 'blocked', 'failed']);
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['completed', 'partial', 'blocked', 'failed', 'timeout']);
 
 export class FileJobStore {
   constructor(

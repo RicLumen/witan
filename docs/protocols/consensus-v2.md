@@ -141,6 +141,7 @@ Phase 1 独立发言（盲，并行）
     "reason": "整票一句话理由（≤100字，兜底）"
   }
   ```
+  - 展示给模型的标签是裸标签（A、B、C）。提示词要求原样填写，不写「方案 C」。host 只额外接受这一个「方案」前缀；其他前缀是未知标签，整票作废。
   - `ranked` 为 top-k（k 可配默认 2；**k 是上限不是必填数**，可少不可多）。
   - `scores` 整数 1–10；`ranked` 与 `scores` 的候选集合必须一致，且排名顺序与分数顺序一致；`reasons` 的 key 必须是 `ranked` 的子集（允许只给部分候选项写理由，但 `strongest_argument_ref` 引用的方向必须有对应理由，否则引用无效）。
   - 未列出方向记为"未评价"（聚合零分，但在批评者选择中**不得**当作真实最低分）。
@@ -315,7 +316,9 @@ T_nominal = N·(H1 + P)              # Phase 1
 T_upper = Σ_j a_j · (I_j + O_j)
 ```
 
-- 发起前**原子预留** `T_upper`；预留分两层：run 总承诺（准入）与每次实际尝试预留（执行），防止重试重复放行或重复扣账；预留不足 → `blocked(budget_exhausted)`，不发出未预留请求。
+`O_j` 是该类的可见回答上限（`OUTPUT_CAPS`），不是推理 token。OpenAI 兼容 usage 里 `completion_tokens` 含 `reasoning_tokens`；输出帽只比较 `completion_tokens − reasoning_tokens`（reasoning 不超过 completion 时）。账单和结算仍用完整 completion。`T_upper` **不为推理另留额度**：推理量在调用前不可知，编一个预留要么误拦正常运行，要么仍然不准。推理在结算时全额计入已消费，可以超过该次预留；下一次尝试预留若因此超过 `budget_cap_tokens` 则 fail-closed，不再发请求。
+
+- 发起前**原子预留** `T_upper`；预留分两层：run 总承诺（准入）与每次实际尝试预留（执行），防止重试重复放行或重复扣账；预留不足 → `blocked(budget_exhausted)`，结论写明要提高的键 `consensus_v2.budget_cap_tokens` 以及至少要设到的值。不发出未预留请求。
 - provider 无法返回 usage 时按上界保守计入；区分"可取消"与"无法取消的在途请求"，后者计入已消费承诺。
 - 所有字段长度都有**真实 token 上限**（prompt 里写"800字"不算数）；无长度上限、无输出上限时，**不许声称**有可靠硬上界。
 
@@ -359,7 +362,9 @@ consensus_v2:
   dedup_strict: false      # true 则 embedding 不可用时 blocked
   risk_accept_authority: "decider"  # decider | user：谁有权 accepted 阻断风险
   weights: "equal"         # 固定等权；未来支持 calibrated
-  budget_cap_tokens: 205000
+  # 省略时按审议人数缩放：100000 × max(N, 2)。3 人为 300000。
+  # 显式设置则用该值。准入失败时结论会写出这个键和至少要设的数。
+  # budget_cap_tokens: 300000
 ```
 
 ## §10 与 v1 的关系（P1-10）
