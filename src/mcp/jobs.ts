@@ -119,6 +119,11 @@ export interface DeliberateArgs {
   protocol?: 'v1' | 'v2';
 }
 
+/** validateArgs result: omitted effort has been defaulted to standard. */
+export interface PreparedDeliberateArgs extends DeliberateArgs {
+  effort: 'quick' | 'standard' | 'deep';
+}
+
 const EFFORT_ROUNDS: Record<string, number> = { quick: 1, standard: 2, deep: 3 };
 const DEFAULT_BUDGET_MS = 15 * 60 * 1000;
 const MAX_BUDGET_MS = 60 * 60 * 1000; // setTimeout ceiling is ~24.8d; 1h is our product cap
@@ -382,7 +387,7 @@ export class JobManager {
   }
 
   /** Strict argument validation BEFORE any job is created or model called (R06). */
-  static validateArgs(raw: unknown): DeliberateArgs {
+  static validateArgs(raw: unknown): PreparedDeliberateArgs {
     const errors: string[] = [];
     const err = (m: string) => errors.push(m);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -568,7 +573,7 @@ export class JobManager {
     }
   }
 
-  private async run(job: Job, args: DeliberateArgs, budgetTimer: NodeJS.Timeout, signal: AbortSignal): Promise<void> {
+  private async run(job: Job, args: PreparedDeliberateArgs, budgetTimer: NodeJS.Timeout, signal: AbortSignal): Promise<void> {
     const push = (e: string) => job.progress.push(e);
     // reasoning_effort snapshot (runtime spec §5): the protocol hands
     // it over at run preparation; set-once, so nothing later in the
@@ -631,7 +636,7 @@ export class JobManager {
 
       config.deliberation = {
         ...config.deliberation,
-        max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
+        max_rounds: EFFORT_ROUNDS[args.effort],
       };
 
       const checkpointStore = this.checkpointStore;
@@ -669,7 +674,7 @@ export class JobManager {
       if (err instanceof SecurityFailure) {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
-        job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        job.error = err.message.slice(0, 500);
         job.securityFailed = true;
         push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
         push(`failed: ${job.error}`);
@@ -835,8 +840,7 @@ export class JobManager {
       this.settlePoolKeys.set(job.id, poolLedgerKeys(cp.frozen_roster.participants
         .map((p) => ({ id: p.id, quota_group: p.quota_group }))));
 
-      const checkpointStore = this.checkpointStore;
-      const onCheckpoint = checkpointStore ? (cp: Checkpoint) => this.recordCheckpoint(job, cp) : undefined;
+      const onCheckpoint = (cp: Checkpoint) => this.recordCheckpoint(job, cp);
 
       // Item 4 slice 3: hoisted holder (same discipline as run()): the
       // resumed run's in-flight pending is pausable the same way.
@@ -932,7 +936,7 @@ export class JobManager {
       if (err instanceof SecurityFailure) {
         job.status = 'failed';
         job.finishedAt = new Date().toISOString();
-        job.error = (err as Error).message?.slice(0, 500) ?? 'unknown error';
+        job.error = err.message.slice(0, 500);
         job.securityFailed = true;
         push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
         push(`failed: ${job.error}`);

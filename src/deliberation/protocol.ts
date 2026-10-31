@@ -57,7 +57,7 @@ import {
 } from './output.js';
 import {
   checkResumedConnectionBinding, projectFrozenParticipant, ResumeRefusedError, validateCheckpoint, validateV1CheckpointState,
-  type Checkpoint, type FrozenParticipant, type FrozenRoster, type PendingCallDocs, type PendingStage,
+  type Checkpoint, type FrozenParticipant, type PendingCallDocs, type PendingStage, type V1FrozenRoster,
 } from './checkpoint.js';
 import type { EvidenceCapability } from '../admission/evidence.js';
 import { isAdmissibleProvider } from '../admission/evidence.js';
@@ -157,7 +157,7 @@ export async function deliberate(
   opts: DeliberationOptions = {}
 ): Promise<DeliberationResult> {
   validateConfig(config);
-  if (typeof topic !== 'string' || !topic.trim()) throw new Error('topic must be a non-empty string');
+  if (!topic.trim()) throw new Error('topic must be a non-empty string');
   // Run-level cancel scope (round-2 item 4): a security failure aborts
   // the whole run, cancelling in-flight sibling calls (their abortable
   // wrappers reject; queued calls never dispatch) instead of letting
@@ -183,7 +183,7 @@ export async function deliberate(
   });
 }
 
-async function runDeliberation(topic: string, config: WitanConfig, opts: DeliberationOptions, signal: AbortSignal | undefined, owned: Set<AIProvider>): Promise<DeliberationResult> {
+async function runDeliberation(topic: string, config: WitanConfig, opts: DeliberationOptions, signal: AbortSignal, owned: Set<AIProvider>): Promise<DeliberationResult> {
   const emit = opts.onEvent ?? (() => {});
 
   // ---- 0. Resume validation ----
@@ -313,15 +313,9 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
 
   // ---- 1. Preflight (fresh) or frozen-roster rebuild (resume) ----
   let roster: Roster;
-  let frozenRoster: FrozenRoster;
+  let frozenRoster: V1FrozenRoster;
   if (resume) {
     frozenRoster = resume.frozen_roster;
-    // v1 invariant (validation already enforces it for protocol v1;
-    // the shared FrozenRoster type leaves these optional for v2):
-    // a v1 roster always carries the summarizer seat + fallback flag.
-    if (frozenRoster.summarizer === undefined || frozenRoster.summarizerFallback === undefined) {
-      throw new Error('checkpoint: v1 frozen roster is missing the summarizer seat; refusing resume');
-    }
     if (frozenRoster.participants.some((p) => p.base_url_auth_stripped)) {
       throw new ResumeRefusedError('checkpoint: frozen base_url carried embedded auth; refusing resume');
     }
@@ -651,7 +645,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         const receipt = failureReceipt(err);
         const failed = { ok: false as const, error: msg, ...(receipt ? { receipt } : {}) };
         // An abort-cancelled call is NOT a settled failure: never record it.
-        if (!signal?.aborted) recordPending(id, failed);
+        if (!signal.aborted) recordPending(id, failed);
         emit(`round ${round}: ${id} failed (${msg.slice(0, 80)})`);
         return { participant: id, ...failed };
       }
@@ -738,7 +732,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         // anything, or resume would treat a cancelled call as failed and
         // skip re-issuing it (and a boundary checkpoint would claim the
         // stage completed). Security failures likewise abort the run.
-        if (signal?.aborted) throw err;
+        if (signal.aborted) throw err;
         if (err instanceof SecurityFailure) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         const receipt = failureReceipt(err);
@@ -825,7 +819,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         };
         stages.push({ stage: 'verify', status: parsed.status === 'passed' ? 'ok' : parsed.status === 'failed' ? 'failed' : 'unknown' });
       } catch (err) {
-        if (signal?.aborted) throw err;
+        if (signal.aborted) throw err;
         if (err instanceof SecurityFailure) throw err;
         const msg = (err as Error).message?.slice(0, 200) ?? 'unknown error';
         const receipt = failureReceipt(err);
@@ -891,7 +885,7 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       });
       setPending({ phase: 'decide', result: { ok: true, output: decisionText, ...(decisionReceipt ? { receipt: decisionReceipt } : {}) } });
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal.aborted) throw err;
       if (err instanceof SecurityFailure) throw err;
       decisionError = (err as Error).message?.slice(0, 200) ?? 'unknown error';
       decisionReceipt = failureReceipt(err);

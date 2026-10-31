@@ -18,6 +18,9 @@ import type {
   CredentialRecord, CredentialRef, CredentialStorePort, CredentialTransaction, CredentialValue,
 } from './types.js';
 
+/** OAuth secret. Refresh runs only after the api-key branch has returned. */
+type OauthCredentialValue = Extract<CredentialValue, { kind: 'oauth' }>;
+
 export type AuthScheme = 'none' | 'bearer' | 'x-api-key' | 'bearer-and-x-api-key';
 
 /** Short-lived injection handle. Not serializable, never persisted. */
@@ -300,7 +303,7 @@ export class TokenManager {
     if (!this.needsRefresh(record, oauth.expiresAt)) {
       return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
     }
-    return this.refreshInTx(tx, ref, scheme);
+    return this.refreshInTx(tx, oauth, ref, scheme);
   }
 
   private async recoverInTx(
@@ -316,18 +319,14 @@ export class TokenManager {
       }
       throw new AuthError('UPSTREAM_AUTH_REJECTED', 'upstream rejected the api key');
     }
-    const value = record.value;
-    if (value === null || value.kind !== 'oauth') {
-      throw new AuthError('AUTH_CONFIG_INVALID', 'expected oauth credential');
-    }
-    const oauth = value;
+    const oauth = record.value;
     if (record.credentialVersion !== rejectedVersion && !this.needsRefresh(record, oauth.expiresAt)) {
       // A newer, still-usable credential already exists: use it without
       // spending the old refresh token. An expired newer credential falls
       // through to a normal refresh below.
       return this.deliverLease(ref, scheme, oauth.accessToken, record.credentialVersion, oauth.accountId);
     }
-    return this.refreshInTx(tx, ref, scheme);
+    return this.refreshInTx(tx, oauth, ref, scheme);
   }
 
   private needsRefresh(record: CredentialRecord, expiresAt: string | undefined): boolean {
@@ -339,12 +338,10 @@ export class TokenManager {
     return exp - this.now() <= ahead;
   }
 
-  private async refreshInTx(tx: CredentialTransaction, ref: CredentialRef, scheme: AuthScheme): Promise<AuthLease> {
+  private async refreshInTx(
+    tx: CredentialTransaction, oauth: OauthCredentialValue, ref: CredentialRef, scheme: AuthScheme,
+  ): Promise<AuthLease> {
     const record = tx.record;
-    if (record.value === null || record.value.kind !== 'oauth') {
-      throw new AuthError('AUTH_CONFIG_INVALID', 'only oauth credentials refresh');
-    }
-    const oauth = record.value;
     if (record.retryAfter !== undefined && Date.parse(record.retryAfter) > this.now()) {
       throw new AuthError('AUTH_TEMPORARY', 'refresh is in backoff');
     }

@@ -533,7 +533,7 @@ export class JobManager {
             }
             config.deliberation = {
                 ...config.deliberation,
-                max_rounds: EFFORT_ROUNDS[args.effort ?? 'standard'],
+                max_rounds: EFFORT_ROUNDS[args.effort],
             };
             const checkpointStore = this.checkpointStore;
             const result = await deliberate(topic, config, {
@@ -571,7 +571,7 @@ export class JobManager {
             if (err instanceof SecurityFailure) {
                 job.status = 'failed';
                 job.finishedAt = new Date().toISOString();
-                job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                job.error = err.message.slice(0, 500);
                 job.securityFailed = true;
                 push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
                 push(`failed: ${job.error}`);
@@ -737,8 +737,7 @@ export class JobManager {
             // terminal job with fabricated-empty pools.
             this.settlePoolKeys.set(job.id, poolLedgerKeys(cp.frozen_roster.participants
                 .map((p) => ({ id: p.id, quota_group: p.quota_group }))));
-            const checkpointStore = this.checkpointStore;
-            const onCheckpoint = checkpointStore ? (cp) => this.recordCheckpoint(job, cp) : undefined;
+            const onCheckpoint = (cp) => this.recordCheckpoint(job, cp);
             // Item 4 slice 3: hoisted holder (same discipline as run()): the
             // resumed run's in-flight pending is pausable the same way.
             const pendingHolder = { current: undefined };
@@ -833,7 +832,7 @@ export class JobManager {
             if (err instanceof SecurityFailure) {
                 job.status = 'failed';
                 job.finishedAt = new Date().toISOString();
-                job.error = err.message?.slice(0, 500) ?? 'unknown error';
+                job.error = err.message.slice(0, 500);
                 job.securityFailed = true;
                 push(`security failure: ${job.error} (run permanently unresumable; checkpoint voided)`);
                 push(`failed: ${job.error}`);
