@@ -7,7 +7,7 @@
 | 分类 | 文档 |
 | --- | --- |
 | 架构 | [系统边界与数据流](architecture/overview.md)、[组件与实现入口](architecture/components.md) |
-| 协议 | [Protocol v1](protocols/deliberation-v1.md)、[Protocol v2](protocols/consensus-v2.md)、[统一 API 接入](protocols/unified-api-access.md)（draft；锁定条件见该文生产就绪验收） |
+| 协议 | [Protocol v1](protocols/deliberation-v1.md)、[Protocol v2](protocols/consensus-v2.md)、[群聊草案 v3](protocols/group-chat-v3.md)（draft；Ricardo 锁定前无实现）、[统一 API 接入](protocols/unified-api-access.md)（draft；锁定条件见该文生产就绪验收） |
 | 使用指南 | [快速开始](guides/quickstart.md)、[配置与配额](guides/configuration.md)、[Provider 支持](guides/providers.md)、[MCP 集成](guides/mcp-integration.md)、[交接与人工委派](guides/handoff-and-hil.md)、[信息缺口与补料闭环](guides/information-gaps.md) |
 | Host 集成材料 | [手动 /deliberate 命令](../commands/deliberate.md) |
 | 开发 | [贡献规范](../CONTRIBUTING.md)、[评审流程](development/review-process.md)、[测试与证据](development/testing.md)、[发布流程](development/release-process.md)、[独立功能问题](development/known-issues.md) |
@@ -19,7 +19,7 @@
 ## 四种版本
 
 - **产品版本**：以 package.json 为单一来源，CLI/MCP 从它读取；发布记录（日期、Tag 与 GitHub Release）见 CHANGELOG。未发布 npm 包，不能据此冒称存在同名 npm 包。
-- **协议版本**：v1/v2 是两种合议行为，可在一个产品版本共存。CLI/MCP 默认 v1，Host 命令默认 v2。
+- **协议版本**：v1/v2 是两种已实现的合议行为，可在一个产品版本共存。CLI/MCP 默认 v1，Host 命令默认 v2。群聊式 v3 只有[草案](protocols/group-chat-v3.md)，不是第三种已实现协议，默认不变。
 - **Spec 修订**：由设计文档的 Git 历史追踪，不把“第三版设计稿”当作产品版本。
 - **Review 轮次**：某个 scope 的 round-01、round-02 等；设计与实现评审分别编号。
 

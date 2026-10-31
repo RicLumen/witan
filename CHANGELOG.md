@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 群聊式合议协议草案 `docs/protocols/group-chat-v3.md`（Protocol v3）。与已实现的 v1、v2 共存，用户自选；本文不实现运行时，也不改默认协议。索引见 `docs/README.md`。
+
 ### Fixed
 
 - Phase 4 批评（初审、修正复核、Phase 6 修订复核共用）把台账里已有、但不是 blocker 的风险 ID 写进 `blocking_unresolved` 时，不再整份作废。该 ID 被去掉并记入审计（`blocking_unresolved_non_blocker_dropped`）；审查的 verdict 与 `new_risks` 仍有效。未知或越界 ID 仍整份作废。批评提示词写明只能填写台账中标记为 `[blocker/…]` 的 ID，并列出当前允许的 ID。

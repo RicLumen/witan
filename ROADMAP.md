@@ -28,7 +28,7 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 由用户通过 `/deliberate` 等显式命令召集；Witan 不静默自动开会。用户在 Host 中交互，Host 提供简报、接收结果并决定执行，Witan 的模型只审议。角色和端点配置保持模型无关，但运行时支持以现有实现为准。
 
-**协议形态：v1/v2 共存，用户通过模式切换自选。** v1 为轻量模式（辩论+拍板，不投票）；v2 为完整共识协议（投票选举+全体确认）。是否需要投票选举由用户在发起时选择，不替用户决定。
+**协议形态：v1/v2 共存，用户通过模式切换自选。** v1 为轻量模式（辩论+拍板，不投票）；v2 为完整共识协议（投票选举+全体确认）。是否需要投票选举由用户在发起时选择，不替用户决定。群聊式第三协议只有草案，见尚未实现第 9 项；锁定前可运行的仍是 v1/v2。
 
 原生 API/CLI 适配器与本地网关预设是不同工作。当前 OpenAI-compatible 支持自定义兼容端点，不等于已经提供网关发现或订阅中转的成套集成。v2 Spec 中旧的建议制/触发清单描述与当前产品方向的差异见其头部状态说明。
 
@@ -45,6 +45,7 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 6. 网关专用适配：magpie 本地预设（S2）与 `gateway` transport / 原生认证（S3）已有代码，见下方 S0–S4。cc-switch 式聚合端点以及「生产接入已就绪」仍未锁定。统一 API spec 仍为 draft；可证伪的锁定条件见 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)。
 7. ~~模型思考强度可调：`reasoning_effort` 按 participant 预设在配置里，v1/v2 都要支持（属 provider 层配置，不改变 v1 的协议阶段与输出）。设计要点：不做归一化档位，直接透传**模型原生档位值**（如 GPT 的 xhigh）——此承诺仅限能力目录中已核实的模型/transport 组合；目录外或未核实的标为 unknown，不假装支持。witan 维护模型能力目录（含各模型原生选项，参考 cc-switch 的 model capabilities 做法；目录元数据与端点实时发现分开标注）；`witan models` 发现时带出各模型的原生选项，UI 上先选模型再选档位；换模型时校验档位有效性，无效则不发送该参数（回落 provider 默认）并报告请求值与实际生效值；命名与协议开销参数 `effort`（轮数）区分。~~ ✅ 已实现（spec PR #32；三切片 PR #33/#34/#35；随 v0.6.0 正式发布（2026-10-24）；spec 见 [reasoning-effort-runtime](docs/protocols/reasoning-effort-runtime.md)）。
 8. 实测调优：v1 轮数、讨论效果与 token 消耗的对应关系，用真实数据产出**建议**默认参数（包括思考强度默认值）；v1 现有默认值保持不变，修改默认值需另行走兼容性决策。切片 1（spec + harness + 初始任务集）与切片 2（`witan tune`）已合并（PR #47、#48；spec 仍为 draft，指南见 [empirical-tuning](docs/guides/empirical-tuning.md)）。真实模型试点的规模仍待负责人决定，默认值尚未按实测改写。
+9. 群聊式合议协议 v3（草案）：共享记录、轮流发言、收敛后把方案包交给 Host。规范见 [group-chat-v3](docs/protocols/group-chat-v3.md)。与 v1/v2 共存，由用户在发起时选择。Ricardo 锁定前不实现、不改 CLI/MCP/Host 的默认协议。
 
 ## 统一 API 接入（S0–S4）
 
