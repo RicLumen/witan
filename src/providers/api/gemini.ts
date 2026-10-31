@@ -45,7 +45,7 @@ export class GeminiApiProvider implements AIProvider {
     }
     this.name = opts.name;
     this.model = opts.model;
-    this.apiKey = opts.apiKey ?? '';
+    this.apiKey = opts.apiKey;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
   }
 

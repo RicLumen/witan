@@ -29,7 +29,7 @@ export class GeminiApiProvider {
         }
         this.name = opts.name;
         this.model = opts.model;
-        this.apiKey = opts.apiKey ?? '';
+        this.apiKey = opts.apiKey;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     }
     getClient() {

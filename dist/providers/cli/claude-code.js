@@ -96,16 +96,21 @@ export class ClaudeCodeProvider extends CliProviderBase {
      * catch old-evidence replay).
      */
     boundBinary = undefined;
-    restrictedReadBinding() {
+    /**
+     * Memoize the admitted binary. undefined = restricted-read is not
+     * configured (the field stays unset so a later config can still bind).
+     * null = configured, but the binary cannot be resolved or read.
+     */
+    ensureBoundBinary() {
         if (this.boundBinary !== undefined)
-            return this.boundBinary?.binding;
+            return this.boundBinary;
         const config = this.restrictedReadConfig;
         if (!config)
             return undefined;
         const binary = resolveBinaryPath(this.binary);
         if (!binary) {
             this.boundBinary = null;
-            return undefined;
+            return null;
         }
         let stat;
         try {
@@ -113,12 +118,12 @@ export class ClaudeCodeProvider extends CliProviderBase {
         }
         catch {
             this.boundBinary = null;
-            return undefined;
+            return null;
         }
         const binaryHash = hashBinaryFile(binary);
         if (!binaryHash) {
             this.boundBinary = null;
-            return undefined;
+            return null;
         }
         const binding = {
             implementation: `claude-code:${binary}`,
@@ -134,8 +139,12 @@ export class ClaudeCodeProvider extends CliProviderBase {
                 binaryStat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode },
             }),
         };
-        this.boundBinary = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
-        return binding;
+        const admitted = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
+        this.boundBinary = admitted;
+        return admitted;
+    }
+    restrictedReadBinding() {
+        return this.ensureBoundBinary()?.binding;
     }
     buildArgs() {
         const args = ['--print', '--bare', '--tools', '', '--disallowedTools', 'mcp__*',
@@ -189,11 +198,10 @@ export class ClaudeCodeProvider extends CliProviderBase {
         // tuple); a live path or stat difference refuses the launch rather
         // than running a replaced binary under old evidence. A first-use
         // provider (no prior admission) memoizes here and trivially passes.
-        const bound = this.restrictedReadBinding();
-        const admitted = this.boundBinary;
-        if (!bound || !admitted)
+        const admitted = this.ensureBoundBinary();
+        if (!admitted)
             throw new SecurityFailure(`restricted-read: cannot establish binary binding for ${this.binary}`);
-        if (`claude-code:${binaryPath}` !== bound.implementation) {
+        if (`claude-code:${binaryPath}` !== admitted.binding.implementation) {
             throw new SecurityFailure('restricted-read binary drifted since admission (resolved path changed); refusing launch');
         }
         let liveStat;

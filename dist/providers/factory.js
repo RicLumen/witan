@@ -282,7 +282,7 @@ export async function resolveParticipants(ids, participants, create = createProv
                 const verdict = isAdmissibleProvider(provider, options.evidenceByParticipant?.[id]);
                 status = verdict.verified
                     ? await provider.checkAvailability({ signal })
-                    : { available: false, reason: verdict.reason ?? 'evidence', detail: verdict.detail };
+                    : { available: false, reason: verdict.reason, detail: verdict.detail };
             }
             else {
                 status = await provider.checkAvailability({ signal });

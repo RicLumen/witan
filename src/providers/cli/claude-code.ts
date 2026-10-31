@@ -72,6 +72,11 @@ export interface ClaudeCodeRestrictedReadConfig {
   keepDirs?: string[];
 }
 
+type BoundBinary = {
+  binding: { implementation: string; configHash: string };
+  stat: { dev: number; ino: number; size: number; mtimeMs: number; mode: number };
+};
+
 export class ClaudeCodeProvider extends CliProviderBase {
   readonly transport = 'claude-code';
   private readonly restrictedReadConfig?: ClaudeCodeRestrictedReadConfig;
@@ -113,27 +118,33 @@ export class ClaudeCodeProvider extends CliProviderBase {
    * by the per-call check (the next admission's content hash would still
    * catch old-evidence replay).
    */
-  private boundBinary: { binding: { implementation: string; configHash: string }; stat: { dev: number; ino: number; size: number; mtimeMs: number; mode: number } } | null | undefined = undefined;
-  restrictedReadBinding(): { implementation: string; configHash: string } | undefined {
-    if (this.boundBinary !== undefined) return this.boundBinary?.binding;
+  private boundBinary: BoundBinary | null | undefined = undefined;
+
+  /**
+   * Memoize the admitted binary. undefined = restricted-read is not
+   * configured (the field stays unset so a later config can still bind).
+   * null = configured, but the binary cannot be resolved or read.
+   */
+  private ensureBoundBinary(): BoundBinary | null | undefined {
+    if (this.boundBinary !== undefined) return this.boundBinary;
     const config = this.restrictedReadConfig;
     if (!config) return undefined;
     const binary = resolveBinaryPath(this.binary);
     if (!binary) {
       this.boundBinary = null;
-      return undefined;
+      return null;
     }
     let stat;
     try {
       stat = statSync(binary);
     } catch {
       this.boundBinary = null;
-      return undefined;
+      return null;
     }
     const binaryHash = hashBinaryFile(binary);
     if (!binaryHash) {
       this.boundBinary = null;
-      return undefined;
+      return null;
     }
     const binding = {
       implementation: `claude-code:${binary}`,
@@ -149,8 +160,13 @@ export class ClaudeCodeProvider extends CliProviderBase {
         binaryStat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode },
       }),
     };
-    this.boundBinary = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
-    return binding;
+    const admitted: BoundBinary = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
+    this.boundBinary = admitted;
+    return admitted;
+  }
+
+  restrictedReadBinding(): { implementation: string; configHash: string } | undefined {
+    return this.ensureBoundBinary()?.binding;
   }
 
   protected buildArgs(): string[] {
@@ -204,10 +220,9 @@ export class ClaudeCodeProvider extends CliProviderBase {
     // tuple); a live path or stat difference refuses the launch rather
     // than running a replaced binary under old evidence. A first-use
     // provider (no prior admission) memoizes here and trivially passes.
-    const bound = this.restrictedReadBinding();
-    const admitted = this.boundBinary;
-    if (!bound || !admitted) throw new SecurityFailure(`restricted-read: cannot establish binary binding for ${this.binary}`);
-    if (`claude-code:${binaryPath}` !== bound.implementation) {
+    const admitted = this.ensureBoundBinary();
+    if (!admitted) throw new SecurityFailure(`restricted-read: cannot establish binary binding for ${this.binary}`);
+    if (`claude-code:${binaryPath}` !== admitted.binding.implementation) {
       throw new SecurityFailure('restricted-read binary drifted since admission (resolved path changed); refusing launch');
     }
     let liveStat;

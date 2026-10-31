@@ -895,11 +895,8 @@ export async function deliberateV2(topic, config, opts = {}) {
             if (currentSignal()?.aborted)
                 throw abortError(currentSignal());
             // Record settled outcomes only: an abort-cancelled call is NOT a
-            // settled failure — it must be re-issued on resume. (Unreachable
-            // after the throw above, kept as defense in depth.)
-            if (!currentSignal()?.aborted) {
-                recordPending(what, text !== null ? { ok: true, text } : { ok: false, error: 'provider call failed' });
-            }
+            // settled failure — it must be re-issued on resume.
+            recordPending(what, text !== null ? { ok: true, text } : { ok: false, error: 'provider call failed' });
             return text;
         };
         // ---- Cross-phase products (restored or built by their phase) ----
@@ -2027,7 +2024,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                                 if (rec?.severity === 'blocker')
                                     blocking.add(id);
                             }
-                            const claimed = new Set((review.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
+                            const claimed = new Set(review.blocking_unresolved ?? []);
                             for (const r of dirRisks(d).filter((x) => x.severity === 'blocker' && x.status === 'open')) {
                                 if (claimed.has(r.source_risk_id)) {
                                     blocking.add(r.source_risk_id); // 批评者明确未解决 → 保持 open
@@ -2068,7 +2065,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             let re = null;
                             let reCritic = null;
                             // R-13：复核同样首选走 fixReview4 类，候补走 substitute 类；有界
-                            const reAttempts = (criticOrder.length > 0 ? criticOrder : []).slice(0, MAX_CRITIC_ATTEMPTS);
+                            const reAttempts = criticOrder.slice(0, MAX_CRITIC_ATTEMPTS);
                             let reAttempt = 0;
                             for (const cid of reAttempts) {
                                 const cp = providerOf(cid);
@@ -2097,7 +2094,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                             const reNewBlockers = registerNewRisks(re.new_risks, risks, d.direction_id, reCritic, `phase4:${d.direction_id}:fixReview`, ctx)
                                 .filter((id) => risks.find((r) => r.source_risk_id === id)?.severity === 'blocker');
                             const still = new Set();
-                            const reClaimed = new Set((re.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
+                            const reClaimed = new Set(re.blocking_unresolved ?? []);
                             // 换稿后先前 mitigated 的项可能重新 open；修正新增的风险也须纳入。
                             for (const id of dirRisks(d).filter((r) => r.severity === 'blocker' && r.status === 'open').map((r) => r.source_risk_id)) {
                                 const rec = risks.find((r) => r.source_risk_id === id);
@@ -2543,7 +2540,7 @@ export async function deliberateV2(topic, config, opts = {}) {
                     recordRiskReview('phase6:review', criticId, revisedActions, revisionScope, ctx);
                     const critRawV = critValid;
                     registerNewRisks(critRawV.new_risks, risks, `revision-r${confirmRound}`, criticId, 'phase6:review', ctx);
-                    const stillUnresolved = new Set((critRawV.blocking_unresolved ?? []).filter((x) => typeof x === 'string'));
+                    const stillUnresolved = new Set(critRawV.blocking_unresolved ?? []);
                     finalPkg.actions = revisedActions;
                     for (const br of revisionScope.filter((r) => r.severity === 'blocker' && r.status === 'open')) {
                         if (stillUnresolved.has(br.source_risk_id))

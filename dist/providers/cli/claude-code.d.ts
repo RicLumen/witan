@@ -55,6 +55,12 @@ export declare class ClaudeCodeProvider extends CliProviderBase {
      * catch old-evidence replay).
      */
     private boundBinary;
+    /**
+     * Memoize the admitted binary. undefined = restricted-read is not
+     * configured (the field stays unset so a later config can still bind).
+     * null = configured, but the binary cannot be resolved or read.
+     */
+    private ensureBoundBinary;
     restrictedReadBinding(): {
         implementation: string;
         configHash: string;
