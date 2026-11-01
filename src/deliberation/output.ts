@@ -10,6 +10,7 @@
  */
 
 import type { ProviderReceipt } from '../providers/types.js';
+import { poolStateDisplayLabel } from '../config/pool-state.js';
 import type { PoolObservation, QuotaObservationSource } from '../config/types.js';
 
 export type StageState = 'ok' | 'partial' | 'skipped' | 'failed' | 'unknown';
@@ -341,16 +342,17 @@ export function poolSourceLabel(source: QuotaObservationSource | undefined): str
  * One-line human rendering of a pool observation, or null when there is no
  * observation at all. Unknown remaining renders as 剩余未知, never zero and
  * never unlimited; a present remaining always carries its source and time
- * (unknown parts rendered as such, never omitted silently). A verified
- * pool_state renders as config-declared only (attribution unverified —
- * S4 has no evidence binding); max_concurrency renders as declared, not
- * enforced.
+ * (unknown parts rendered as such, never omitted silently). Pool state
+ * labels are only the loadable ones (`declared` / `unknown`). A legacy
+ * `verified` string is not rendered as 「已证实」 (UAA-L07 / UAA-L08).
+ * max_concurrency renders as declared, not enforced.
  */
 export function formatPoolObservation(label: string, obs?: PoolObservation): string | null {
   if (!obs) return null;
   const parts: string[] = [];
   if (obs.billing_type !== undefined) parts.push(obs.billing_type === 'subscription' ? '订阅' : '按量');
-  if (obs.pool_state !== undefined) parts.push(obs.pool_state === 'verified' ? '池已证实（配置声明，归属未核验）' : obs.pool_state === 'declared' ? '池已声明' : '池未知');
+  const poolLabel = poolStateDisplayLabel(obs.pool_state as string | undefined);
+  if (poolLabel !== undefined) parts.push(poolLabel);
   if (obs.window !== undefined) parts.push(`窗口 ${obs.window}`);
   if (obs.reset_at !== undefined) parts.push(`重置 ${obs.reset_at}`);
   if (obs.remaining !== undefined) {

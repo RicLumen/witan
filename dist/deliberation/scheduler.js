@@ -2,6 +2,7 @@
 import { abortable, currentSignal, delay, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { retryAfterMs, withRetry } from '../utils/retry.js';
 import { SCHEMA_VERSION } from '../persistence/stores.js';
+import { coercePoolObservation, poolStateRejection } from '../config/pool-state.js';
 export class QuotaExceededError extends Error {
     constructor(message) {
         super(message);
@@ -44,7 +45,7 @@ export class QuotaLedger {
                 for (const [key, limit] of Object.entries(snap.limits))
                     this.limits.set(key, { ...limit });
                 for (const [key, pool] of Object.entries(snap.pools ?? {}))
-                    this.pools.set(key, { ...pool });
+                    this.pools.set(key, coercePoolObservation(pool));
                 for (const [key, at] of Object.entries(snap.last_call_at))
                     this.lastCallAt.set(key, at);
                 for (const [key, at] of Object.entries(snap.cooldown_until))
@@ -118,8 +119,11 @@ export class QuotaLedger {
             if (quota.billing_type !== undefined && quota.billing_type !== 'api' && quota.billing_type !== 'subscription') {
                 throw new Error(`quota.billing_type must be 'api' or 'subscription', got ${String(quota.billing_type)}`);
             }
-            if (quota.pool_state !== undefined && quota.pool_state !== 'declared' && quota.pool_state !== 'verified' && quota.pool_state !== 'unknown') {
-                throw new Error(`quota.pool_state must be 'declared', 'verified' or 'unknown', got ${String(quota.pool_state)}`);
+            // Same rule as the loader (UAA-L08). acquire is the production
+            // write into the ledger that MCP later projects, so a bypassed
+            // config must not lodge `verified` here either.
+            if (quota.pool_state !== undefined && quota.pool_state !== 'declared' && quota.pool_state !== 'unknown') {
+                throw new Error(poolStateRejection(quota.pool_state));
             }
             for (const k of ['window', 'remaining_unit']) {
                 if (quota[k] !== undefined && (typeof quota[k] !== 'string' || !quota[k].trim())) {
@@ -152,7 +156,7 @@ export class QuotaLedger {
         const limitsTightened = merged.rpm !== known?.rpm || merged.rpd !== known?.rpd;
         // Subscription-pool state (S4): descriptive fields track the latest
         // config declaration — a present field overwrites the stored value, so
-        // a new config's reset/verified supersedes a stale persisted fact
+        // a new config's reset or pool_state supersedes a stale persisted fact
         // (round-1 P1-1). Absent fields never clobber: a quota-less alias must
         // not erase another participant's declaration. Within one config the
         // loader requires same-group participants to agree, so in-run

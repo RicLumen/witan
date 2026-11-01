@@ -81,7 +81,7 @@ participants:
 
 `quota.rpm/rpd` 是正数配额提示；相同账户别名应设置相同 `quota_group`，已知多个限额按较严格值合并。
 
-`quota` 还可声明订阅池语义（S4）：`billing_type`（`api` 按量 / `subscription` 订阅权益）、`pool_state`（`declared` 已声明 / `verified` 配置声明、归属未核验 / `unknown` 未知）、`window`（窗口标签，如 `weekly`）、`reset_at`（下次重置，ISO 8601）、`remaining`（观测到的剩余额度，0 有意义、缺失为未知）、`remaining_unit` / `remaining_source`（`manual` 手动登记 / `gateway` 网关报告 / `upstream` 上游报告 / `unknown` 未知）/ `remaining_observed_at`（观测时间）、`max_concurrency`（并发上限，仅声明、不强制）。相同 `quota_group` 的参与者共享一个池，池描述字段必须一致；观测到的剩余额度只带来源与时间展示，未知不写成 0、也不视作无限；预算（T_upper）仍是运行约束，不等于订阅余额。其中 `pool_state: verified` 目前仅表示配置声明，归属未核验（尚无证据绑定）。机器可读字段仍是 `verified`，这是统一 API 锁定清单里的未满足项，见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08。池记录只向前迁移：旧文件可被新程序读取，但旧程序重写 quota 文件会丢失 pools，升级后不要降级使用。池展示是当前声明与历史保留值的合并：某字段若当前配置未声明，显示的是上次运行保留的值，可能早于当前配置，阅读时以当前配置的声明为准。
+`quota` 还可声明订阅池语义（S4）：`billing_type`（`api` 按量 / `subscription` 订阅权益）、`pool_state`（`declared` 已声明 / `unknown` 未知；`verified` 会被加载器拒绝）、`window`（窗口标签，如 `weekly`）、`reset_at`（下次重置，ISO 8601）、`remaining`（观测到的剩余额度，0 有意义、缺失为未知）、`remaining_unit` / `remaining_source`（`manual` 手动登记 / `gateway` 网关报告 / `upstream` 上游报告 / `unknown` 未知）/ `remaining_observed_at`（观测时间）、`max_concurrency`（并发上限，仅声明、不强制）。相同 `quota_group` 的参与者共享一个池，池描述字段必须一致；观测到的剩余额度只带来源与时间展示，未知不写成 0、也不视作无限；预算（T_upper）仍是运行约束，不等于订阅余额。`pool_state: verified` 不能写入配置：证据绑定（来源、连接与路由版本、单次还是固定路由、撤销规则）还没落地，加载器会拒绝它，并在错误里指向 UAA-L08。已经落在 quota.json、断点或 jobs.json 里的 `verified` 读回来是 `declared`，不是归属已核验。见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。池记录只向前迁移：旧文件可被新程序读取，但旧程序重写 quota 文件会丢失 pools，升级后不要降级使用。池展示是当前声明与历史保留值的合并：某字段若当前配置未声明，显示的是上次运行保留的值，可能早于当前配置，阅读时以当前配置的声明为准。
 
 | 入口 | 当前调度路径 |
 | --- | --- |

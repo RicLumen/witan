@@ -40,8 +40,15 @@ describe('S4 subscription quota config', () => {
     expect(() => validateConfig(base({ a: mock(quota) }) as unknown as WitanConfig)).toThrow(pattern);
   });
 
+  it('rejects pool_state verified until evidence binding lands (UAA-L08)', () => {
+    expect(() => validateConfig(base({ a: mock({ pool_state: 'verified' }) }))).toThrow(/UAA-L08/);
+    expect(() => validateConfig(base({ a: mock({ pool_state: 'verified' }) }))).toThrow(/evidence binding/);
+    expect(() => validateConfig(base({ a: mock({ pool_state: 'declared' }) }))).not.toThrow();
+    expect(() => validateConfig(base({ a: mock({ pool_state: 'unknown' }) }))).not.toThrow();
+  });
+
   it('accepts same-group participants that agree on pool fields', () => {
-    const quota = { billing_type: 'subscription', pool_state: 'verified', window: 'weekly', reset_at: '2026-11-02T00:00:00.000Z', max_concurrency: 5 };
+    const quota = { billing_type: 'subscription', pool_state: 'declared', window: 'weekly', reset_at: '2026-11-02T00:00:00.000Z', max_concurrency: 5 };
     expect(() => validateConfig(base({
       a: { transport: 'mock', quota_group: 'g', quota: { ...quota, remaining: 10 } },
       b: { transport: 'mock', quota_group: 'g', quota: { ...quota, remaining: 9 } },
@@ -50,7 +57,7 @@ describe('S4 subscription quota config', () => {
 
   it.each(['billing_type', 'pool_state', 'window', 'reset_at', 'max_concurrency'])(
     'rejects same-group participants that disagree on quota.%s', (field) => {
-      const quota = { billing_type: 'subscription', pool_state: 'verified', window: 'weekly', reset_at: '2026-11-02T00:00:00.000Z', max_concurrency: 5 };
+      const quota = { billing_type: 'subscription', pool_state: 'declared', window: 'weekly', reset_at: '2026-11-02T00:00:00.000Z', max_concurrency: 5 };
       expect(() => validateConfig(base({
         a: { transport: 'mock', quota_group: 'g', quota },
         b: { transport: 'mock', quota_group: 'g', quota: { ...quota, [field]: field === 'max_concurrency' ? 6 : 'other' } },
@@ -79,7 +86,7 @@ describe('S4 subscription quota config', () => {
     expect(() => validateConfig(base({
       a: { transport: 'mock', quota_group: 'g', quota: { billing_type: 'api' } },
       b: { transport: 'mock', quota_group: 'g', quota: { pool_state: 'declared' } },
-      c: { transport: 'mock', quota_group: 'g', quota: { pool_state: 'verified' } },
+      c: { transport: 'mock', quota_group: 'g', quota: { pool_state: 'unknown' } },
     }))).toThrow(/quota\.pool_state/);
     expect(() => validateConfig(base({
       a: { transport: 'mock', quota_group: 'g', quota: { billing_type: 'api' } },

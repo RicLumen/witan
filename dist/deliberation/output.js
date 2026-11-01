@@ -8,6 +8,7 @@
  * - `result.actionItems` is ONLY the decider's approved list. Never the draft.
  * - Parse failures are explicit states, never silent defaults.
  */
+import { poolStateDisplayLabel } from '../config/pool-state.js';
 export function receiptUsageLabel(receipt) {
     if (receipt.usage.basis === 'reported') {
         if (receipt.source === 'gateway')
@@ -156,10 +157,10 @@ export function poolSourceLabel(source) {
  * One-line human rendering of a pool observation, or null when there is no
  * observation at all. Unknown remaining renders as 剩余未知, never zero and
  * never unlimited; a present remaining always carries its source and time
- * (unknown parts rendered as such, never omitted silently). A verified
- * pool_state renders as config-declared only (attribution unverified —
- * S4 has no evidence binding); max_concurrency renders as declared, not
- * enforced.
+ * (unknown parts rendered as such, never omitted silently). Pool state
+ * labels are only the loadable ones (`declared` / `unknown`). A legacy
+ * `verified` string is not rendered as 「已证实」 (UAA-L07 / UAA-L08).
+ * max_concurrency renders as declared, not enforced.
  */
 export function formatPoolObservation(label, obs) {
     if (!obs)
@@ -167,8 +168,9 @@ export function formatPoolObservation(label, obs) {
     const parts = [];
     if (obs.billing_type !== undefined)
         parts.push(obs.billing_type === 'subscription' ? '订阅' : '按量');
-    if (obs.pool_state !== undefined)
-        parts.push(obs.pool_state === 'verified' ? '池已证实（配置声明，归属未核验）' : obs.pool_state === 'declared' ? '池已声明' : '池未知');
+    const poolLabel = poolStateDisplayLabel(obs.pool_state);
+    if (poolLabel !== undefined)
+        parts.push(poolLabel);
     if (obs.window !== undefined)
         parts.push(`窗口 ${obs.window}`);
     if (obs.reset_at !== undefined)

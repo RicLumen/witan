@@ -1,3 +1,4 @@
+import { coerceStoredPoolState } from '../config/pool-state.js';
 import { checkFrozenBinding } from '../connections/admission.js';
 import { manifestIdForEntries } from '../admission/manifest.js';
 // Runtime imports from host.js are cycle-free (host imports only
@@ -396,12 +397,17 @@ function validateFrozenRoster(v, protocol) {
         if (!isObj(p) || p.quota === undefined)
             continue;
         const q = p.quota;
+        // UAA-L08: a checkpoint frozen while `verified` was still accepted is
+        // readable. That token was never evidence, so resume sees `declared`
+        // and does not keep the word.
+        if (q.pool_state === 'verified')
+            q.pool_state = coerceStoredPoolState(q.pool_state);
         const allowed = ['rpm', 'rpd', 'billing_type', 'pool_state', 'window', 'reset_at', 'remaining', 'remaining_unit', 'remaining_source', 'remaining_observed_at', 'max_concurrency'];
         if (!isObj(p.quota) || Object.keys(q).some((k) => !allowed.includes(k)) ||
             (q.rpm !== undefined && typeof q.rpm !== 'number') ||
             (q.rpd !== undefined && typeof q.rpd !== 'number') ||
             (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') ||
-            (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') ||
+            (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'unknown') ||
             (q.window !== undefined && (typeof q.window !== 'string' || !q.window.trim())) ||
             (q.reset_at !== undefined && (typeof q.reset_at !== 'string' || Number.isNaN(Date.parse(q.reset_at)))) ||
             (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || q.remaining < 0)) ||

@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import { poolStateRejection } from './pool-state.js';
 import { DEFAULT_CONFIG, DEFAULT_MAX_ROUNDS, type ParticipantConfig, type WitanConfig } from './types.js';
 import { validateConsensusV2Config } from '../consensus/types.js';
 import { resolveReasoningEffort } from '../models/catalog.js';
@@ -193,8 +194,12 @@ export function validateConfig(config: WitanConfig): void {
       if (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') {
         throw new Error(`Participant "${id}": quota.billing_type must be 'api' or 'subscription', got ${String(q.billing_type)}`);
       }
-      if (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') {
-        throw new Error(`Participant "${id}": quota.pool_state must be 'declared', 'verified' or 'unknown', got ${String(q.pool_state)}`);
+      // UAA-L08: `verified` is not a loadable state until evidence binding
+      // (source, connection and route version, one-shot vs sticky route,
+      // revoke rules) exists. Reject it by name so a config cannot be
+      // read as attribution already checked.
+      if (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'unknown') {
+        throw new Error(`Participant "${id}": ${poolStateRejection(q.pool_state)}`);
       }
       for (const k of ['window', 'remaining_unit'] as const) {
         if (q[k] !== undefined && (typeof q[k] !== 'string' || !(q[k] as string).trim())) {
