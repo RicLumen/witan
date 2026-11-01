@@ -27,7 +27,7 @@ v1 在可用性预检之前做受限读准入：`toolPolicy: disabled` 按构造
 
 `openai-compatible` 的兼容性是协议前提，不是对任意厂商 endpoint 的承诺。用户负责选择实际可达、授权且协议相符的端点和模型。
 
-上表的 `gateway` 与 magpie 预设描述的是当前代码，不是生产锁定。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。`pool_state: verified` 在机器字段里仍是配置声明，人类展示会加上「归属未核验」。
+上表的 `gateway` 与 magpie 预设描述的是当前代码，不是生产锁定。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。`pool_state` 只接受 `declared` 与 `unknown`。`verified` 在加载时拒绝，人类展示也不会把它说成已证实。
 
 ## 预检实际证明什么
 

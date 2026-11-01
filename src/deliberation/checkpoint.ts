@@ -14,6 +14,7 @@
  *    A cancelled call is never recorded (cancelled != failed).
  */
 import type { AuthDeclaration, ConnectionConfig, ParticipantConfig, SubscriptionQuota } from '../config/types.js';
+import { coerceStoredPoolState } from '../config/pool-state.js';
 import { checkFrozenBinding, type FrozenConnectionBinding } from '../connections/admission.js';
 import type { ResolvedConnection } from '../connections/auth-resolver.js';
 import type { AuthScheme } from '../auth/token-manager.js';
@@ -716,12 +717,16 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): V1FrozenRoster
   for (const p of v.participants as unknown[]) {
     if (!isObj(p) || p.quota === undefined) continue;
     const q = p.quota as Record<string, unknown>;
+    // UAA-L08: a checkpoint frozen while `verified` was still accepted is
+    // readable. That token was never evidence, so resume sees `declared`
+    // and does not keep the word.
+    if (q.pool_state === 'verified') q.pool_state = coerceStoredPoolState(q.pool_state);
     const allowed = ['rpm', 'rpd', 'billing_type', 'pool_state', 'window', 'reset_at', 'remaining', 'remaining_unit', 'remaining_source', 'remaining_observed_at', 'max_concurrency'];
     if (!isObj(p.quota) || Object.keys(q).some((k) => !allowed.includes(k)) ||
         (q.rpm !== undefined && typeof q.rpm !== 'number') ||
         (q.rpd !== undefined && typeof q.rpd !== 'number') ||
         (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') ||
-        (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'verified' && q.pool_state !== 'unknown') ||
+        (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'unknown') ||
         (q.window !== undefined && (typeof q.window !== 'string' || !q.window.trim())) ||
         (q.reset_at !== undefined && (typeof q.reset_at !== 'string' || Number.isNaN(Date.parse(q.reset_at)))) ||
         (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || (q.remaining as number) < 0)) ||

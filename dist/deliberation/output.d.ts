@@ -222,10 +222,10 @@ export declare function poolSourceLabel(source: QuotaObservationSource | undefin
  * One-line human rendering of a pool observation, or null when there is no
  * observation at all. Unknown remaining renders as 剩余未知, never zero and
  * never unlimited; a present remaining always carries its source and time
- * (unknown parts rendered as such, never omitted silently). A verified
- * pool_state renders as config-declared only (attribution unverified —
- * S4 has no evidence binding); max_concurrency renders as declared, not
- * enforced.
+ * (unknown parts rendered as such, never omitted silently). Pool state
+ * labels are only the loadable ones (`declared` / `unknown`). A legacy
+ * `verified` string is not rendered as 「已证实」 (UAA-L07 / UAA-L08).
+ * max_concurrency renders as declared, not enforced.
  */
 export declare function formatPoolObservation(label: string, obs?: PoolObservation): string | null;
 /**

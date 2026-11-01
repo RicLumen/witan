@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { validateConfig } from '../config/loader.js';
 import type { WitanConfig } from '../config/types.js';
 import type { Checkpoint } from '../deliberation/checkpoint.js';
 import { deliberate } from '../deliberation/protocol.js';
@@ -157,6 +158,60 @@ it('captures group + participant pools at settlement and projects them', async (
   expect(job.quota_pools).toEqual({ 'group:account': poolA, 'participant:c': poolC });
   expect(jobToResult(job).quota_pools).toEqual({ 'group:account': poolA, 'participant:c': poolC });
   await manager.shutdown();
+});
+
+it('does not project pool_state verified (UAA-L08)', async () => {
+  const rejected = config();
+  rejected.participants.a.quota = { ...poolA, pool_state: 'verified' as never };
+  rejected.participants.b.quota = { ...poolA, pool_state: 'verified' as never };
+  expect(() => validateConfig(rejected)).toThrow(/UAA-L08/);
+
+  const manager = new JobManager(() => rejected);
+  const failed = manager.start({ question: 'q', effort: 'quick' });
+  await until(() => !['running', 'timeout'].includes(failed.status));
+  expect(failed.status).toBe('failed');
+  expect(failed.error).toMatch(/UAA-L08/);
+  expect(failed.quota_pools).toBeUndefined();
+  expect(jobToResult(failed).quota_pools).toBeNull();
+  await manager.shutdown();
+
+  const legacy: Job = {
+    id: 'witan-legacy-verified', status: 'partial', startedAt: '2026-10-28T00:00:00.000Z',
+    progress: [],
+    quota_pools: { 'group:g': { billing_type: 'subscription', pool_state: 'verified' as never, remaining: 3, window: 'weekly' } },
+  };
+  const projected = jobToResult(legacy).quota_pools as Record<string, { pool_state?: string; remaining?: number; window?: string }>;
+  expect(projected['group:g']).toEqual({ billing_type: 'subscription', pool_state: 'declared', remaining: 3, window: 'weekly' });
+  expect(JSON.stringify(projected)).not.toContain('verified');
+
+  const directory = mkdtempSync(join(tmpdir(), 'witan-quota-pools-verified-'));
+  try {
+    const path = join(directory, 'jobs.json');
+    new FileJobStore(path).save([legacy]);
+    const [restored] = new FileJobStore(path).load();
+    expect(restored.quota_pools?.['group:g']).toEqual({
+      billing_type: 'subscription', pool_state: 'declared', remaining: 3, window: 'weekly',
+    });
+    expect(JSON.stringify(jobToResult(restored).quota_pools)).not.toContain('verified');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+
+  const accepted = config();
+  accepted.participants.a.quota = { ...poolA, pool_state: 'declared' };
+  accepted.participants.b.quota = { ...poolA, pool_state: 'declared' };
+  accepted.participants.c.quota = { ...poolC, pool_state: 'unknown' };
+  expect(() => validateConfig(accepted)).not.toThrow();
+  const live = new JobManager(() => accepted);
+  const job = live.start({ question: 'q', effort: 'quick' });
+  await until(() => !['running', 'timeout'].includes(job.status));
+  expect(['completed', 'partial', 'blocked']).toContain(job.status);
+  expect(job.quota_pools).toEqual({
+    'group:account': { ...poolA, pool_state: 'declared' },
+    'participant:c': { ...poolC, pool_state: 'unknown' },
+  });
+  expect(JSON.stringify(jobToResult(job).quota_pools)).not.toContain('verified');
+  await live.shutdown();
 });
 
 it('projects null before settlement and for pre-existing records', () => {

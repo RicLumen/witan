@@ -8,11 +8,20 @@ describe('S4 pool observation display', () => {
 
   it('renders a full observation with source and time', () => {
     expect(formatPoolObservation('group:g', {
-      billing_type: 'subscription', pool_state: 'verified', window: 'weekly',
+      billing_type: 'subscription', pool_state: 'declared', window: 'weekly',
       reset_at: '2026-11-02T00:00:00.000Z', remaining: 8, remaining_unit: 'requests',
       remaining_source: 'gateway', remaining_observed_at: '2026-10-26T19:00:00.000Z',
       max_concurrency: 5,
-    })).toBe('group:g: 订阅 / 池已证实（配置声明，归属未核验） / 窗口 weekly / 重置 2026-11-02T00:00:00.000Z / 剩余 8 requests / 声明并发上限 5（未强制）（网关报告，观测于 2026-10-26T19:00:00.000Z）');
+    })).toBe('group:g: 订阅 / 池已声明 / 窗口 weekly / 重置 2026-11-02T00:00:00.000Z / 剩余 8 requests / 声明并发上限 5（未强制）（网关报告，观测于 2026-10-26T19:00:00.000Z）');
+  });
+
+  it('does not render a legacy verified token as 已证实', () => {
+    const line = formatPoolObservation('group:g', {
+      billing_type: 'subscription', pool_state: 'verified',
+    } as never);
+    expect(line).toBe('group:g: 订阅 / 池未知 / 剩余未知');
+    expect(line).not.toContain('已证实');
+    expect(line).not.toContain('归属已核验');
   });
 
   it('renders unknown remaining without a provenance claim', () => {

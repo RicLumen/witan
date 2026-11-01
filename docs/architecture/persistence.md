@@ -47,7 +47,7 @@ applies_to: release/v0.4
 | --- | --- | --- |
 | `jobs.json` | `{schema_version, jobs: [...]}`，数组序 = 插入序 | 同步原子替换（见「耐久协议」） |
 | `handoffs.jsonl` | 事件流，每行一个事件、每行以 `\n` 结尾，事件带 `v: 1` | 同步 append + fsync |
-| `quota.json` | `{schema_version, day_counts, limits, pools, last_call_at, cooldown_until}`。`pools` 是按账本键存放的订阅池观测（S4）；旧快照没有该字段时视为没有观测 | 同步原子替换 |
+| `quota.json` | `{schema_version, day_counts, limits, pools, last_call_at, cooldown_until}`。`pools` 是按账本键存放的订阅池观测（S4）；旧快照没有该字段时视为没有观测。历史上的 `pool_state: verified` 读入为 `declared`（UAA-L08，不是证据） | 同步原子替换 |
 | `lock` | `{pid, started_at}` | 排他创建，退出时删除 |
 
 ### 耐久协议（崩溃模型与写顺序）
