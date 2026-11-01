@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CliProviderBase } from './base.js';
 import { publishCallDocs } from '../../admission/publisher.js';
-import { resolveBinaryPath, RestrictedReadSetupError, runRestrictedRead } from '../../admission/wrapper.js';
+import { RESTRICTED_READ_WRAPPER_VERSION, resolveBinaryPath, RestrictedReadSetupError, runRestrictedRead } from '../../admission/wrapper.js';
 import { hashCanonicalConfig } from '../../admission/evidence.js';
 import { issueCallSnapshot } from '../../admission/manifest.js';
 import { SecurityFailure } from '../../admission/security.js';
@@ -128,15 +128,20 @@ export class ClaudeCodeProvider extends CliProviderBase {
         const binding = {
             implementation: `claude-code:${binary}`,
             configHash: hashCanonicalConfig({
-                binary,
-                args: this.buildRestrictedArgs(),
-                proxyUrl: config.proxyUrl,
-                proxyEnvVar: config.proxyEnvVar ?? 'ANTHROPIC_BASE_URL',
-                homeDir: config.homeDir ?? process.env.HOME ?? null,
-                coverDirs: config.coverDirs ?? [],
-                keepDirs: config.keepDirs ?? [],
-                binaryHash,
-                binaryStat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode },
+                recipe: {
+                    wrapper_version: RESTRICTED_READ_WRAPPER_VERSION,
+                    binary,
+                    args: this.buildRestrictedArgs(),
+                    homeDir: config.homeDir ?? process.env.HOME ?? null,
+                    coverDirs: config.coverDirs ?? [],
+                    keepDirs: config.keepDirs ?? [],
+                    binaryHash,
+                    binaryStat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode },
+                },
+                auth: {
+                    endpoint: config.proxyUrl,
+                    proxy_env_var: config.proxyEnvVar ?? 'ANTHROPIC_BASE_URL',
+                },
             }),
         };
         const admitted = { binding, stat: { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode } };
@@ -247,7 +252,7 @@ export class ClaudeCodeProvider extends CliProviderBase {
                     args: this.buildRestrictedArgs(),
                     layout: { docsDir, tempDir, homeDir, coverDirs: config.coverDirs ?? [], binaryDir: dirname(binaryPath), keepDirs: config.keepDirs ?? [] },
                     proxyUrl: config.proxyUrl,
-                    proxyEnvVar: config.proxyEnvVar,
+                    proxyEnvVar: config.proxyEnvVar ?? 'ANTHROPIC_BASE_URL',
                     prompt: this.buildPrompt(messages, systemPrompt),
                     signal: currentSignal(options?.signal),
                     manifest,

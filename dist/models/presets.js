@@ -224,6 +224,11 @@ export function planInstantiation(rawFile, presetId, asName) {
         wire_protocol: preset.connection.wire_protocol,
         route_profile: preset.connection.route_profile,
         auth_ref: id,
+        // Magpie reports windows separately. This declaration is not a
+        // verification of which account pays (UAA-L08, UAA-L11).
+        quota_pool: { pool_state: 'unknown' },
+        capability: { generation: 'chat', tools: 'none' },
+        visibility: 'gateway',
     };
     return {
         id,

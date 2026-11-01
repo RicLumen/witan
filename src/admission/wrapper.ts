@@ -228,8 +228,8 @@ export interface RestrictedReadCallOptions {
   /** CLI argv (without the binary itself). */
   args: string[];
   layout: WrapperLayout;
-  /** Env var carrying the proxy URL (default ANTHROPIC_BASE_URL for claude-code). */
-  proxyEnvVar?: string;
+  /** Env var carrying the proxy URL. The wrapper has no provider default. */
+  proxyEnvVar: string;
   /** Host-side proxy URL, e.g. http://127.0.0.1:PORT. */
   proxyUrl: string;
   /** Extra allowlisted env vars (no credentials). */
@@ -432,8 +432,18 @@ export function buildUnshareArgs(layout: WrapperLayout, binary: string, args: st
   ];
 }
 
+/** Bumped when the sandbox script or env contract changes. Part of the recipe hash, so old evidence stops matching. */
+export const RESTRICTED_READ_WRAPPER_VERSION = 1;
+
+const SANDBOX_ENV_RESERVED = ['HOME', 'PATH', 'TMPDIR', 'LANG'];
+
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
 export function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv: Record<string, string> = {}): Record<string, string> {
+  for (const key of Object.keys(extraEnv)) {
+    if (SANDBOX_ENV_RESERVED.includes(key) || key === proxyEnvVar) {
+      throw new RestrictedReadSetupError(`restricted-read extraEnv must not set ${key}`);
+    }
+  }
   return {
     PATH: '/usr/local/bin:/usr/bin:/bin',
     HOME: layout.tempDir,
@@ -460,6 +470,9 @@ function isStrictAncestor(a: string, b: string): boolean {
 }
 
 export async function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult> {
+  if (typeof options.proxyEnvVar !== 'string' || !options.proxyEnvVar.trim()) {
+    throw new RestrictedReadSetupError('restricted-read requires proxyEnvVar; the wrapper does not assume a provider default');
+  }
   const signal = currentSignal(options.signal);
   throwIfAborted(signal);
   // The tempDir may be reused across calls sharing a layout: a stale
@@ -505,7 +518,7 @@ export async function runRestrictedRead(options: RestrictedReadCallOptions): Pro
     throw new RestrictedReadSetupError(`restricted-read binaryDir ${options.layout.binaryDir} must not contain the temp dir ${options.layout.tempDir}`);
   }
   const timeoutMs = options.timeoutMs ?? 10 * 60 * 1000;
-  const proxyEnvVar = options.proxyEnvVar ?? 'ANTHROPIC_BASE_URL';
+  const proxyEnvVar = options.proxyEnvVar;
   const child = spawn(unshareBin, buildUnshareArgs(options.layout, options.binary, options.args, options.manifest), {
     cwd: options.layout.tempDir,
     detached: process.platform !== 'win32',

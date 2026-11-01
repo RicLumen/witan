@@ -1,4 +1,4 @@
-import { coerceStoredPoolState } from '../config/pool-state.js';
+import { coerceStoredPoolState, effectiveQuota } from '../config/pool-state.js';
 import { checkFrozenBinding } from '../connections/admission.js';
 import { manifestIdForEntries } from '../admission/manifest.js';
 // Runtime imports from host.js are cycle-free (host imports only
@@ -148,30 +148,31 @@ export function projectFrozenParticipant(id, cfg, connections, auth) {
     // Field-by-field: a spread would copy any extra key a caller smuggled
     // into quota (e.g. a nested credential) straight into the checkpoint.
     // The subscription fields are allowlisted the same way.
-    if (cfg.quota !== undefined) {
+    const mergedQuota = effectiveQuota(cfg, cfg.connection ? connections?.[cfg.connection] : undefined);
+    if (mergedQuota !== undefined) {
         const quota = {};
-        if (cfg.quota.rpm !== undefined)
-            quota.rpm = cfg.quota.rpm;
-        if (cfg.quota.rpd !== undefined)
-            quota.rpd = cfg.quota.rpd;
-        if (cfg.quota.billing_type !== undefined)
-            quota.billing_type = cfg.quota.billing_type;
-        if (cfg.quota.pool_state !== undefined)
-            quota.pool_state = cfg.quota.pool_state;
-        if (cfg.quota.window !== undefined)
-            quota.window = cfg.quota.window;
-        if (cfg.quota.reset_at !== undefined)
-            quota.reset_at = cfg.quota.reset_at;
-        if (cfg.quota.remaining !== undefined)
-            quota.remaining = cfg.quota.remaining;
-        if (cfg.quota.remaining_unit !== undefined)
-            quota.remaining_unit = cfg.quota.remaining_unit;
-        if (cfg.quota.remaining_source !== undefined)
-            quota.remaining_source = cfg.quota.remaining_source;
-        if (cfg.quota.remaining_observed_at !== undefined)
-            quota.remaining_observed_at = cfg.quota.remaining_observed_at;
-        if (cfg.quota.max_concurrency !== undefined)
-            quota.max_concurrency = cfg.quota.max_concurrency;
+        if (mergedQuota.rpm !== undefined)
+            quota.rpm = mergedQuota.rpm;
+        if (mergedQuota.rpd !== undefined)
+            quota.rpd = mergedQuota.rpd;
+        if (mergedQuota.billing_type !== undefined)
+            quota.billing_type = mergedQuota.billing_type;
+        if (mergedQuota.pool_state !== undefined)
+            quota.pool_state = mergedQuota.pool_state;
+        if (mergedQuota.window !== undefined)
+            quota.window = mergedQuota.window;
+        if (mergedQuota.reset_at !== undefined)
+            quota.reset_at = mergedQuota.reset_at;
+        if (mergedQuota.remaining !== undefined)
+            quota.remaining = mergedQuota.remaining;
+        if (mergedQuota.remaining_unit !== undefined)
+            quota.remaining_unit = mergedQuota.remaining_unit;
+        if (mergedQuota.remaining_source !== undefined)
+            quota.remaining_source = mergedQuota.remaining_source;
+        if (mergedQuota.remaining_observed_at !== undefined)
+            quota.remaining_observed_at = mergedQuota.remaining_observed_at;
+        if (mergedQuota.max_concurrency !== undefined)
+            quota.max_concurrency = mergedQuota.max_concurrency;
         out.quota = quota;
     }
     if (cfg.quota_group !== undefined)
@@ -180,9 +181,7 @@ export function projectFrozenParticipant(id, cfg, connections, auth) {
         out.free_tier = cfg.free_tier;
     // Field-by-field, same rule as quota: never spread the whole object.
     if (cfg.restricted_read !== undefined) {
-        const rr = { proxy_url: cfg.restricted_read.proxy_url };
-        if (cfg.restricted_read.proxy_env_var !== undefined)
-            rr.proxy_env_var = cfg.restricted_read.proxy_env_var;
+        const rr = {};
         if (cfg.restricted_read.home_dir !== undefined)
             rr.home_dir = cfg.restricted_read.home_dir;
         if (cfg.restricted_read.cover_dirs !== undefined)
@@ -448,12 +447,13 @@ function validateFrozenRoster(v, protocol) {
         if (!isObj(p) || p.restricted_read === undefined)
             continue;
         const rr = p.restricted_read;
-        if (!isObj(rr) || typeof rr.proxy_url !== 'string' || !rr.proxy_url ||
+        if (!isObj(rr) ||
+            (rr.proxy_url !== undefined && (typeof rr.proxy_url !== 'string' || !rr.proxy_url)) ||
             (rr.proxy_env_var !== undefined && typeof rr.proxy_env_var !== 'string') ||
             (rr.home_dir !== undefined && typeof rr.home_dir !== 'string') ||
             (rr.cover_dirs !== undefined && (!Array.isArray(rr.cover_dirs) || rr.cover_dirs.some((d) => typeof d !== 'string'))) ||
             (rr.keep_dirs !== undefined && (!Array.isArray(rr.keep_dirs) || rr.keep_dirs.some((d) => typeof d !== 'string')))) {
-            fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
+            fail('frozen_roster.participants[].restricted_read must be sandbox directories, optionally with a legacy proxy_url string');
         }
     }
     const roster = v;

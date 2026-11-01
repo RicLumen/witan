@@ -9,8 +9,8 @@
  * stored `verified` back as `declared` (the only meaning that token
  * ever had: a config statement, not evidence).
  */
-import type { PoolObservation, QuotaPoolState } from './types.js';
-export declare function poolStateRejection(value: unknown): string;
+import type { ConnectionConfig, ParticipantConfig, PoolObservation, QuotaPoolState, SubscriptionQuota } from './types.js';
+export declare function poolStateRejection(value: unknown, field?: string): string;
 /** A pool_state token an old quota.json / checkpoint / jobs.json may contain. */
 export declare function isReadableStoredPoolState(value: unknown): boolean;
 /**
@@ -26,4 +26,18 @@ export declare function coerceQuotaPools(pools: Record<string, PoolObservation>)
  * words. Anything else, including a legacy `verified` string, is 「池未知」
  * and is never rendered as 「已证实」.
  */
+/** Pool fields a connection may declare. rpm/rpd are not among them. */
+export declare const QUOTA_POOL_FIELDS: readonly ["billing_type", "pool_state", "window", "reset_at", "remaining", "remaining_unit", "remaining_source", "remaining_observed_at", "max_concurrency"];
+/**
+ * Fields that must agree when both the participant and its connection
+ * declare them. Observations (remaining*) are excluded, same as quota_group.
+ */
+export declare const QUOTA_POOL_AGREEMENT_FIELDS: readonly ["billing_type", "pool_state", "window", "reset_at", "max_concurrency"];
+/**
+ * One quota for scheduling and freeze. rpm/rpd stay on the participant.
+ * Pool fields come from the connection when it declares them.
+ * No connection, or a connection with no quota_pool, leaves the
+ * participant quota unchanged.
+ */
+export declare function effectiveQuota(participant: ParticipantConfig | undefined, connection: ConnectionConfig | undefined): SubscriptionQuota | undefined;
 export declare function poolStateDisplayLabel(state: string | undefined): string | undefined;

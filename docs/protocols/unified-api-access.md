@@ -129,7 +129,7 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 
 ### 2. 连接配置与配方配置分离，旧配置迁移
 
-UAA-L18 的落地形状如下。加载器与调用方按此实现；锁定行在测试名写上之前仍是未满足。
+UAA-L18 的落地形状如下。锁定行的测试名指向这个形状。它不是生产批准，也不是证据绑定。
 
 连接对象（`ConnectionConfig`）携带：
 
@@ -363,17 +363,16 @@ claude-code 在连接没写 `proxy_env_var` 时仍用这个名字，因为这是
 | UAA-L15 | v2 与 v1 对回执的可见性对齐：v2 CLI 打印回执与池，且 MCP v2 外层有与账本一致的回执投影。 | `deliberateV2` 把 `meteredCall` 的 `usage` 放上结果（`src/consensus/protocol.ts` 的 `baseFields`）。CLI `runDeliberateV2`（`src/cli.ts`）用 `formatLedgerReceipt` 打印，并用与 v1 相同的 `printQuotaPools`。MCP `jobToResult` 的外层 `receipts` 是 `collectV2Receipts(v2.usage)`（`src/deliberation/output.ts`、`src/mcp/jobs.ts`）。测试：`src/consensus/v2-receipt-projection.test.ts`；`src/cli.v2-receipts.test.ts`「prints receipts and pools, and the JSON usage is the projected ledger」。 | 已满足 |
 | UAA-L16 | 至少一条真实聊天路径打到本机 magpie 或记录在案的上游，断言回执字段、失败时不把截断正文当答案、认证失败不泄漏秘密。S5 的规模、轮次、额度上限和 astra 点名必须先由 owner 写下。mock 与替身存储不能代替这一行。 | 仓库没有 magpie 进程测试。`validation/` 没有这份统一 API 试点记录。CI 的 `verify` 只跑离线测试。 | 未满足 |
 | UAA-L17 | 方向 C 映射表齐全。magpie 与原生订阅各一张，列：凭据允许用途、接口支持方式、计费归属、服务端工具与会话语义、错误处理、数据保留、官方登录与官方 API。每格只能是满足 / 不满足 / 未知。未知不得写成满足。 | 本文 §8 只说这些条件不因本 spec 自动满足。没有表。 | 未满足 |
-| UAA-L18 | 连接对象带齐 endpoint、wire、auth_ref、quota_pool、capability、visibility。`restricted_read` 里的代理字段与沙箱目录拆开，旧配置有读取测试。 | `ConnectionConfig`（`src/config/types.ts`）只有 endpoint、`wire_protocol`、`route_profile`、`auth_ref`。quota 与 `receipt_source` 在参与者上。`restricted_read` 仍同时含 `proxy_url` 与目录。 | 未满足 |
+| UAA-L18 | 连接对象带齐 endpoint、wire、auth_ref、quota_pool、capability、visibility。`restricted_read` 里的代理字段与沙箱目录拆开，旧配置有读取测试。 | `src/config/uaa-l18.test.ts`：「legacy mixed restricted_read splits proxy from sandbox dirs (UAA-L18)」把 `proxy_url` 收进连接、目录留在 `restricted_read`；「legacy participant quota still loads and is not moved onto a connection (UAA-L18)」；「legacy openai-compatible magpie config still loads under validateConfig (UAA-L18)」（预设侧同名检查见 `src/models/presets.test.ts`「legacy openai-compatible magpie config still loads」）；「a legacy connection gains capability and visibility and keeps an absent quota_pool (UAA-L18)」；「magpie preset connection carries quota_pool unknown, chat capability, and gateway visibility (UAA-L18)」。`quota_pool.pool_state: verified` 与非 chat 的 `capability.generation` 被拒绝。旧断点里带 `proxy_url` 的 `restricted_read` 仍能读：`src/deliberation/checkpoint.test.ts`「reads a legacy restricted_read that still contains proxy_url (UAA-L18)」。`pool_state` 仍只有 `declared` / `unknown`。这不是生产批准。若连接不再带这些字段，或混写的 `restricted_read` 无法加载，本行不成立。 | 已满足。不是生产批准，也不是证据绑定 |
 | UAA-L19 | 生产生成范围是 chat。responses、anthropic、gemini 生成路径不在范围内。路由表存在不等于这些协议会生成。本条是范围决定，不是四条生成路径已实现。 | owner（RicLumen）于 2026-10-31 决定非 chat 生成超出生产范围。本文「非目标」写明仅 chat。`GatewayApiProvider` 仍只发 chat；非 chat wire 仍在工厂拒绝（UAA-L01）。没有「三条路径可用」的测试，也不该有。若本行或非目标把非 chat 写回生产范围，或把「范围外」写成已实现，本行不成立。 | 范围外 |
 | UAA-L20 | 上表仍有「未满足」时，本文、ROADMAP、README 与架构组件页都写 draft，并指向本节，不另写「生产接入已就绪」。 | 本文 front matter `status: draft`。ROADMAP「统一 API 接入」节链接到本节。 | 已满足。这是过程条件；它不关闭其它行 |
 
-已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L11、UAA-L15 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L11 是连接形态汇合，不是生产批准。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
+已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L11、UAA-L15、UAA-L18 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L11 是连接形态汇合，不是生产批准。UAA-L18 是连接字段与 `restricted_read` 拆分，不是生产批准，也不是证据绑定。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
 
 后续 PR（本变更不实现）：
 
-1. UAA-L18：拆开 `restricted_read` 的代理与沙箱字段，并补齐连接上的 quota_pool、capability、visibility。
-2. UAA-L17：方向 C 映射表。未知格留空，不预填满足。
-3. UAA-L16：S5。开始前 owner 写下规模、轮次、额度上限和 astra 点名。
+1. UAA-L17：方向 C 映射表。未知格留空，不预填满足。
+2. UAA-L16：S5。开始前 owner 写下规模、轮次、额度上限和 astra 点名。
 
 CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项），不单列为本清单的失败行。用 CLI 跑 gateway 的人不能在本机续跑；续跑走 MCP `resume_deliberation`。
 
@@ -397,7 +396,7 @@ CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项）�
 
 ## 待用户定
 
-- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L16、UAA-L17、UAA-L18 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L11 已满足（连接形态，不是生产批准）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
+- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L16、UAA-L17 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L11 已满足（连接形态，不是生产批准）。UAA-L18 已满足（连接字段与 restricted_read 拆分，不是生产批准，也不是证据绑定）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
 - S5 试点规模、轮次与额度上限（astra 点名必须由用户确定）。未写下之前 UAA-L16 不能开始。
 - 准入裁决：claude-code 保持候选，还是以残留项具名的方式做有限准入
   （本 spec 建议保持候选、组合未准入）。

@@ -1,7 +1,8 @@
 /**
  * P1-2 (PR #50 round 1): resume re-verification and frozen call-docs
- * gate. The resume branch must (a) rebuild restricted_read from the
- * frozen roster (proxy URL fresh from current config) and re-verify
+ * gate. The resume branch must (a) rebuild restricted_read directories
+ * from the frozen roster (the proxy comes from the current connection)
+ * and re-verify
  * caller-supplied evidence against the rebuilt provider BEFORE any
  * scheduling, and (b) verify a re-issued call's supplier docs against
  * the frozen manifest before dispatch. All providers are stubs — no
@@ -52,7 +53,7 @@ function testConfig(): WitanConfig {
   return {
     version: 1,
     participants: {
-      a: { transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+      a: { transport: 'mock', restricted_read: { home_dir: '/tmp/home' } },
     },
     roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
     deliberation: { max_rounds: 1 },
@@ -74,7 +75,7 @@ function baseCheckpoint(overrides: Partial<Checkpoint> = {}): Checkpoint {
     frozen_roster: {
       deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false,
       verifier: 'a', degraded: [],
-      participants: [{ id: 'a', transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } }],
+      participants: [{ id: 'a', transport: 'mock', restricted_read: { home_dir: '/tmp/home' } }],
     },
     max_rounds: 1,
     roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
@@ -209,8 +210,8 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
     const config: WitanConfig = {
       version: 1,
       participants: {
-        a: { transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
-        b: { transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+        a: { transport: 'mock', restricted_read: { home_dir: '/tmp/home' } },
+        b: { transport: 'mock', restricted_read: { home_dir: '/tmp/home' } },
       },
       roles: { deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', verifier: 'a' },
       deliberation: { max_rounds: 1 },
@@ -225,8 +226,8 @@ describe('v1 resume restricted-read gates (P1-2)', () => {
           deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', summarizerFallback: false,
           verifier: 'a', degraded: [],
           participants: [
-            { id: 'a', transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
-            { id: 'b', transport: 'mock', restricted_read: { proxy_url: 'http://127.0.0.1:9' } },
+            { id: 'a', transport: 'mock', restricted_read: { home_dir: '/tmp/home' } },
+            { id: 'b', transport: 'mock', restricted_read: { home_dir: '/tmp/home' } },
           ],
         },
         roles: { deliberators: ['a', 'b'], decider: 'a', summarizer: 'a', verifier: 'a' },

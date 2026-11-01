@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { poolStateRejection } from './pool-state.js';
+import { poolStateRejection, QUOTA_POOL_AGREEMENT_FIELDS } from './pool-state.js';
 import { DEFAULT_CONFIG, DEFAULT_MAX_ROUNDS } from './types.js';
 import { validateConsensusV2Config } from '../consensus/types.js';
 import { resolveReasoningEffort } from '../models/catalog.js';
@@ -87,6 +87,203 @@ function resolveEfforts(config) {
     if (originals.size > 0)
         loadEffortRequests.set(config.participants, originals);
 }
+function validateQuotaObject(owner, quota, field) {
+    if (field === 'quota_pool' && (quota.rpm !== undefined || quota.rpd !== undefined)) {
+        throw new Error(`${owner}: quota_pool does not carry rpm/rpd; those stay on the participant`);
+    }
+    if (field === 'quota') {
+        for (const k of ['rpm', 'rpd']) {
+            const v = quota[k];
+            if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)) {
+                throw new Error(`${owner}: quota.${k} must be a positive number, got ${v}`);
+            }
+        }
+    }
+    if (quota.billing_type !== undefined && quota.billing_type !== 'api' && quota.billing_type !== 'subscription') {
+        throw new Error(`${owner}: ${field}.billing_type must be 'api' or 'subscription', got ${String(quota.billing_type)}`);
+    }
+    if (quota.pool_state !== undefined && quota.pool_state !== 'declared' && quota.pool_state !== 'unknown') {
+        throw new Error(`${owner}: ${poolStateRejection(quota.pool_state, `${field}.pool_state`)}`);
+    }
+    for (const k of ['window', 'remaining_unit']) {
+        if (quota[k] !== undefined && (typeof quota[k] !== 'string' || !quota[k].trim())) {
+            throw new Error(`${owner}: ${field}.${k} must be a non-empty string`);
+        }
+    }
+    for (const k of ['reset_at', 'remaining_observed_at']) {
+        if (quota[k] !== undefined && (typeof quota[k] !== 'string' || Number.isNaN(Date.parse(quota[k])))) {
+            throw new Error(`${owner}: ${field}.${k} must be an ISO 8601 date string, got ${String(quota[k])}`);
+        }
+    }
+    if (quota.remaining !== undefined && (typeof quota.remaining !== 'number' || !Number.isFinite(quota.remaining) || quota.remaining < 0)) {
+        throw new Error(`${owner}: ${field}.remaining must be a finite number >= 0, got ${String(quota.remaining)}`);
+    }
+    if (quota.remaining_source !== undefined && quota.remaining_source !== 'manual' && quota.remaining_source !== 'gateway' && quota.remaining_source !== 'upstream' && quota.remaining_source !== 'unknown') {
+        throw new Error(`${owner}: ${field}.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(quota.remaining_source)}`);
+    }
+    if (quota.max_concurrency !== undefined && (!Number.isInteger(quota.max_concurrency) || quota.max_concurrency <= 0)) {
+        throw new Error(`${owner}: ${field}.max_concurrency must be a positive integer, got ${String(quota.max_concurrency)}`);
+    }
+}
+/** Why a proxy URL cannot be stored as a connection endpoint. Undefined when it can. */
+function proxyOriginProblem(endpoint) {
+    let url;
+    try {
+        url = new URL(endpoint);
+    }
+    catch {
+        return 'must be a URL';
+    }
+    if (url.username || url.password)
+        return 'must not carry credentials';
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || (url.pathname !== '/' && url.pathname !== '')) {
+        return 'must be an http(s) origin without a path';
+    }
+    return undefined;
+}
+/**
+ * Legacy claude-code files put the auth proxy inside restricted_read.
+ * Move it onto a connection and leave only sandbox directories.
+ * Other transports keep the warning / codex-cli refusal and do not
+ * gain a connection. Idempotent: a second pass sees no proxy fields.
+ */
+function splitRestrictedRead(config) {
+    if (!isObject(config.participants))
+        return;
+    for (const [id, p] of Object.entries(config.participants)) {
+        if (!isObject(p) || p.restricted_read === undefined)
+            continue;
+        const r = p.restricted_read;
+        if (!isObject(r))
+            throw new Error(`Participant "${id}": restricted_read must be an object`);
+        if (r.home_dir !== undefined && typeof r.home_dir !== 'string') {
+            throw new Error(`Participant "${id}": restricted_read.home_dir must be a string`);
+        }
+        for (const field of ['cover_dirs', 'keep_dirs']) {
+            const value = r[field];
+            if (value !== undefined && (!Array.isArray(value) || value.some((d) => typeof d !== 'string' || !d.trim()))) {
+                throw new Error(`Participant "${id}": restricted_read.${field} must be an array of non-empty strings`);
+            }
+        }
+        const hasProxy = r.proxy_url !== undefined || r.proxy_env_var !== undefined;
+        if (hasProxy) {
+            if (typeof r.proxy_url !== 'string' || !r.proxy_url.trim()) {
+                throw new Error(`Participant "${id}": restricted_read.proxy_url must be a non-empty string`);
+            }
+            if (r.proxy_env_var !== undefined && typeof r.proxy_env_var !== 'string') {
+                throw new Error(`Participant "${id}": restricted_read.proxy_env_var must be a string`);
+            }
+            const problem = proxyOriginProblem(r.proxy_url);
+            if (problem)
+                throw new Error(`Participant "${id}": restricted_read.proxy_url ${problem}`);
+        }
+        if (p.transport === 'codex-cli') {
+            throw new Error(`Participant "${id}": restricted_read is not supported for the codex-cli transport: no verified read-confinement recipe exists (see docs/verification/codex-cli-restricted-read-probes.md)`);
+        }
+        if (p.transport !== 'claude-code') {
+            console.error(`[witan] participant "${id}": restricted_read only takes effect for the claude-code transport, ignored here`);
+            delete r.proxy_url;
+            delete r.proxy_env_var;
+            continue;
+        }
+        if (hasProxy) {
+            adoptProxy(config, id, p, r.proxy_url, typeof r.proxy_env_var === 'string' && r.proxy_env_var.trim() ? r.proxy_env_var : undefined);
+            delete r.proxy_url;
+            delete r.proxy_env_var;
+            continue;
+        }
+        if (typeof p.connection !== 'string' || !p.connection.trim()) {
+            throw new Error(`Participant "${id}": restricted_read requires a connection whose endpoint is the auth proxy`);
+        }
+        if (!isObject(config.connections) || !isObject(config.connections[p.connection])) {
+            throw new Error(`Participant "${id}": connection "${p.connection}" is not declared`);
+        }
+    }
+}
+function adoptProxy(config, id, participant, proxyUrl, proxyEnv) {
+    const name = typeof participant.connection === 'string' && participant.connection.trim() ? participant.connection : `proxy-${id}`;
+    participant.connection = name;
+    if (config.connections === undefined)
+        config.connections = {};
+    else if (!isObject(config.connections))
+        throw new Error('connections must be an object');
+    const existing = config.connections[name];
+    if (existing === undefined) {
+        config.connections[name] = {
+            endpoint: proxyUrl,
+            wire_protocol: 'anthropic',
+            route_profile: 'anthropic-messages-v1',
+            auth_ref: name,
+            visibility: 'gateway',
+            capability: { generation: 'none', tools: 'none' },
+            quota_pool: { pool_state: 'unknown' },
+            ...(proxyEnv ? { proxy_env_var: proxyEnv } : {}),
+        };
+        if (config.auth === undefined)
+            config.auth = {};
+        else if (!isObject(config.auth))
+            throw new Error('auth must be an object');
+        const auth = config.auth[name];
+        if (auth === undefined)
+            config.auth[name] = { mode: 'none' };
+        else if (auth.mode !== 'none' || auth.scheme !== undefined || auth.credential_ref !== undefined) {
+            throw new Error(`Participant "${id}": auth "${name}" already exists and is not explicit mode none; refusing to attach the restricted_read proxy`);
+        }
+        return;
+    }
+    if (!isObject(existing))
+        throw new Error(`Connection "${name}": must be an object with a non-empty name`);
+    if (existing.endpoint !== proxyUrl) {
+        throw new Error(`Participant "${id}": restricted_read.proxy_url does not match connection "${name}" endpoint`);
+    }
+    if (proxyEnv) {
+        if (existing.proxy_env_var !== undefined && existing.proxy_env_var !== proxyEnv) {
+            throw new Error(`Participant "${id}": restricted_read.proxy_env_var does not match connection "${name}"`);
+        }
+        existing.proxy_env_var ??= proxyEnv;
+    }
+}
+function fillConnectionShape(name, c) {
+    if (c.visibility === undefined)
+        c.visibility = 'gateway';
+    if (c.visibility !== 'direct' && c.visibility !== 'gateway') {
+        throw new Error(`Connection "${name}": visibility must be 'direct' or 'gateway', got ${String(c.visibility)}`);
+    }
+    if (c.capability === undefined) {
+        c.capability = {
+            generation: c.wire_protocol === 'chat' ? 'chat' : 'none',
+            tools: 'none',
+        };
+    }
+    if (!isObject(c.capability))
+        throw new Error(`Connection "${name}": capability must be an object`);
+    const cap = c.capability;
+    if (cap.generation !== 'chat' && cap.generation !== 'none') {
+        throw new Error(`Connection "${name}": capability.generation must be 'chat' or 'none' (UAA-L19), got ${String(cap.generation)}`);
+    }
+    if (cap.generation === 'chat' && c.wire_protocol !== 'chat') {
+        throw new Error(`Connection "${name}": capability.generation chat requires wire_protocol chat (UAA-L19)`);
+    }
+    if (cap.tools !== 'none') {
+        throw new Error(`Connection "${name}": capability.tools must be 'none', got ${String(cap.tools)}`);
+    }
+    for (const key of ['models', 'reasoning_efforts']) {
+        const list = cap[key];
+        if (list === undefined)
+            continue;
+        if (!Array.isArray(list) || list.some((item) => typeof item !== 'string' || !item.trim())) {
+            throw new Error(`Connection "${name}": capability.${key} must be an array of non-empty strings`);
+        }
+    }
+    if (c.quota_pool !== undefined) {
+        if (!isObject(c.quota_pool))
+            throw new Error(`Connection "${name}": quota_pool must be an object`);
+        validateQuotaObject(`Connection "${name}"`, c.quota_pool, 'quota_pool');
+    }
+    if (c.proxy_env_var !== undefined && (typeof c.proxy_env_var !== 'string' || !c.proxy_env_var.trim())) {
+        throw new Error(`Connection "${name}": proxy_env_var must be a non-empty string`);
+    }
+}
 /**
  * Validate role assignments and protocol preconditions BEFORE any model
  * call (R15). Throws on error.
@@ -135,6 +332,9 @@ export function validateConfig(config) {
     if (config.consensus_v2 !== undefined) {
         validateConsensusV2Config(config.consensus_v2);
     }
+    // Legacy restricted_read may still carry a proxy. Split it onto a
+    // connection before connection validation so the new object is checked.
+    splitRestrictedRead(config);
     // Connections + auth declarations (S3): shape validation only. Profile
     // existence, wire-protocol agreement, scheme support and credential
     // existence resolve in src/connections/auth-resolver.ts.
@@ -164,6 +364,7 @@ export function validateConfig(config) {
                 throw new Error(`Connection "${name}": auth_ref must be a non-empty string`);
             }
             requireCallTimeout(c.call_timeout_ms, `Connection "${name}": call_timeout_ms`);
+            fillConnectionShape(name, c);
         }
     }
     if (config.auth !== undefined) {
@@ -199,42 +400,10 @@ export function validateConfig(config) {
         if (p.quota !== undefined) {
             if (!isObject(p.quota))
                 throw new Error(`Participant "${id}": quota must be an object`);
-            for (const k of ['rpm', 'rpd']) {
-                const v = p.quota[k];
-                if (v !== undefined && (!Number.isFinite(v) || v <= 0)) {
-                    throw new Error(`Participant "${id}": quota.${k} must be a positive number, got ${v}`);
-                }
-            }
-            const q = p.quota;
-            if (q.billing_type !== undefined && q.billing_type !== 'api' && q.billing_type !== 'subscription') {
-                throw new Error(`Participant "${id}": quota.billing_type must be 'api' or 'subscription', got ${String(q.billing_type)}`);
-            }
             // UAA-L08: `verified` is not a loadable state until evidence binding
-            // (source, connection and route version, one-shot vs sticky route,
-            // revoke rules) exists. Reject it by name so a config cannot be
-            // read as attribution already checked.
-            if (q.pool_state !== undefined && q.pool_state !== 'declared' && q.pool_state !== 'unknown') {
-                throw new Error(`Participant "${id}": ${poolStateRejection(q.pool_state)}`);
-            }
-            for (const k of ['window', 'remaining_unit']) {
-                if (q[k] !== undefined && (typeof q[k] !== 'string' || !q[k].trim())) {
-                    throw new Error(`Participant "${id}": quota.${k} must be a non-empty string`);
-                }
-            }
-            for (const k of ['reset_at', 'remaining_observed_at']) {
-                if (q[k] !== undefined && (typeof q[k] !== 'string' || Number.isNaN(Date.parse(q[k])))) {
-                    throw new Error(`Participant "${id}": quota.${k} must be an ISO 8601 date string, got ${String(q[k])}`);
-                }
-            }
-            if (q.remaining !== undefined && (typeof q.remaining !== 'number' || !Number.isFinite(q.remaining) || q.remaining < 0)) {
-                throw new Error(`Participant "${id}": quota.remaining must be a finite number >= 0, got ${String(q.remaining)}`);
-            }
-            if (q.remaining_source !== undefined && q.remaining_source !== 'manual' && q.remaining_source !== 'gateway' && q.remaining_source !== 'upstream' && q.remaining_source !== 'unknown') {
-                throw new Error(`Participant "${id}": quota.remaining_source must be 'manual', 'gateway', 'upstream' or 'unknown', got ${String(q.remaining_source)}`);
-            }
-            if (q.max_concurrency !== undefined && (!Number.isInteger(q.max_concurrency) || q.max_concurrency <= 0)) {
-                throw new Error(`Participant "${id}": quota.max_concurrency must be a positive integer, got ${String(q.max_concurrency)}`);
-            }
+            // exists. Reject it by name so a config cannot be read as attribution
+            // already checked. The same check covers connection.quota_pool.
+            validateQuotaObject(`Participant "${id}"`, p.quota, 'quota');
         }
         if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'].includes(p.transport)) {
             throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
@@ -255,41 +424,10 @@ export function validateConfig(config) {
         requireCallTimeout(p.call_timeout_ms, `Participant "${id}": call_timeout_ms`);
         if (p.quota_group !== undefined && !p.quota_group.trim())
             throw new Error(`Participant "${id}": quota_group must be non-empty`);
-        if (p.restricted_read !== undefined) {
-            const r = p.restricted_read;
-            if (!isObject(r))
-                throw new Error(`Participant "${id}": restricted_read must be an object`);
-            if (typeof r.proxy_url !== 'string' || !r.proxy_url.trim()) {
-                throw new Error(`Participant "${id}": restricted_read.proxy_url must be a non-empty string`);
-            }
-            for (const field of ['proxy_env_var', 'home_dir']) {
-                if (r[field] !== undefined && typeof r[field] !== 'string') {
-                    throw new Error(`Participant "${id}": restricted_read.${field} must be a string`);
-                }
-            }
-            if (r.cover_dirs !== undefined) {
-                if (!Array.isArray(r.cover_dirs) || r.cover_dirs.some((d) => typeof d !== 'string' || !d.trim())) {
-                    throw new Error(`Participant "${id}": restricted_read.cover_dirs must be an array of non-empty strings`);
-                }
-            }
-            if (r.keep_dirs !== undefined) {
-                if (!Array.isArray(r.keep_dirs) || r.keep_dirs.some((d) => typeof d !== 'string' || !d.trim())) {
-                    throw new Error(`Participant "${id}": restricted_read.keep_dirs must be an array of non-empty strings`);
-                }
-            }
-            // Only claude-code reads this field. A CLI transport with local file
-            // access (codex-cli) must fail closed: S7 probes found no verified
-            // read-confinement recipe for it (the tested read-only recipe leaves
-            // reads unconstrained, and its write control produced no execution
-            // evidence; see docs/verification/codex-cli-restricted-read-probes.md),
-            // so warn-and-ignore would run an explicitly confinement-requesting
-            // participant unconfined. API transports have no local process, so
-            // the field is vacuous there and a warning suffices.
-            if (p.transport === 'codex-cli') {
-                throw new Error(`Participant "${id}": restricted_read is not supported for the codex-cli transport: no verified read-confinement recipe exists (see docs/verification/codex-cli-restricted-read-probes.md)`);
-            }
-            if (p.transport !== 'claude-code') {
-                console.error(`[witan] participant "${id}": restricted_read only takes effect for the claude-code transport, ignored here`);
+        if (p.transport === 'gateway' && p.connection && isObject(config.connections)) {
+            const conn = config.connections[p.connection];
+            if (isObject(conn) && conn.visibility === 'direct') {
+                throw new Error(`Participant "${id}": gateway connection "${p.connection}" visibility must be gateway; a direct label would contradict the transport receipt source`);
             }
         }
     }
@@ -322,6 +460,20 @@ export function validateConfig(config) {
             }
             if (prev.value !== quota[k]) {
                 throw new Error(`Participants "${prev.id}" and "${id}" share quota_group "${p.quota_group}" but disagree on quota.${k}`);
+            }
+        }
+    }
+    for (const [id, p] of Object.entries(participants)) {
+        if (!p.connection || !p.quota || !isObject(p.quota) || !isObject(config.connections))
+            continue;
+        const conn = config.connections[p.connection];
+        if (!isObject(conn) || !isObject(conn.quota_pool))
+            continue;
+        const pool = conn.quota_pool;
+        const quota = p.quota;
+        for (const k of QUOTA_POOL_AGREEMENT_FIELDS) {
+            if (quota[k] !== undefined && pool[k] !== undefined && quota[k] !== pool[k]) {
+                throw new Error(`Participant "${id}" and connection "${p.connection}" disagree on ${k}`);
             }
         }
     }

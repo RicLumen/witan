@@ -21,7 +21,7 @@ applies_to: dev
 | `anthropic-api` | 未实现；配置校验/工厂明确拒绝 | 仓库不依赖 Anthropic SDK；不能从依赖推断此 transport 可用 |
 | `gemini-cli` | 未支持；配置校验/工厂明确拒绝 | 使用已实现的 `gemini-api` 或兼容协议路径 |
 
-`restricted_read` 只在 `claude-code` 上改变启动方式。`codex-cli` 配了它会在 `loadConfig` 失败。其他 transport 打印警告并忽略该字段，不会因此变成沙箱。
+`restricted_read` 只在 `claude-code` 上改变启动方式，并且只写沙箱目录。代理地址在该参与者的 `connection.endpoint` 上。`codex-cli` 配了 `restricted_read` 会在加载时失败。其他 transport 打印警告并忽略该字段，不会因此变成沙箱。
 
 v1 在可用性预检之前做受限读准入：`toolPolicy: disabled` 按构造通过，否则必须有匹配证据，失败则该参与者降级排除。v2 先做可用性预检（CLI 可能跑到 `--version`），再检查证据，失败则整场 blocked。两条路径的检查顺序不同。带匹配证据的 claude-code 可以进入审议。
 

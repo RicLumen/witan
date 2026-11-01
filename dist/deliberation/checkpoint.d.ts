@@ -63,17 +63,17 @@ export interface FrozenParticipant {
      */
     connection_binding?: FrozenConnectionBinding;
     /**
-     * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
-     * resume time (ephemeral runtime addressing) — the rebuild takes it
-     * fresh from current config, and the frozen value is validated for
-     * shape only. All other fields govern the rebuilt provider.
+     * Frozen sandbox directories. The proxy lives on the connection and
+     * is re-read at resume; a legacy checkpoint may still carry
+     * proxy_url / proxy_env_var, which are shape-checked and ignored.
      */
     restricted_read?: {
-        proxy_url: string;
-        proxy_env_var?: string;
         home_dir?: string;
         cover_dirs?: string[];
         keep_dirs?: string[];
+        /** Legacy checkpoints only. Not copied onto the rebuilt provider. */
+        proxy_url?: string;
+        proxy_env_var?: string;
     };
 }
 export interface FrozenRoster {
