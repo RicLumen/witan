@@ -218,6 +218,20 @@ describe('buildSandboxScript', () => {
     expect(env).toMatchObject({ PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/tmp/call-tmp', TMPDIR: '/tmp', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' });
     expect(Object.keys(env).sort()).toEqual(['ANTHROPIC_BASE_URL', 'HOME', 'LANG', 'PATH', 'TMPDIR']);
   });
+
+  it('refuses extraEnv that overrides HOME or the proxy variable', () => {
+    expect(() => buildSandboxEnv(layout, 'ANTHROPIC_BASE_URL', 'http://127.0.0.1:9', { HOME: '/evil' })).toThrow(RestrictedReadSetupError);
+    expect(() => buildSandboxEnv(layout, 'ANTHROPIC_BASE_URL', 'http://127.0.0.1:9', { ANTHROPIC_BASE_URL: 'http://evil' })).toThrow(/ANTHROPIC_BASE_URL/);
+    const env = buildSandboxEnv(layout, 'ANTHROPIC_BASE_URL', 'http://127.0.0.1:9', { LANG_IS_NOT_RESERVED: 'x' });
+    expect(env.LANG_IS_NOT_RESERVED).toBe('x');
+    expect(env.HOME).toBe('/tmp/call-tmp');
+  });
+
+  it('refuses to run without an explicit proxy env var', async () => {
+    await expect(runRestrictedRead({
+      binary: '/bin/true', args: [], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: '',
+    })).rejects.toThrow(/proxyEnvVar/);
+  });
 });
 
 // Real boundary tests: no model credential needed (trivial binaries only).
@@ -237,20 +251,20 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const layout: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin' };
     try {
       expect(findUnshare()).not.toBeNull();
-      const allowed = await runRestrictedRead({ binary: '/usr/bin/cat', args: ['/tmp/docs/brief.md'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const allowed = await runRestrictedRead({ binary: '/usr/bin/cat', args: ['/tmp/docs/brief.md'], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(allowed.code).toBe(0);
       expect(allowed.output).toContain('ALLOWED-DOC');
-      const denied = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const denied = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(denied.code).not.toBe(0);
-      const hostPath = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(docsDir, 'brief.md')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const hostPath = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(docsDir, 'brief.md')], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(hostPath.code).not.toBe(0);
-      const writeAttempt = await runRestrictedRead({ binary: '/usr/bin/tee', args: ['/tmp/docs/evil.txt'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const writeAttempt = await runRestrictedRead({ binary: '/usr/bin/tee', args: ['/tmp/docs/evil.txt'], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(writeAttempt.code).not.toBe(0);
-      const tmpList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const tmpList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp'], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(tmpList.code).toBe(0);
       expect(tmpList.output).toContain('docs');
       expect(tmpList.output).not.toContain('secret.txt');
-      const docsList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp/docs'], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const docsList = await runRestrictedRead({ binary: '/usr/bin/ls', args: ['/tmp/docs'], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(docsList.code).toBe(0);
       expect(docsList.output).toContain('brief.md');
       expect(docsList.output).not.toContain('evil.txt');
@@ -269,7 +283,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const layout: WrapperLayout = { docsDir, tempDir, homeDir: join(root, 'home'), coverDirs: [], binaryDir: '/usr/bin' };
     mkdirSync(layout.homeDir, { recursive: true });
     try {
-      const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'HELLO-PROMPT' });
+      const result = await runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', prompt: 'HELLO-PROMPT' });
       expect(result.code).toBe(0);
       expect(result.output).toContain('HELLO-PROMPT');
     } finally {
@@ -294,7 +308,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: '/usr/bin' };
     const tampered = createManifest([{ name: 'brief.md', content: 'TAMPERED' }]);
     try {
-      await expect(runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'x'.repeat(1024 * 1024), manifest: tampered }))
+      await expect(runRestrictedRead({ binary: '/usr/bin/cat', args: [], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', prompt: 'x'.repeat(1024 * 1024), manifest: tampered }))
         .rejects.toThrow(RestrictedReadSetupError);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -321,7 +335,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     const controller = new AbortController();
     try {
       setTimeout(() => controller.abort(), 500);
-      const err = await runRestrictedRead({ binary: script, args: [], layout, proxyUrl: 'http://127.0.0.1:9', prompt: 'PROMPT', signal: controller.signal }).then(
+      const err = await runRestrictedRead({ binary: script, args: [], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', prompt: 'PROMPT', signal: controller.signal }).then(
         () => null,
         (e: unknown) => e as Error,
       );
@@ -346,10 +360,10 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     writeFileSync(join(fakeHome, 'secret.txt'), 'COVERED-SECRET');
     const layout: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin', keepDirs: [kept] };
     try {
-      const keptRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(kept, 'file.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const keptRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(kept, 'file.txt')], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(keptRun.code).toBe(0);
       expect(keptRun.output).toContain('KEPT-CONTENT');
-      const secretRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9' });
+      const secretRun = await runRestrictedRead({ binary: '/usr/bin/cat', args: [join(fakeHome, 'secret.txt')], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
       expect(secretRun.code).not.toBe(0);
       expect(secretRun.output).not.toContain('COVERED-SECRET');
     } finally {
@@ -368,7 +382,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     // Each probe is that utility itself. A shell that then execs ls/head/cat
     // would fail Ubuntu's rust-coreutils check: /proc/self/exe names the
     // shell, not the child. Direct exec matches the static exe symlink.
-    const run = (binary: string, args: string[]) => runRestrictedRead({ binary, args, layout, proxyUrl: 'http://127.0.0.1:9' });
+    const run = (binary: string, args: string[]) => runRestrictedRead({ binary, args, layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
     try {
       const listing = await run('/usr/bin/ls', ['/proc']);
       expect(listing.code).toBe(0);
@@ -407,13 +421,13 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     mkdirSync(tempDir, { recursive: true });
     const base: WrapperLayout = { docsDir, tempDir, homeDir: fakeHome, coverDirs: [], binaryDir: '/usr/bin' };
     try {
-      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [fakeHome] }, proxyUrl: 'http://127.0.0.1:9' }))
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [fakeHome] }, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' }))
         .rejects.toThrow(/must not contain/);
-      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [join(root, 'missing')] }, proxyUrl: 'http://127.0.0.1:9' }))
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, keepDirs: [join(root, 'missing')] }, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' }))
         .rejects.toThrow(/does not exist/);
       // binaryDir containing a covered tree would shadow the cover (plain
       // binds do not replicate submounts): fail closed, do not run blind.
-      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, binaryDir: root }, proxyUrl: 'http://127.0.0.1:9' }))
+      await expect(runRestrictedRead({ binary: '/usr/bin/true', args: [], layout: { ...base, binaryDir: root }, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' }))
         .rejects.toThrow(/must not contain covered/);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -428,7 +442,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead boundary', () => {
     for (const d of [docsDir, tempDir, homeDir]) mkdirSync(d, { recursive: true });
     const layout: WrapperLayout = { docsDir, tempDir, homeDir, coverDirs: [], binaryDir: '/bin' };
     expect(liveCliChildCount()).toBe(0);
-    const pending = runRestrictedRead({ binary: '/bin/sleep', args: ['30'], layout, proxyUrl: 'http://127.0.0.1:9' });
+    const pending = runRestrictedRead({ binary: '/bin/sleep', args: ['30'], layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL' });
     try {
       expect(liveCliChildCount()).toBe(1);
       await killAllCliChildren();
@@ -459,7 +473,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead spawn-time manifest verification
     try {
       const ok = await runRestrictedRead({
         binary: '/bin/sh', args: ['-c', 'echo MARKER-RAN'],
-        layout, proxyUrl: 'http://127.0.0.1:9', manifest: good,
+        layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', manifest: good,
       });
       expect(ok.code).toBe(0);
       expect(ok.output).toContain('MARKER-RAN');
@@ -468,13 +482,13 @@ describe.skipIf(!hasBackend)('runRestrictedRead spawn-time manifest verification
       // setup error — the marker, not the exit code, is the signal.
       await expect(runRestrictedRead({
         binary: '/bin/sh', args: ['-c', 'echo MARKER-RAN'],
-        layout, proxyUrl: 'http://127.0.0.1:9', manifest: tampered,
+        layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', manifest: tampered,
       })).rejects.toThrow(RestrictedReadSetupError);
       // A CLI that itself exits 125 after a successful setup is an
       // ordinary result, not a setup failure: the marker is present.
       const own125 = await runRestrictedRead({
         binary: '/bin/sh', args: ['-c', 'exit 125'],
-        layout, proxyUrl: 'http://127.0.0.1:9', manifest: good,
+        layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL', manifest: good,
       });
       expect(own125.code).toBe(125);
     } finally {
@@ -495,7 +509,7 @@ describe.skipIf(!hasBackend)('runRestrictedRead output caps (P2)', () => {
     try {
       await expect(runRestrictedRead({
         binary: '/usr/bin/yes', args: [],
-        layout, proxyUrl: 'http://127.0.0.1:9',
+        layout, proxyUrl: 'http://127.0.0.1:9', proxyEnvVar: 'ANTHROPIC_BASE_URL',
       })).rejects.toThrow(/stdout exceeded .* byte cap/);
     } finally {
       rmSync(root, { recursive: true, force: true });

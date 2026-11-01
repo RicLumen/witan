@@ -53,6 +53,29 @@ export interface SubscriptionQuota {
 }
 /** Subscription-pool state learned per ledger key (S4): quota minus scheduling hints. */
 export type PoolObservation = Omit<SubscriptionQuota, 'rpm' | 'rpd'>;
+/**
+ * Pool identity on a connection. Same fields as a ledger observation.
+ * rpm/rpd stay on the participant: they are scheduling hints, not the pool.
+ */
+export type QuotaPool = PoolObservation;
+/** What production generation a connection is allowed to perform. Chat only (UAA-L19). */
+export type ConnectionGeneration = 'chat' | 'none';
+export interface ConnectionCapability {
+    /**
+     * `chat` means this connection may generate chat. `none` means it is
+     * not a generation endpoint (a CLI auth proxy). No other value exists:
+     * responses, anthropic, and gemini generation stay out of scope.
+     */
+    generation: ConnectionGeneration;
+    /** API and gateway connections are constructed with no tools. */
+    tools: 'none';
+    /** Declared model names. Discovery may list more. Not a generation path. */
+    models?: string[];
+    /** Declared native reasoning-effort names. Not a second effort catalog. */
+    reasoning_efforts?: string[];
+}
+/** Receipt visibility declared on the connection. The transport still sets the receipt source. */
+export type ConnectionVisibility = 'direct' | 'gateway';
 export interface ParticipantConfig {
     /** Transport: 'codex-cli' | 'claude-code' | 'gemini-cli' | 'openai-compatible' | 'anthropic-api' | 'gemini-api' | 'mock' */
     transport: string;
@@ -62,7 +85,11 @@ export interface ParticipantConfig {
     base_url?: string;
     /** API key (supports ${ENV_VAR} substitution). Omit for subscription transports. */
     api_key?: string;
-    /** Gateway transport only: name of a connection in config.connections. */
+    /**
+     * Name of a connection in config.connections. Gateway transport
+     * requires it. claude-code restricted_read uses it for the auth
+     * proxy: the connection endpoint is the proxy origin.
+     */
     connection?: string;
     /**
      * Legacy declaration. The loader still accepts `direct` | `gateway` |
@@ -101,22 +128,17 @@ export interface ParticipantConfig {
     /** System prompt for this participant (anti-sycophancy etc.). */
     system_prompt?: string;
     /**
-     * Restricted-read sandbox config (spec docs/protocols/cli-zero-tool-proof.md §5).
-     * Only the claude-code transport reads this field; on codex-cli it is a
-     * load-time error (no verified read-confinement recipe exists; see
+     * CLI sandbox directories only (UAA-L18). The auth proxy is the
+     * participant's connection endpoint, not a field here. Only the
+     * claude-code transport reads this; on codex-cli it is a load-time
+     * error (no verified read-confinement recipe exists; see
      * docs/verification/codex-cli-restricted-read-probes.md), and on API
-     * transports it is ignored with a load-time warning. The proxy URL carries no secret
-     * (host-side localhost proxy), so no ${ENV_VAR} substitution is applied.
-     * Note: configuring this field does NOT admit the participant for
-     * deliberation — admission still requires verified evidence (see
-     * src/admission/evidence.ts). Unconfigured claude-code participants keep
-     * direct mode.
+     * transports it is ignored with a load-time warning. Configuring this
+     * field does NOT admit the participant — admission still requires
+     * verified evidence (see src/admission/evidence.ts). Unconfigured
+     * claude-code participants keep direct mode.
      */
     restricted_read?: {
-        /** Host-side auth proxy URL, e.g. http://127.0.0.1:8080. */
-        proxy_url: string;
-        /** Env var the CLI reads for its base URL (default ANTHROPIC_BASE_URL). */
-        proxy_env_var?: string;
         /** Real host $HOME to cover (default process.env.HOME). */
         home_dir?: string;
         /** Additional host trees to cover (repo, state dir). */
@@ -143,6 +165,7 @@ export interface RolesConfig {
  */
 export interface ConnectionConfig {
     endpoint: string;
+    /** Wire id. The spec's "wire"; there is no second field. */
     wire_protocol: string;
     route_profile: string;
     auth_ref?: string;
@@ -152,6 +175,30 @@ export interface ConnectionConfig {
      * 10-minute default. Same range as the participant field.
      */
     call_timeout_ms?: number;
+    /**
+     * Declared pool identity. `pool_state` is `declared` or `unknown`
+     * only (UAA-L08). Magpie presets write `unknown` and do not copy
+     * live magpie windows into `remaining`.
+     */
+    quota_pool?: QuotaPool;
+    /**
+     * Omitted in a legacy file. The loader fills chat wire with
+     * `{ generation: 'chat', tools: 'none' }` and any other wire with
+     * `{ generation: 'none', tools: 'none' }`.
+     */
+    capability?: ConnectionCapability;
+    /**
+     * Omitted in a legacy file. The loader fills `gateway`. A gateway
+     * participant cannot point at `direct`: that would claim the
+     * receipt source the transport refuses to relabel (UAA-L06).
+     */
+    visibility?: ConnectionVisibility;
+    /**
+     * CLI auth-proxy only: env var the sandboxed CLI reads for its base
+     * URL. Absent on gateway connections. claude-code uses
+     * ANTHROPIC_BASE_URL when this is omitted; the wrapper does not.
+     */
+    proxy_env_var?: string;
 }
 /**
  * A named auth declaration (S3). `none` = explicitly open (no

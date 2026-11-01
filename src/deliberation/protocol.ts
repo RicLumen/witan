@@ -31,6 +31,7 @@
  */
 import { DEFAULT_MAX_ROUNDS, type ParticipantConfig, type SubscriptionQuota, type WitanConfig } from '../config/types.js';
 import { validateConfig } from '../config/loader.js';
+import { effectiveQuota } from '../config/pool-state.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions } from '../providers/types.js';
@@ -377,18 +378,19 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
         transport: p.transport,
         model: p.model,
         base_url: p.base_url,
-        connection: p.connection,
         reasoning_effort: p.reasoning_effort,
         system_prompt: p.system_prompt,
         quota: p.quota,
         quota_group: p.quota_group,
         free_tier: p.free_tier,
-        // Frozen sandbox shape governs; only the proxy URL is fresh
-        // (ephemeral runtime addressing, like credentials). Frozen
-        // proxy_url is stale by construction and never reused.
+        // Frozen sandbox directories govern. The proxy is the current
+        // connection endpoint (ephemeral, like credentials), never a
+        // proxy_url frozen inside restricted_read.
+        connection: p.transport === 'gateway' ? p.connection : (current.connection ?? p.connection),
         restricted_read: p.restricted_read ? {
-          ...p.restricted_read,
-          proxy_url: current.restricted_read!.proxy_url,
+          ...(p.restricted_read.home_dir !== undefined ? { home_dir: p.restricted_read.home_dir } : {}),
+          ...(p.restricted_read.cover_dirs !== undefined ? { cover_dirs: p.restricted_read.cover_dirs } : {}),
+          ...(p.restricted_read.keep_dirs !== undefined ? { keep_dirs: p.restricted_read.keep_dirs } : {}),
         } : undefined,
         api_key: current.api_key,
       };
@@ -527,7 +529,15 @@ async function runDeliberation(topic: string, config: WitanConfig, opts: Deliber
       .map((t) => ({ name: labelOf(t.participant), text: t.text, own: t.participant === recipientId }))
       .sort((a, b) => (a.own !== b.own ? (a.own ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-  const quotaOf = (id: string) => ({ ...cfgOf(id)?.quota, group: cfgOf(id)?.quota_group });
+  const quotaOf = (id: string) => {
+    if (resume) {
+      const frozen = frozenById.get(id);
+      return { ...frozen?.quota, group: frozen?.quota_group };
+    }
+    const participant = config.participants[id];
+    const conn = participant?.connection ? config.connections?.[participant.connection] : undefined;
+    return { ...effectiveQuota(participant, conn), group: participant?.quota_group };
+  };
   // Current config, not the frozen roster: a deadline is operational,
   // like a credential, and resume should pick up a corrected value.
   const timeoutOf = (id: string): number => {

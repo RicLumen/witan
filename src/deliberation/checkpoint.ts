@@ -14,7 +14,7 @@
  *    A cancelled call is never recorded (cancelled != failed).
  */
 import type { AuthDeclaration, ConnectionConfig, ParticipantConfig, SubscriptionQuota } from '../config/types.js';
-import { coerceStoredPoolState } from '../config/pool-state.js';
+import { coerceStoredPoolState, effectiveQuota } from '../config/pool-state.js';
 import { checkFrozenBinding, type FrozenConnectionBinding } from '../connections/admission.js';
 import type { ResolvedConnection } from '../connections/auth-resolver.js';
 import type { AuthScheme } from '../auth/token-manager.js';
@@ -91,17 +91,17 @@ export interface FrozenParticipant {
    */
   connection_binding?: FrozenConnectionBinding;
   /**
-   * Frozen sandbox shape (spec §6): the proxy URL is NOT trusted at
-   * resume time (ephemeral runtime addressing) — the rebuild takes it
-   * fresh from current config, and the frozen value is validated for
-   * shape only. All other fields govern the rebuilt provider.
+   * Frozen sandbox directories. The proxy lives on the connection and
+   * is re-read at resume; a legacy checkpoint may still carry
+   * proxy_url / proxy_env_var, which are shape-checked and ignored.
    */
   restricted_read?: {
-    proxy_url: string;
-    proxy_env_var?: string;
     home_dir?: string;
     cover_dirs?: string[];
     keep_dirs?: string[];
+    /** Legacy checkpoints only. Not copied onto the rebuilt provider. */
+    proxy_url?: string;
+    proxy_env_var?: string;
   };
 }
 
@@ -488,27 +488,27 @@ export function projectFrozenParticipant(
   // Field-by-field: a spread would copy any extra key a caller smuggled
   // into quota (e.g. a nested credential) straight into the checkpoint.
   // The subscription fields are allowlisted the same way.
-  if (cfg.quota !== undefined) {
+  const mergedQuota = effectiveQuota(cfg, cfg.connection ? connections?.[cfg.connection] : undefined);
+  if (mergedQuota !== undefined) {
     const quota: SubscriptionQuota = {};
-    if (cfg.quota.rpm !== undefined) quota.rpm = cfg.quota.rpm;
-    if (cfg.quota.rpd !== undefined) quota.rpd = cfg.quota.rpd;
-    if (cfg.quota.billing_type !== undefined) quota.billing_type = cfg.quota.billing_type;
-    if (cfg.quota.pool_state !== undefined) quota.pool_state = cfg.quota.pool_state;
-    if (cfg.quota.window !== undefined) quota.window = cfg.quota.window;
-    if (cfg.quota.reset_at !== undefined) quota.reset_at = cfg.quota.reset_at;
-    if (cfg.quota.remaining !== undefined) quota.remaining = cfg.quota.remaining;
-    if (cfg.quota.remaining_unit !== undefined) quota.remaining_unit = cfg.quota.remaining_unit;
-    if (cfg.quota.remaining_source !== undefined) quota.remaining_source = cfg.quota.remaining_source;
-    if (cfg.quota.remaining_observed_at !== undefined) quota.remaining_observed_at = cfg.quota.remaining_observed_at;
-    if (cfg.quota.max_concurrency !== undefined) quota.max_concurrency = cfg.quota.max_concurrency;
+    if (mergedQuota.rpm !== undefined) quota.rpm = mergedQuota.rpm;
+    if (mergedQuota.rpd !== undefined) quota.rpd = mergedQuota.rpd;
+    if (mergedQuota.billing_type !== undefined) quota.billing_type = mergedQuota.billing_type;
+    if (mergedQuota.pool_state !== undefined) quota.pool_state = mergedQuota.pool_state;
+    if (mergedQuota.window !== undefined) quota.window = mergedQuota.window;
+    if (mergedQuota.reset_at !== undefined) quota.reset_at = mergedQuota.reset_at;
+    if (mergedQuota.remaining !== undefined) quota.remaining = mergedQuota.remaining;
+    if (mergedQuota.remaining_unit !== undefined) quota.remaining_unit = mergedQuota.remaining_unit;
+    if (mergedQuota.remaining_source !== undefined) quota.remaining_source = mergedQuota.remaining_source;
+    if (mergedQuota.remaining_observed_at !== undefined) quota.remaining_observed_at = mergedQuota.remaining_observed_at;
+    if (mergedQuota.max_concurrency !== undefined) quota.max_concurrency = mergedQuota.max_concurrency;
     out.quota = quota;
   }
   if (cfg.quota_group !== undefined) out.quota_group = cfg.quota_group;
   if (cfg.free_tier !== undefined) out.free_tier = cfg.free_tier;
   // Field-by-field, same rule as quota: never spread the whole object.
   if (cfg.restricted_read !== undefined) {
-    const rr: NonNullable<FrozenParticipant['restricted_read']> = { proxy_url: cfg.restricted_read.proxy_url };
-    if (cfg.restricted_read.proxy_env_var !== undefined) rr.proxy_env_var = cfg.restricted_read.proxy_env_var;
+    const rr: NonNullable<FrozenParticipant['restricted_read']> = {};
     if (cfg.restricted_read.home_dir !== undefined) rr.home_dir = cfg.restricted_read.home_dir;
     if (cfg.restricted_read.cover_dirs !== undefined) rr.cover_dirs = [...cfg.restricted_read.cover_dirs];
     if (cfg.restricted_read.keep_dirs !== undefined) rr.keep_dirs = [...cfg.restricted_read.keep_dirs];
@@ -749,12 +749,13 @@ function validateFrozenRoster(v: unknown, protocol: 'v1' | 'v2'): V1FrozenRoster
   for (const p of v.participants as unknown[]) {
     if (!isObj(p) || p.restricted_read === undefined) continue;
     const rr = p.restricted_read;
-    if (!isObj(rr) || typeof rr.proxy_url !== 'string' || !rr.proxy_url ||
+    if (!isObj(rr) ||
+        (rr.proxy_url !== undefined && (typeof rr.proxy_url !== 'string' || !rr.proxy_url)) ||
         (rr.proxy_env_var !== undefined && typeof rr.proxy_env_var !== 'string') ||
         (rr.home_dir !== undefined && typeof rr.home_dir !== 'string') ||
         (rr.cover_dirs !== undefined && (!Array.isArray(rr.cover_dirs) || rr.cover_dirs.some((d) => typeof d !== 'string'))) ||
         (rr.keep_dirs !== undefined && (!Array.isArray(rr.keep_dirs) || rr.keep_dirs.some((d) => typeof d !== 'string')))) {
-      fail('frozen_roster.participants[].restricted_read must be { proxy_url: string, proxy_env_var?: string, home_dir?: string, cover_dirs?: string[], keep_dirs?: string[] }');
+      fail('frozen_roster.participants[].restricted_read must be sandbox directories, optionally with a legacy proxy_url string');
     }
   }
   const roster = v as unknown as FrozenRoster;

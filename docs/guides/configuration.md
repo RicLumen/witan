@@ -49,17 +49,30 @@ deliberation:
 ### 受限读沙箱（仅 claude-code）
 
 ```yaml
+connections:
+  claude-proxy:
+    endpoint: http://127.0.0.1:8080       # 宿主侧认证代理，必须是不带路径的 origin
+    wire_protocol: anthropic              # 这条连接不用于生成
+    route_profile: anthropic-messages-v1
+    auth_ref: claude-proxy
+    visibility: gateway
+    capability: { generation: none, tools: none }
+    quota_pool: { pool_state: unknown }
+    proxy_env_var: ANTHROPIC_BASE_URL     # 省略时 claude-code 仍用这个名字
+auth:
+  claude-proxy: { mode: none }            # witan 不向代理附带凭据
 participants:
   claude-sandboxed:
     transport: claude-code
     model: claude-opus-5-5
+    connection: claude-proxy
     restricted_read:
-      proxy_url: http://127.0.0.1:8080  # 宿主侧认证代理，沙箱内只有该地址
-      proxy_env_var: ANTHROPIC_BASE_URL  # 默认值，可省略
-      home_dir: /home/user               # 默认 $HOME，可省略
-      cover_dirs: [/home/user/repo]      # 需遮蔽的其他宿主目录，可省略
-      keep_dirs: [/home/user/.npm-global] # 遮蔽后仍需只读恢复的安装子树（如 shim 链的目标），可省略
+      home_dir: /home/user                # 默认 $HOME，可省略
+      cover_dirs: [/home/user/repo]       # 需遮蔽的其他宿主目录，可省略
+      keep_dirs: [/home/user/.npm-global] # 遮蔽后仍需只读恢复的安装子树，可省略
 ```
+
+旧文件仍可把 `proxy_url` / `proxy_env_var` 写在 `restricted_read` 里。加载时会拆到连接 `proxy-<参与者 id>` 上，目录留在 `restricted_read`。代理地址必须是不带用户信息的 http(s) origin。
 
 配置该字段后，该 participant 的每次调用都在 unshare 沙箱内运行，只读
 调用方提供的文档（默认空文档目录，提示词本身经 stdin 传入）。配置不等于

@@ -95,18 +95,32 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
         case 'codex-cli':
             provider = new CodexCliProvider({ name: id, binary: 'codex', binEnvVar: 'CODEX_BIN', model: cfg.model, effectiveReasoningEffort: effective, timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms) });
             break;
-        case 'claude-code':
-            provider = new ClaudeCodeProvider({
-                name: id, binary: 'claude', model: cfg.model, timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms),
-                restrictedRead: cfg.restricted_read ? {
-                    proxyUrl: cfg.restricted_read.proxy_url,
-                    proxyEnvVar: cfg.restricted_read.proxy_env_var,
+        case 'claude-code': {
+            // The sandbox directories stay on the participant. The proxy is the
+            // connection endpoint (UAA-L18). A legacy file is split by the loader
+            // before this runs; calling the factory without that connection fails
+            // closed instead of reading a proxy field that no longer exists.
+            let restrictedRead;
+            if (cfg.restricted_read) {
+                const name = cfg.connection;
+                const conn = name ? gatewayCtx?.connections[name] : undefined;
+                if (!conn) {
+                    throw new Error(`Participant "${id}": restricted_read requires a connection whose endpoint is the auth proxy.`);
+                }
+                restrictedRead = {
+                    proxyUrl: conn.endpoint,
+                    proxyEnvVar: conn.proxy_env_var,
                     homeDir: cfg.restricted_read.home_dir,
                     coverDirs: cfg.restricted_read.cover_dirs,
                     keepDirs: cfg.restricted_read.keep_dirs,
-                } : undefined,
+                };
+            }
+            provider = new ClaudeCodeProvider({
+                name: id, binary: 'claude', model: cfg.model, timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms),
+                restrictedRead,
             });
             break;
+        }
         case 'gemini-api':
             provider = new GeminiApiProvider({
                 name: id,

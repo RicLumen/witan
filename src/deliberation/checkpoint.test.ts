@@ -172,6 +172,46 @@ describe('projectFrozenParticipant', () => {
     expect(JSON.stringify(loaded.frozen_roster)).not.toContain('verified');
   });
 
+  it('reads a legacy restricted_read that still contains proxy_url (UAA-L18)', () => {
+    const cp = base();
+    (cp.frozen_roster as { participants: Record<string, unknown>[] }).participants[0].restricted_read = {
+      proxy_url: 'http://127.0.0.1:9',
+      proxy_env_var: 'ANTHROPIC_BASE_URL',
+      home_dir: '/home/user',
+      cover_dirs: ['/repo'],
+      keep_dirs: ['/home/user/.npm-global'],
+    };
+    const loaded = validateCheckpoint(cp);
+    expect(loaded.frozen_roster.participants[0].restricted_read).toEqual({
+      proxy_url: 'http://127.0.0.1:9',
+      proxy_env_var: 'ANTHROPIC_BASE_URL',
+      home_dir: '/home/user',
+      cover_dirs: ['/repo'],
+      keep_dirs: ['/home/user/.npm-global'],
+    });
+  });
+
+  it('freezes connection quota_pool and directory-only restricted_read (UAA-L18)', () => {
+    const frozen = projectFrozenParticipant('c', {
+      transport: 'claude-code',
+      connection: 'proxy-c',
+      quota: { rpm: 10 },
+      restricted_read: { home_dir: '/home/user', cover_dirs: ['/repo'] },
+    }, {
+      'proxy-c': {
+        endpoint: 'http://127.0.0.1:8080',
+        wire_protocol: 'anthropic',
+        route_profile: 'anthropic-messages-v1',
+        quota_pool: { pool_state: 'unknown', billing_type: 'subscription' },
+        capability: { generation: 'none', tools: 'none' },
+        visibility: 'gateway',
+      },
+    });
+    expect(frozen.quota).toEqual({ rpm: 10, pool_state: 'unknown', billing_type: 'subscription' });
+    expect(frozen.restricted_read).toEqual({ home_dir: '/home/user', cover_dirs: ['/repo'] });
+    expect(frozen.restricted_read).not.toHaveProperty('proxy_url');
+  });
+
   it('rejects blank window/remaining_unit in a frozen quota (round-1 P2-1)', () => {
     const frozen = projectFrozenParticipant('a', {
       transport: 'mock', quota: { window: '', remaining_unit: '   ' },

@@ -1,3 +1,4 @@
+import { effectiveQuota } from '../config/pool-state.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { withConsensusProviders } from './provider-lifecycle.js';
 import { extractJsonBlock, parseInformationGaps } from '../deliberation/output.js';
@@ -727,7 +728,9 @@ export async function deliberateV2(topic, config, opts = {}) {
             const frozen = frozenById.get(id);
             if (frozen)
                 return { ...frozen.quota, group: frozen.quota_group };
-            return { ...config.participants[id]?.quota, group: config.participants[id]?.quota_group };
+            const participant = config.participants[id];
+            const conn = participant?.connection ? config.connections?.[participant.connection] : undefined;
+            return { ...effectiveQuota(participant, conn), group: participant?.quota_group };
         };
         const ctx = {
             emit, parseErrors, phases, degraded, calls, tokens, usage, audit,
@@ -1272,17 +1275,19 @@ export async function deliberateV2(topic, config, opts = {}) {
                         transport: p.transport,
                         model: p.model,
                         base_url: p.base_url,
-                        connection: p.connection,
                         reasoning_effort: p.reasoning_effort,
                         system_prompt: p.system_prompt,
                         quota: p.quota,
                         quota_group: p.quota_group,
                         free_tier: p.free_tier,
-                        // Frozen sandbox shape governs; only the proxy URL is fresh
-                        // (ephemeral runtime addressing, like credentials).
+                        // Frozen sandbox directories govern. The proxy is the current
+                        // connection endpoint (ephemeral, like credentials), never a
+                        // proxy_url frozen inside restricted_read.
+                        connection: p.transport === 'gateway' ? p.connection : (current.connection ?? p.connection),
                         restricted_read: p.restricted_read ? {
-                            ...p.restricted_read,
-                            proxy_url: current.restricted_read.proxy_url,
+                            ...(p.restricted_read.home_dir !== undefined ? { home_dir: p.restricted_read.home_dir } : {}),
+                            ...(p.restricted_read.cover_dirs !== undefined ? { cover_dirs: p.restricted_read.cover_dirs } : {}),
+                            ...(p.restricted_read.keep_dirs !== undefined ? { keep_dirs: p.restricted_read.keep_dirs } : {}),
                         } : undefined,
                         api_key: current.api_key,
                     };

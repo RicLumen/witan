@@ -73,6 +73,7 @@ applies_to: dev
 - `capability`：模型、原生 reasoning 档位、工具能力（API transport
   为无工具构造通过，见下）。
 - `visibility`：回执可见性，`direct`（直连上游）或 `gateway`（经网关回执）。
+  它是连接上的声明，不能改写传输判定的回执 `source`（UAA-L06）。
 
 ### 认证通道（Auth channel）
 
@@ -128,19 +129,62 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 
 ### 2. 连接配置与配方配置分离，旧配置迁移
 
-- 现状耦合点：`ParticipantConfig.restricted_read` 同时含
-  `proxy_url` / `proxy_env_var`（认证）与 `home_dir` / `cover_dirs` /
-  `keep_dirs`（沙箱）；factory 原样传入；`restrictedReadBinding()`
-  把代理地址、环境变量名与二进制、参数、目录配置一起散列；
-  `buildSandboxEnv()` 默认理解 Anthropic 环境变量。
-- 迁移：`proxy_url` / `proxy_env_var` 归入连接引用；
-  `home_dir` / `cover_dirs` / `keep_dirs` 归入 CLI 配方；
-  绑定拆为配方身份、认证隔离契约、组合绑定三部分，并补入
-  wrapper / 配方版本或内容标识（当前散列未显式包含 wrapper 实现版本，
-  仅 wrapper 变化是否使旧证据失效**未证实**，迁移时须定规则）。
-- `wrapper.ts` 不再内置 Anthropic 默认值；`extraEnv` 收紧，
-  禁止覆盖 `HOME` 等关键字段（当前 claude-code 调用未传 `extraEnv`，
-  不能据此断言已泄漏，但通用化时不能只靠注释保证安全）。
+UAA-L18 的落地形状如下。锁定行的测试名指向这个形状。它不是生产批准，也不是证据绑定。
+
+连接对象（`ConnectionConfig`）携带：
+
+- `endpoint`：http(s) origin，不带路径。
+- `wire_protocol`：wire。不另起一个 `wire` 字段。
+- `route_profile`：路由表。gateway 生成仍只接受 chat（UAA-L01、UAA-L19）。
+- `auth_ref`：四态认证引用。秘密不进这个对象。
+- `quota_pool`：池身份，字段与参与者配额里的池描述相同，不含 rpm/rpd。
+  `pool_state` 只有 `declared` 与 `unknown`。`verified` 仍拒绝（UAA-L08）。
+  magpie 预设写 `{ pool_state: unknown }`。实时窗口仍是 magpie 所报，
+  不写入 `quota_pool.remaining`，也不把报告当成核验。
+- `capability`：`generation` 为 `chat` 或 `none`，`tools` 为 `none`。
+  `chat` 只表示这条连接允许的生产生成是 chat，不新增 responses、
+  anthropic、gemini 生成。wire 不是 chat 时，`generation` 不能是 `chat`。
+  可选 `models` 与 `reasoning_efforts` 只是名称，不是第二条生成路径。
+  省略时，chat wire 补 `{ generation: chat, tools: none }`，其它 wire 补
+  `{ generation: none, tools: none }`。
+- `visibility`：`direct` 或 `gateway`。省略时补 `gateway`。gateway
+  参与者的连接若写成 `direct`，加载器拒绝。回执 `source` 仍由传输决定。
+- `call_timeout_ms` 仍在。CLI 认证代理还可写 `proxy_env_var`：沙箱里
+  CLI 读取 base URL 的环境变量名。
+
+`restricted_read` 只留沙箱目录：`home_dir`、`cover_dirs`、`keep_dirs`。
+`proxy_url` 与 `proxy_env_var` 不属于这个对象。claude-code 要沙箱时，
+参与者的 `connection` 指向一条连接，其 `endpoint` 就是代理 origin。
+
+旧文件仍要能加载。加载后只有这一种内部形状，调用方不再读旧字段：
+
+- 没有连接的参与者继续用自己的 `quota`（含 rpm/rpd 与池字段）调度。
+  有连接时，池字段以 `quota_pool` 为准；两边都写了且
+  `billing_type` / `pool_state` / `window` / `reset_at` /
+  `max_concurrency` 不一致则拒绝。调度与冻结读合并结果：rpm/rpd
+  来自参与者，连接声明了的池字段用来覆盖。
+- 混写的 `restricted_read`（代理与目录在一起）仍可读。claude-code
+  把代理收进连接 `proxy-<参与者 id>`：wire `anthropic`，profile
+  `anthropic-messages-v1`，`capability.generation: none`，
+  `visibility: gateway`，`quota_pool.pool_state: unknown`，auth
+  `mode: none`。目录留在 `restricted_read`。这条连接不能用来做 chat
+  生成（工厂仍拒绝非 chat wire）。其它 transport 上的混写仍是原来的
+  警告，codex-cli 仍是加载期硬拒绝；不为它们新建连接。
+  代理 URL 必须是不带用户信息的 http(s) origin，才能放进 `endpoint`。
+- openai-compatible 的 magpie 配置原样加载，不改写成 gateway（UAA-L10）。
+- 参与者上的 `receipt_source` 仍接受，且不进入回执（UAA-L06）。
+
+绑定仍是一个 `configHash`，不另存三套散列，也不改证据记录的格式。
+散列正文分成两段再合在一起：`recipe`（目录、二进制、参数、wrapper
+版本）和 `auth`（代理 endpoint、环境变量名）。wrapper 版本写进
+`recipe`。版本或其中任一段变了，旧证据对不上，必须重新验证。
+这是本迁移定的规则：以前「只改 wrapper 会不会使旧证据失效」没有证实；
+现在会失效。
+
+`wrapper.ts` 不再默认 `ANTHROPIC_BASE_URL`。调用方必须传入环境变量名。
+claude-code 在连接没写 `proxy_env_var` 时仍用这个名字，因为这是该 CLI
+读取的变量，不是 wrapper 的内置上游。`extraEnv` 不能覆盖 `HOME`、
+`PATH`、`TMPDIR`、`LANG` 和代理变量名；覆盖是启动失败，不是静默改掉沙箱。
 
 ### 3. 认证代理通用化
 
@@ -234,7 +278,9 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
   配置文件（`providers.json`、`logins.json`、`caller-keys.json`、
   `settings.json`）。`witan models --preset magpie` 写入一条
   `connections` 条目（origin `http://127.0.0.1:3425`、wire `chat`、
-  route profile `openai-chat-v1`）、一条四态 `auth` 声明，以及
+  route profile `openai-chat-v1`、`quota_pool.pool_state: unknown`、
+  `capability` 为 `{ generation: chat, tools: none }`、
+  `visibility: gateway`）、一条四态 `auth` 声明，以及
   `transport: gateway` 的 source 参与者（`connection` 指向该条目，
   不写 model、不写 `api_key`、不写 `quota_group`、不写
   `receipt_source`）。本机 loopback 的声明是 (a) 显式 `mode: none`。
@@ -317,17 +363,16 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 | UAA-L15 | v2 与 v1 对回执的可见性对齐：v2 CLI 打印回执与池，且 MCP v2 外层有与账本一致的回执投影。 | `deliberateV2` 把 `meteredCall` 的 `usage` 放上结果（`src/consensus/protocol.ts` 的 `baseFields`）。CLI `runDeliberateV2`（`src/cli.ts`）用 `formatLedgerReceipt` 打印，并用与 v1 相同的 `printQuotaPools`。MCP `jobToResult` 的外层 `receipts` 是 `collectV2Receipts(v2.usage)`（`src/deliberation/output.ts`、`src/mcp/jobs.ts`）。测试：`src/consensus/v2-receipt-projection.test.ts`；`src/cli.v2-receipts.test.ts`「prints receipts and pools, and the JSON usage is the projected ledger」。 | 已满足 |
 | UAA-L16 | 至少一条真实聊天路径打到本机 magpie 或记录在案的上游，断言回执字段、失败时不把截断正文当答案、认证失败不泄漏秘密。S5 的规模、轮次、额度上限和 astra 点名必须先由 owner 写下。mock 与替身存储不能代替这一行。 | 仓库没有 magpie 进程测试。`validation/` 没有这份统一 API 试点记录。CI 的 `verify` 只跑离线测试。 | 未满足 |
 | UAA-L17 | 方向 C 映射表齐全。magpie 与原生订阅各一张，列：凭据允许用途、接口支持方式、计费归属、服务端工具与会话语义、错误处理、数据保留、官方登录与官方 API。每格只能是满足 / 不满足 / 未知。未知不得写成满足。 | 本文 §8 只说这些条件不因本 spec 自动满足。没有表。 | 未满足 |
-| UAA-L18 | 连接对象带齐 endpoint、wire、auth_ref、quota_pool、capability、visibility。`restricted_read` 里的代理字段与沙箱目录拆开，旧配置有读取测试。 | `ConnectionConfig`（`src/config/types.ts`）只有 endpoint、`wire_protocol`、`route_profile`、`auth_ref`。quota 与 `receipt_source` 在参与者上。`restricted_read` 仍同时含 `proxy_url` 与目录。 | 未满足 |
+| UAA-L18 | 连接对象带齐 endpoint、wire、auth_ref、quota_pool、capability、visibility。`restricted_read` 里的代理字段与沙箱目录拆开，旧配置有读取测试。 | `src/config/uaa-l18.test.ts`：「legacy mixed restricted_read splits proxy from sandbox dirs (UAA-L18)」把 `proxy_url` 收进连接、目录留在 `restricted_read`；「legacy participant quota still loads and is not moved onto a connection (UAA-L18)」；「legacy openai-compatible magpie config still loads under validateConfig (UAA-L18)」（预设侧同名检查见 `src/models/presets.test.ts`「legacy openai-compatible magpie config still loads」）；「a legacy connection gains capability and visibility and keeps an absent quota_pool (UAA-L18)」；「magpie preset connection carries quota_pool unknown, chat capability, and gateway visibility (UAA-L18)」。`quota_pool.pool_state: verified` 与非 chat 的 `capability.generation` 被拒绝。旧断点里带 `proxy_url` 的 `restricted_read` 仍能读：`src/deliberation/checkpoint.test.ts`「reads a legacy restricted_read that still contains proxy_url (UAA-L18)」。`pool_state` 仍只有 `declared` / `unknown`。这不是生产批准。若连接不再带这些字段，或混写的 `restricted_read` 无法加载，本行不成立。 | 已满足。不是生产批准，也不是证据绑定 |
 | UAA-L19 | 生产生成范围是 chat。responses、anthropic、gemini 生成路径不在范围内。路由表存在不等于这些协议会生成。本条是范围决定，不是四条生成路径已实现。 | owner（RicLumen）于 2026-10-31 决定非 chat 生成超出生产范围。本文「非目标」写明仅 chat。`GatewayApiProvider` 仍只发 chat；非 chat wire 仍在工厂拒绝（UAA-L01）。没有「三条路径可用」的测试，也不该有。若本行或非目标把非 chat 写回生产范围，或把「范围外」写成已实现，本行不成立。 | 范围外 |
 | UAA-L20 | 上表仍有「未满足」时，本文、ROADMAP、README 与架构组件页都写 draft，并指向本节，不另写「生产接入已就绪」。 | 本文 front matter `status: draft`。ROADMAP「统一 API 接入」节链接到本节。 | 已满足。这是过程条件；它不关闭其它行 |
 
-已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L11、UAA-L15 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L11 是连接形态汇合，不是生产批准。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
+已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L11、UAA-L15、UAA-L18 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L11 是连接形态汇合，不是生产批准。UAA-L18 是连接字段与 `restricted_read` 拆分，不是生产批准，也不是证据绑定。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
 
 后续 PR（本变更不实现）：
 
-1. UAA-L18：拆开 `restricted_read` 的代理与沙箱字段，并补齐连接上的 quota_pool、capability、visibility。
-2. UAA-L17：方向 C 映射表。未知格留空，不预填满足。
-3. UAA-L16：S5。开始前 owner 写下规模、轮次、额度上限和 astra 点名。
+1. UAA-L17：方向 C 映射表。未知格留空，不预填满足。
+2. UAA-L16：S5。开始前 owner 写下规模、轮次、额度上限和 astra 点名。
 
 CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项），不单列为本清单的失败行。用 CLI 跑 gateway 的人不能在本机续跑；续跑走 MCP `resume_deliberation`。
 
@@ -351,7 +396,7 @@ CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项）�
 
 ## 待用户定
 
-- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L16、UAA-L17、UAA-L18 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L11 已满足（连接形态，不是生产批准）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
+- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L16、UAA-L17 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L11 已满足（连接形态，不是生产批准）。UAA-L18 已满足（连接字段与 restricted_read 拆分，不是生产批准，也不是证据绑定）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
 - S5 试点规模、轮次与额度上限（astra 点名必须由用户确定）。未写下之前 UAA-L16 不能开始。
 - 准入裁决：claude-code 保持候选，还是以残留项具名的方式做有限准入
   （本 spec 建议保持候选、组合未准入）。

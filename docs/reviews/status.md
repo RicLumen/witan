@@ -149,6 +149,6 @@ CV2-D 的 R01..R11 对应原 P1-01..P1-11，R12..R16 对应原 P2-01..P2-05，R1
 | MCP 客户端脚本的机器路径 | [脚本](../../scripts/test-mcp-client.mjs)仍含旧环境路径；P3 或独立脚本整治。 |
 | 直接 CLI v2 共享调度器 | 已关闭。原「未注入 scheduler」由 PR #13（引擎默认 QuotaScheduler）与 PR #15（CLI 与 MCP 共用持久账本）修复。见 [CLI-V2-SCHEDULER](../development/known-issues.md) 与[配置指南](../guides/configuration.md)。 |
 | 真实 E2E 与默认 embedding | 历史 E2E 为 partial；embedding 默认 null，未接真实模型。 |
-| 统一 API `pool_state: verified` | 已关闭为加载拒绝（UAA-L08）。证据绑定仍未落地，所以没有「已证实」。UAA-L11 已满足（magpie 走 connection，不是生产批准）。spec 仍是 draft：UAA-L16、UAA-L17、UAA-L18 未满足。见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。不改变上面 71 条的计数。 |
+| 统一 API `pool_state: verified` | 已关闭为加载拒绝（UAA-L08）。证据绑定仍未落地，所以没有「已证实」。UAA-L11 已满足（magpie 走 connection，不是生产批准）。spec 仍是 draft：UAA-L16、UAA-L17 未满足。UAA-L18 已满足（连接字段与 restricted_read 拆分，不是生产批准，也不是证据绑定）。见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。不改变上面 71 条的计数。 |
 
 返回[评审索引](README.md)或[文档导航](../README.md)。

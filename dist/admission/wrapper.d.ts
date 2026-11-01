@@ -77,8 +77,8 @@ export interface RestrictedReadCallOptions {
     /** CLI argv (without the binary itself). */
     args: string[];
     layout: WrapperLayout;
-    /** Env var carrying the proxy URL (default ANTHROPIC_BASE_URL for claude-code). */
-    proxyEnvVar?: string;
+    /** Env var carrying the proxy URL. The wrapper has no provider default. */
+    proxyEnvVar: string;
     /** Host-side proxy URL, e.g. http://127.0.0.1:PORT. */
     proxyUrl: string;
     /** Extra allowlisted env vars (no credentials). */
@@ -131,6 +131,8 @@ export declare function buildSandboxScript(layout: WrapperLayout, binary: string
  * No pid namespace: see the file header.
  */
 export declare function buildUnshareArgs(layout: WrapperLayout, binary: string, args: string[], manifest?: import('./manifest.js').DocumentManifest): string[];
+/** Bumped when the sandbox script or env contract changes. Part of the recipe hash, so old evidence stops matching. */
+export declare const RESTRICTED_READ_WRAPPER_VERSION = 1;
 /** Scrubbed spawn env: minimal PATH, private HOME, proxy URL, nothing else (no credentials). */
 export declare function buildSandboxEnv(layout: WrapperLayout, proxyEnvVar: string, proxyUrl: string, extraEnv?: Record<string, string>): Record<string, string>;
 export declare function runRestrictedRead(options: RestrictedReadCallOptions): Promise<RestrictedReadResult>;
