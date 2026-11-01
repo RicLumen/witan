@@ -11,8 +11,14 @@ import type { ReceiptSource } from '../providers/types.js';
 
 /** How a participant's usage is billed (S0 §Quota). */
 export type QuotaBillingType = 'api' | 'subscription';
-/** Verification state of a declared subscription pool identity. */
-export type QuotaPoolState = 'declared' | 'verified' | 'unknown';
+/**
+ * Loadable pool-identity label. `declared` is a config statement.
+ * `unknown` means the identity was not stated. `verified` is not a
+ * member: evidence binding has not landed, and that word would be read
+ * as attribution already checked (UAA-L08). A historical stored
+ * `verified` is read back as `declared`, not kept.
+ */
+export type QuotaPoolState = 'declared' | 'unknown';
 /** Where an observed remaining allowance came from. */
 export type QuotaObservationSource = 'manual' | 'gateway' | 'upstream' | 'unknown';
 /**
@@ -28,6 +34,10 @@ export interface SubscriptionQuota {
   rpm?: number;
   rpd?: number;
   billing_type?: QuotaBillingType;
+  /**
+   * Config statement of pool identity: `declared` or `unknown`.
+   * `verified` is rejected at load until evidence binding lands (UAA-L08).
+   */
   pool_state?: QuotaPoolState;
   /** Pool window label, e.g. '5h' or 'weekly'. */
   window?: string;

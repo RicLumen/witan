@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QuotaLedger } from './scheduler.js';
-import { FileQuotaStore, type QuotaSnapshot } from '../persistence/stores.js';
+import { FileQuotaStore, SCHEMA_VERSION, type QuotaSnapshot } from '../persistence/stores.js';
 
 const memoryStore = () => {
   let saved: QuotaSnapshot | undefined;
@@ -20,11 +20,11 @@ describe('S4 ledger pool observations', () => {
   it('tracks the latest pool description; a quota-less alias never clobbers', async () => {
     const { persistence } = memoryStore();
     const ledger = new QuotaLedger({ persistence });
-    await ledger.acquire('group:g', { billing_type: 'subscription', pool_state: 'verified', window: 'weekly', reset_at: '2026-11-01T00:00:00.000Z', group: 'g' });
-    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'verified', reset_at: '2026-11-01T00:00:00.000Z' });
+    await ledger.acquire('group:g', { billing_type: 'subscription', pool_state: 'declared', window: 'weekly', reset_at: '2026-11-01T00:00:00.000Z', group: 'g' });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'declared', reset_at: '2026-11-01T00:00:00.000Z' });
     // A quota-less alias must not erase the declaration.
     await ledger.acquire('group:g', { group: 'g' });
-    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'verified', window: 'weekly' });
+    expect(ledger.poolObservation('group:g')).toMatchObject({ pool_state: 'declared', window: 'weekly' });
     // Cross-restart: a new config's declaration supersedes the stale fact;
     // fields absent from the new declaration are retained, not cleared.
     const restarted = new QuotaLedger({ persistence });
@@ -46,6 +46,7 @@ describe('S4 ledger pool observations', () => {
     await expect(ledger.acquire('group:g', { window: '   ' })).rejects.toThrow(/window/);
     await expect(ledger.acquire('group:g', { billing_type: 'bogus' } as never)).rejects.toThrow(/billing_type/);
     await expect(ledger.acquire('group:g', { pool_state: 'bogus' } as never)).rejects.toThrow(/pool_state/);
+    await expect(ledger.acquire('group:g', { pool_state: 'verified' } as never)).rejects.toThrow(/UAA-L08/);
     await expect(ledger.acquire('group:g', { reset_at: 'junk' })).rejects.toThrow(/reset_at/);
     await expect(ledger.acquire('group:g', { max_concurrency: 0 })).rejects.toThrow(/max_concurrency/);
     expect(ledger.poolObservation('group:g')).toMatchObject({ remaining: 8, remaining_source: 'gateway' });
@@ -87,16 +88,34 @@ describe('S4 ledger pool observations', () => {
     const { persistence, saved } = memoryStore();
     const ledger = new QuotaLedger({ persistence });
     await ledger.acquire('group:g', {
-      billing_type: 'subscription', pool_state: 'verified', window: 'weekly',
+      billing_type: 'subscription', pool_state: 'declared', window: 'weekly',
       remaining: 8, remaining_unit: 'requests', remaining_source: 'gateway',
       remaining_observed_at: '2026-10-26T19:00:00.000Z', max_concurrency: 5,
     });
     expect(saved()?.pools['group:g']).toMatchObject({ remaining: 8, window: 'weekly' });
     const restored = new QuotaLedger({ persistence });
     expect(restored.poolObservation('group:g')).toMatchObject({
-      billing_type: 'subscription', pool_state: 'verified', window: 'weekly',
+      billing_type: 'subscription', pool_state: 'declared', window: 'weekly',
       remaining: 8, remaining_unit: 'requests', remaining_source: 'gateway', max_concurrency: 5,
     });
+  });
+
+  it('reads a legacy verified pool_state back as declared (UAA-L08)', async () => {
+    const { persistence, saved } = memoryStore();
+    persistence.save({
+      schema_version: SCHEMA_VERSION,
+      day_counts: {},
+      limits: {},
+      pools: { 'group:g': { billing_type: 'subscription', pool_state: 'verified' as never, window: 'weekly' } },
+      last_call_at: {},
+      cooldown_until: {},
+    });
+    const ledger = new QuotaLedger({ persistence });
+    expect(ledger.poolObservation('group:g')?.pool_state).toBe('declared');
+    expect(JSON.stringify(ledger.poolObservation('group:g'))).not.toContain('verified');
+    await ledger.acquire('group:g', { reset_at: '2026-11-08T00:00:00.000Z' });
+    expect(saved()?.pools['group:g']?.pool_state).toBe('declared');
+    expect(JSON.stringify(saved()?.pools)).not.toContain('verified');
   });
 
   it('old quota.json files without pools load with empty pools; corrupt pools are rejected', () => {
@@ -133,6 +152,15 @@ describe('S4 ledger pool observations', () => {
         last_call_at: {}, cooldown_until: {},
       }));
       expect(() => store.load()).toThrow(/corrupt state file/);
+      // Historical `verified` is readable and comes back as `declared`.
+      writeFileSync(path, JSON.stringify({
+        schema_version: 1, day_counts: {}, limits: {},
+        pools: { 'group:g': { billing_type: 'subscription', pool_state: 'verified', window: 'weekly', remaining: 8 } },
+        last_call_at: {}, cooldown_until: {},
+      }));
+      const legacy = store.load()?.pools['group:g'];
+      expect(legacy).toMatchObject({ billing_type: 'subscription', pool_state: 'declared', window: 'weekly', remaining: 8 });
+      expect(JSON.stringify(legacy)).not.toContain('verified');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

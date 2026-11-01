@@ -16,6 +16,7 @@
  * full) and max stored finished jobs (oldest finished evicted first).
  */
 import { randomUUID } from 'node:crypto';
+import { coercePoolObservation, coerceQuotaPools } from '../config/pool-state.js';
 import type { PoolObservation, WitanConfig } from '../config/types.js';
 import type { ConsensusResultV2 } from '../consensus/types.js';
 import { deliberate, type DeliberationResult } from '../deliberation/protocol.js';
@@ -549,7 +550,7 @@ export class JobManager {
     const pools: Record<string, PoolObservation> = {};
     for (const key of keys) {
       const obs = this.ledger.poolObservation(key);
-      if (obs !== undefined) pools[key] = obs;
+      if (obs !== undefined) pools[key] = coercePoolObservation(obs);
     }
     return pools;
   }
@@ -1005,7 +1006,9 @@ export function jobToResult(job: Job, persistence?: 'volatile' | 'failed'): Reco
     // the Job field). null = not recorded (job still running, or a
     // pre-existing record); a settled job with nothing observed
     // projects {} — captured-but-empty, distinct from null.
-    quota_pools: job.quota_pools ?? null,
+    // UAA-L08: never project a legacy `verified` token. Historical
+    // records are read back as `declared`.
+    quota_pools: job.quota_pools === undefined ? null : coerceQuotaPools(job.quota_pools),
     ...(persistence ? { persistence } : {}),
   };
   if (job.error) return { ...base, error: job.error };

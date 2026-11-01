@@ -1,3 +1,4 @@
+import { coercePoolObservation, coerceQuotaPools, isReadableStoredPoolState } from '../config/pool-state.js';
 import { readFileIfExists, writeFileAtomicSync } from './durable-fs.js';
 import { validateCheckpoint } from '../deliberation/checkpoint.js';
 export const SCHEMA_VERSION = 1;
@@ -45,6 +46,12 @@ export class FileJobStore {
                 !TERMINAL_STATUSES.has(raw.status) || typeof raw.startedAt !== 'string' ||
                 !Array.isArray(raw.progress)) {
                 throw new Error(`jobs.json: corrupt state file (jobs[${i}] is not a terminal job record); refusing to start from empty state`);
+            }
+            // UAA-L08: a historical quota_pools.pool_state of `verified` is not
+            // evidence. Read it back as `declared` so the in-memory job and the
+            // next save do not keep the word.
+            if (isPlainObject(raw.quota_pools)) {
+                raw.quota_pools = coerceQuotaPools(raw.quota_pools);
             }
             jobs.push(raw);
         }
@@ -119,7 +126,9 @@ function isPoolEntry(v) {
         return false;
     if (v.billing_type !== undefined && v.billing_type !== 'api' && v.billing_type !== 'subscription')
         return false;
-    if (v.pool_state !== undefined && v.pool_state !== 'declared' && v.pool_state !== 'verified' && v.pool_state !== 'unknown')
+    // Legacy `verified` is readable (then coerced to `declared` by load).
+    // It is not a loadable config value (UAA-L08).
+    if (!isReadableStoredPoolState(v.pool_state))
         return false;
     if (v.window !== undefined && (typeof v.window !== 'string' || !v.window.trim()))
         return false;
@@ -169,6 +178,11 @@ export class FileQuotaStore {
             !isPlainObject(pools) || !Object.values(pools).every(isPoolEntry) ||
             !isNumberRecord(parsed.last_call_at) || !isNumberRecord(parsed.cooldown_until)) {
             throw new Error('quota.json: corrupt state file (snapshot fields have unexpected shapes); refusing to start from empty state');
+        }
+        // UAA-L08: historical `verified` never had evidence. Read it as
+        // `declared` so the restored ledger cannot project the old word.
+        for (const [key, pool] of Object.entries(pools)) {
+            pools[key] = coercePoolObservation(pool);
         }
         return snap;
     }

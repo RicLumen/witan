@@ -57,7 +57,7 @@ job 初始为 `running`。`max_duration_ms` 到期则中止运行，状态成为
 
 v2 的 `deadlock` 在外层 job 汇总成 `partial`，原生 `status_v2: deadlock` 和空行动仍保留。轮询 `status` 为 `running` / `timeout` / `completed` / `partial` / `blocked` / `failed`，或派生的 `checkpointed`。终态是 completed/partial/blocked/failed/`timeout`。`timeout` 表示 `max_duration_ms` 已中止运行，没有协议结果，断点已删除，不能靠再轮询等到结论。Host 应按协议判别解析，不要求每个状态都具有同一组最终结论字段。
 
-`quota_pools` 与 v1/v2 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`pool_state: verified` 在这个对象里仍是配置声明。v2 外层 `receipts` 从结果的 `usage` 账本投影，不另记一笔用量。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08、UAA-L14、UAA-L15。
+`quota_pools` 与 v1/v2 的 `receipts` 是当前投影，不是统一 API 已经锁定的生产契约。`quota_pools` 只投影加载器接受的池状态（`declared` / `unknown`）。历史记录里的 `pool_state: verified` 投影为 `declared`，不表示归属已核验。v2 外层 `receipts` 从结果的 `usage` 账本投影，不另记一笔用量。锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L08（已满足：拒绝该词，不是证据绑定已落地）、UAA-L14、UAA-L15。其它未满足行仍在，spec 仍是 draft。
 
 ## 断点续跑与 checkpointed 视图
 

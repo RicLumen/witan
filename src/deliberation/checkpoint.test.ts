@@ -151,6 +151,27 @@ describe('projectFrozenParticipant', () => {
     }).frozen_roster.participants[0].quota).toEqual(expected);
   });
 
+  it('reads a frozen pool_state verified back as declared (UAA-L08)', () => {
+    const frozen = projectFrozenParticipant('a', {
+      transport: 'mock', quota: { billing_type: 'subscription', pool_state: 'declared', window: 'weekly' },
+    } as never);
+    frozen.quota!.pool_state = 'verified' as never;
+    const loaded = validateCheckpoint({
+      schema_version: 1, job_id: 'j', protocol: 'v1', phase: 'preflight', state: v1State('preflight', 1),
+      calls_made: 0, topic: 't', max_rounds: 1,
+      roles: { deliberators: ['a'], decider: 'a', summarizer: 'a', verifier: 'a' },
+      frozen_roster: {
+        deliberators: ['a'], decider: 'a', summarizer: 'a', summarizerFallback: false, verifier: null,
+        degraded: [], participants: [frozen],
+      },
+      updated_at: 't0',
+    });
+    expect(loaded.frozen_roster.participants[0].quota).toEqual({
+      billing_type: 'subscription', pool_state: 'declared', window: 'weekly',
+    });
+    expect(JSON.stringify(loaded.frozen_roster)).not.toContain('verified');
+  });
+
   it('rejects blank window/remaining_unit in a frozen quota (round-1 P2-1)', () => {
     const frozen = projectFrozenParticipant('a', {
       transport: 'mock', quota: { window: '', remaining_unit: '   ' },

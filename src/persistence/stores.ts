@@ -9,6 +9,7 @@
  */
 import type { Job } from '../mcp/jobs.js';
 import type { PersistenceHealth } from './health.js';
+import { coercePoolObservation, coerceQuotaPools, isReadableStoredPoolState } from '../config/pool-state.js';
 import type { PoolObservation } from '../config/types.js';
 import { readFileIfExists, writeFileAtomicSync } from './durable-fs.js';
 import { validateCheckpoint, type Checkpoint } from '../deliberation/checkpoint.js';
@@ -62,6 +63,12 @@ export class FileJobStore {
           !TERMINAL_STATUSES.has(raw.status) || typeof raw.startedAt !== 'string' ||
           !Array.isArray(raw.progress)) {
         throw new Error(`jobs.json: corrupt state file (jobs[${i}] is not a terminal job record); refusing to start from empty state`);
+      }
+      // UAA-L08: a historical quota_pools.pool_state of `verified` is not
+      // evidence. Read it back as `declared` so the in-memory job and the
+      // next save do not keep the word.
+      if (isPlainObject(raw.quota_pools)) {
+        raw.quota_pools = coerceQuotaPools(raw.quota_pools as Record<string, PoolObservation>);
       }
       jobs.push(raw as unknown as Job);
     }
@@ -148,7 +155,9 @@ function isPoolEntry(v: unknown): v is PoolObservation {
   const allowed = ['billing_type', 'pool_state', 'window', 'reset_at', 'remaining', 'remaining_unit', 'remaining_source', 'remaining_observed_at', 'max_concurrency'];
   if (Object.keys(v).some((k) => !allowed.includes(k))) return false;
   if (v.billing_type !== undefined && v.billing_type !== 'api' && v.billing_type !== 'subscription') return false;
-  if (v.pool_state !== undefined && v.pool_state !== 'declared' && v.pool_state !== 'verified' && v.pool_state !== 'unknown') return false;
+  // Legacy `verified` is readable (then coerced to `declared` by load).
+  // It is not a loadable config value (UAA-L08).
+  if (!isReadableStoredPoolState(v.pool_state)) return false;
   if (v.window !== undefined && (typeof v.window !== 'string' || !v.window.trim())) return false;
   if (v.reset_at !== undefined && (typeof v.reset_at !== 'string' || Number.isNaN(Date.parse(v.reset_at)))) return false;
   if (v.remaining !== undefined && (typeof v.remaining !== 'number' || !Number.isFinite(v.remaining) || (v.remaining as number) < 0)) return false;
@@ -190,6 +199,11 @@ export class FileQuotaStore {
         !isPlainObject(pools) || !Object.values(pools).every(isPoolEntry) ||
         !isNumberRecord(parsed.last_call_at) || !isNumberRecord(parsed.cooldown_until)) {
       throw new Error('quota.json: corrupt state file (snapshot fields have unexpected shapes); refusing to start from empty state');
+    }
+    // UAA-L08: historical `verified` never had evidence. Read it as
+    // `declared` so the restored ledger cannot project the old word.
+    for (const [key, pool] of Object.entries(pools as Record<string, PoolObservation>)) {
+      (pools as Record<string, PoolObservation>)[key] = coercePoolObservation(pool);
     }
     return snap;
   }
