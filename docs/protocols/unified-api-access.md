@@ -230,23 +230,32 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 
 ### 7. magpie 导入预设规则
 
-- 机制（S2 落地）：复用既有 preset 机制，不另起导入器——
-  `witan models --preset magpie` 生成 source（openai-compatible +
-  网关地址 + local 占位 key），再走既有发现（网关 `/v1/models`）→
-  多选（`magpie/<网关模型名>`）→激活流程；选择解析按首个 `/`
-  切分 source，参与者 id 由网关模型名消毒生成（如
-  `magpie-codex-gpt-6.1-sol`）。网关认证声明为 (a) 显式无认证
-  （默认本机直连：loopback 请求无需有效网关凭据，占位 key 仅
-  满足 SDK 非空要求，不构成认证主张）；改用远程／共享访问路径
-  时，须配置网关 key 引用及相应地址（状态 b）。
-  机器可读的四态 auth_ref 随 S3 的 connection_ref 落地，S2 不
-  提前发明字段；“不得用假 key 掩盖”指不得把不支持/未声明的
-  认证状态伪装成可用——本预设的 loopback 无认证是网关侧的
-  公开行为（其源码支持 loopback 请求无需有效网关凭据），不是伪装。
+- 机制：复用既有 preset 机制，不另起导入器，也不读 magpie 的
+  配置文件（`providers.json`、`logins.json`、`caller-keys.json`、
+  `settings.json`）。`witan models --preset magpie` 写入一条
+  `connections` 条目（origin `http://127.0.0.1:3425`、wire `chat`、
+  route profile `openai-chat-v1`）、一条四态 `auth` 声明，以及
+  `transport: gateway` 的 source 参与者（`connection` 指向该条目，
+  不写 model、不写 `api_key`、不写 `quota_group`、不写
+  `receipt_source`）。本机 loopback 的声明是 (a) 显式 `mode: none`。
+  其它地址写成 (c) `mode: unknown`，不可准入；远程访问要由用户用
+  既有 `witan auth add-api-key` 放入 bearer，再把声明改成 (b)
+  `mode: credential` + `scheme: bearer` + `credential_ref`。
+  发现走连接 origin 的 `GET /v1/models`，不把该路径加进 host
+  转发白名单；生成仍只走 chat 路由（UAA-L19）。Host 转发的头过滤
+  （UAA-L12）不放宽。选择解析仍按首个 `/` 切分 source，参与者 id
+  由网关模型名消毒生成（如 `magpie-codex-gpt-6.1-sol`）。名为
+  astra 的模型没有单独分支。配额读 `GET /v1/magpie/quotas?kept=1`
+  （magpie 已持有的快照，不在调用路径上等待厂商），窗口只展示
+  magpie 实际给出的 `used`、`resetsAt`、`unit`，以及存在时的
+  `limit` 与 `balance`；`QuotaWindow` 没有 `remaining` 字段，
+  witan 不补一个。展示标明 magpie 所报，`pool_state` 保持
+  `unknown`。回复头 `X-Magpie-Provider` / `X-Magpie-Model` 记在
+  回执上，标为网关所报，不当作归属核验。旧的 openai-compatible
+  magpie 配置仍按原样加载。
 - 只导入非秘密连接与模型配置：网关地址、模型列表、wire 协议、
   网关认证声明（见下）。显式声明缺失或不支持状态不得用假 key
-  转成可用（现有适配器对空 key 返回 `no_auth` 的问题须在 S2 解决，
-  不得普遍用假 key 掩盖）。
+  转成可用。本预设不写占位 key。
 - 网关认证声明的最小状态（导入与准入共用）：
   (a) 显式无认证；(b) 受支持认证方式 + 对应凭据引用；
   (c) 未知或未配置；(d) 已配置但凭据引用缺失或方式不受支持。
@@ -296,12 +305,12 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 | UAA-L03 | 四态 auth：只有显式 `mode: none` 是无认证。没有 `auth_ref`、`mode: unknown`、缺引用、scheme 不受支持、profile 未知或 wire 与 profile 不符，都不可准入。解析结果只带引用，不带上游 token。 | `src/connections/auth-resolver.test.ts`；`src/connections/admission.test.ts` | 已满足 |
 | UAA-L04 | 回执展示不把缺失填成请求名，也不把一致说成已证实。`reportedModel` 为 null 时展示「回执未报」，且不写回该字段；用量未知不渲染成 0；两名都在且不同才标「不一致」；两名相同不出现「已证实」「无 fallback」「换模型」「上游已报」。 | `src/deliberation/receipt-v1.test.ts`：「formats receipts with mismatch flags and never renders unknown as zero」「does not treat a matching reported model as proof of no fallback」 | 已满足 |
 | UAA-L05 | 来源标注要分开三种情形，且不把它们收成一个互斥枚举：回执字段缺失（「回执未报」）、来源元数据证明上游没报（「上游未报」）、网关可能把请求名写进 `model` 因而上游是否报告为未知。 | `formatReceipt`（`src/deliberation/output.ts`）用三个独立事实：`reportedModel === null` 为「回执未报」，`upstreamReported === false` 为「上游未报」（可与「回执未报」同时出现），`source === gateway` 且没有该元数据为「上游是否报告未知」。`upstreamReported === true` 不写「上游已报」。chat JSON 的布尔字段 `upstream_reported` 由 `GatewayApiProvider` 与 `OpenAICompatibleProvider` 抄到回执；非布尔值不是证明。测试：`src/deliberation/receipt-v1.test.ts`「keeps 回执未报, 上游未报, and 上游是否报告未知 as separate labels」；`src/providers/api/gateway.test.ts`「copies upstream_reported and leaves it unset when the body has no boolean」。 | 已满足 |
-| UAA-L06 | 回执 `source` 由传输判定，配置 `receipt_source` 不能改写它。`gateway` transport 恒为 `gateway`。`openai-compatible` 仅在没有自定义 `base_url` 且没有 `OPENAI_BASE_URL` 时为 `direct`，否则为 `unknown`。加载器仍接受该字段，以免旧配置无法加载；它不进入回执。 | `src/providers/factory.ts` 不再把 `receipt_source` 传给 provider。`src/providers/api/gateway.ts` 的 `source` 写死 `gateway`。`src/providers/api/openai-compatible.ts` 的 `resolvedReceiptSource` 只看端点。测试：`src/providers/api/gateway.test.ts`「factory gateway participant reports receipt source gateway」；`src/providers/api/receipt-openai.test.ts`「factory ignores receipt_source on a custom base URL」与「factory ignores receipt_source on the default endpoint」。magpie 预设仍不写该字段（UAA-L10）。 | 已满足 |
+| UAA-L06 | 回执 `source` 由传输判定，配置 `receipt_source` 不能改写它。`gateway` transport 恒为 `gateway`。`openai-compatible` 仅在没有自定义 `base_url` 且没有 `OPENAI_BASE_URL` 时为 `direct`，否则为 `unknown`。加载器仍接受该字段，以免旧配置无法加载；它不进入回执。 | `src/providers/factory.ts` 不再把 `receipt_source` 传给 provider。`src/providers/api/gateway.ts` 的 `source` 写死 `gateway`。`src/providers/api/openai-compatible.ts` 的 `resolvedReceiptSource` 只看端点。测试：`src/providers/api/gateway.test.ts`「factory gateway participant reports receipt source gateway」；`src/providers/api/receipt-openai.test.ts`「factory ignores receipt_source on a custom base URL」与「factory ignores receipt_source on the default endpoint」。magpie 预设仍不写该字段（UAA-L11）。 | 已满足 |
 | UAA-L07 | 人类池展示只渲染加载器接受的池状态：`declared` 为「池已声明」，`unknown` 为「池未知」。其它状态词（包括历史字符串 `verified`）不得渲染成「已证实」或「归属已核验」。剩余缺失为「剩余未知」，不为 0、也不为无限；剩余 0 显示 0；`max_concurrency` 标明未强制。 | `src/deliberation/pool-output.test.ts`：完整观测用 `declared`；「does not render a legacy verified token as 已证实」。展示路径在证据绑定落地前只看到 `declared` / `unknown`。 | 已满足 |
 | UAA-L08 | 机器可读的 `pool_state: verified` 不得表示归属已核验。证据绑定（来源、连接与路由版本、单次还是固定路由、撤销规则）落地之前，加载器不得接受 `verified`，或该值必须改成不会被读成「已证实」的名字。 | `src/config/quota.test.ts`「rejects pool_state verified until evidence binding lands (UAA-L08)」：`validateConfig` 拒绝 `verified`，错误指向 UAA-L08 与 evidence binding；`declared` 与 `unknown` 仍可加载。`QuotaLedger.acquire` 同样拒绝，不把该词写入账本（`src/deliberation/scheduler-pool.test.ts`）。`src/mcp/quota-pools.test.ts`「does not project pool_state verified (UAA-L08)」：准备阶段就失败，`quota_pools` 不出现；历史记录里的 `verified` 投影为 `declared`。没有证据对象，也没有撤销实现。若加载器再次接受 `verified`，或投影把该词原样发出，本行不成立。 | 已满足 |
 | UAA-L09 | `remaining` 与 `max_concurrency` 不拦截调用。调用门闩只有 rpm/rpd 和运行预算。剩余未知不是无限；剩余 0 仍是一次观测，不是耗尽停机。 | `src/deliberation/scheduler-pool.test.ts`「does not gate calls on remaining or max_concurrency」。`QuotaLedger.acquire` 的等待循环只看 rpm/rpd 与冷却。 | 已满足。这是当前契约，不是「订阅余额耗尽会停」 |
-| UAA-L10 | `witan models --preset magpie` 落成 `openai-compatible`、占位 key `local`、本机 `http://127.0.0.1:3425/v1`。不写 `quota_group`，不写 `receipt_source`，不创建 `connections` 条目。端点实际返回的 usage 进入 openai-compatible 回执；缺失保持未知。 | `src/models/presets.test.ts` 目录断言；`src/models/models.test.ts`「saves gateway models as openai-compatible participants, activates offline, infers no quota_group」断言 `receipt_source` 缺省。预设说明原文在 `src/models/presets.ts`。 | 已满足。这只证明 S2 的预设行为，不证明生产连接模型 |
-| UAA-L11 | magpie 与原生登录在 provider 层使用同一种连接：`connection` + 四态 `auth_ref`。占位 `api_key` 与 `gateway` transport 分列，不算汇合。 | `src/models/presets.ts` 的 magpie 仍是 openai-compatible。没有「preset 写出 `connections`」的测试。 | 未满足 |
+| UAA-L10 | S2 曾把 magpie 预设写成 `openai-compatible`、占位 key `local`、且不创建 `connections`。该预设契约已由 UAA-L11 接替。旧的 openai-compatible magpie 配置仍能加载，加载器不把它改写成 gateway。 | `src/models/presets.test.ts`「legacy openai-compatible magpie config still loads」。若加载器拒绝这种旧条目，或当前预设又写回占位 `api_key: local` 而不写 `connections`，本行不成立。 | 已由 UAA-L11 接替 |
+| UAA-L11 | magpie 与原生登录在 provider 层使用同一种连接：`connection` + 四态 `auth_ref`。本机 loopback 是显式 `mode: none`；其它地址是 `mode: unknown`，直到用户用既有 `witan auth add-api-key` 加上 bearer 引用。参与者是 `transport: gateway`，只聊天。预设不写占位 `api_key`，不读 magpie 的配置文件。这不是生产批准。 | 预设不写 `connections` 则失败：`src/models/presets.test.ts`「preset magpie writes connections and a four-state auth_ref」。秘密文件不进配置或命令输出：同文件「magpie preset does not copy gateway secret files into config or command output」。保存出的参与者是 gateway 且 astra 无特殊字段：`src/models/models.test.ts`「saves magpie models as gateway participants on the preset connection」。发现打 `GET /v1/models` 且 `openai-chat-v1` 仍只有 chat 路由：同文件「gateway discovery lists GET /v1/models and leaves the chat route profile unchanged」。配额窗口与 `pool_state: unknown`：`src/providers/api/magpie-quota.test.ts`「magpie quota report shows reported windows and pool_state unknown」。回执头且聊天不请求配额：`src/providers/api/gateway.test.ts`「chat receipt copies X-Magpie-Provider and X-Magpie-Model without calling quotas」。 | 已满足。不是生产批准，也不是 UAA-L16 的真实网关试点 |
 | UAA-L12 | Host 转发边界：调用方的 `Authorization`、`x-api-key`、`Proxy-Authorization`、`Host` 与 Connection 命名头被丢掉；错误正文是固定文本，不回显上游秘密。 | `src/gateway/headers.test.ts`；`src/gateway/forwarder.test.ts`「maps the path, overwrites caller identity and filters response secrets」「normalizes error bodies to fixed text」。本地 mock。 | 已满足（转发边界）。模型能否从磁盘读到凭据不在这些测试里，见 UAA-L16 |
 | UAA-L13 | 认证生命周期的离线契约：过期才刷新、并发刷新只打一次、刷新失败不复用旧 token、重启后沿用已持久的 token、崩溃中的刷新意图不能复用、调用取消不等同于丢掉已成功的持久化、注销后不可用。 | `src/auth/token-manager.test.ts`、`src/auth/restart.test.ts`、`src/auth/commands.test.ts`。存储是替身或临时目录，不是活的 OAuth。 | 已满足（离线）。活的上游刷新见 UAA-L16 |
 | UAA-L14 | v1 的 CLI 与 MCP 都能看到回执；两边都能看到池观测。doctor、deliberate、tune、MCP 在配置含 `connections` 时使用同一套 gateway context。 | CLI v1 打印见 `src/cli.ts` 的 `formatReceipt` / `formatPoolObservation`。MCP：`src/mcp/quota-pools.test.ts`，v1 `receipts` 来自 `collectV1Receipts`。gateway context：`src/gateway-participants.test.ts`「reports an explicit no-auth gateway as available and a missing credential as no_auth」「tunes a usable gateway participant and records a missing credential as blocked, not an error」 | 已满足（v1） |
@@ -312,11 +321,11 @@ API transport 参与者没有本地进程与文件系统视图，不适用配方
 | UAA-L19 | 生产生成范围是 chat。responses、anthropic、gemini 生成路径不在范围内。路由表存在不等于这些协议会生成。本条是范围决定，不是四条生成路径已实现。 | owner（RicLumen）于 2026-10-31 决定非 chat 生成超出生产范围。本文「非目标」写明仅 chat。`GatewayApiProvider` 仍只发 chat；非 chat wire 仍在工厂拒绝（UAA-L01）。没有「三条路径可用」的测试，也不该有。若本行或非目标把非 chat 写回生产范围，或把「范围外」写成已实现，本行不成立。 | 范围外 |
 | UAA-L20 | 上表仍有「未满足」时，本文、ROADMAP、README 与架构组件页都写 draft，并指向本节，不另写「生产接入已就绪」。 | 本文 front matter `status: draft`。ROADMAP「统一 API 接入」节链接到本节。 | 已满足。这是过程条件；它不关闭其它行 |
 
-已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L15 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
+已关闭（证据见各行；本文仍是 draft）：UAA-L05、UAA-L06、UAA-L08、UAA-L11、UAA-L15 已满足。UAA-L08 的满足是加载器拒绝 `verified`，不是证据绑定已经落地。UAA-L11 是连接形态汇合，不是生产批准。UAA-L19 经 owner 决定改为范围外，生产生成仅 chat，不是四协议已实现。
 
 后续 PR（本变更不实现）：
 
-1. UAA-L11 与 UAA-L18：magpie 走 `connection` + 四态 auth，并拆开 `restricted_read` 的代理与沙箱字段。
+1. UAA-L18：拆开 `restricted_read` 的代理与沙箱字段，并补齐连接上的 quota_pool、capability、visibility。
 2. UAA-L17：方向 C 映射表。未知格留空，不预填满足。
 3. UAA-L16：S5。开始前 owner 写下规模、轮次、额度上限和 astra 点名。
 
@@ -342,7 +351,7 @@ CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项）�
 
 ## 待用户定
 
-- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L11、UAA-L16、UAA-L17、UAA-L18 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
+- 本 spec 的锁定。按「生产就绪验收」逐条确认；UAA-L16、UAA-L17、UAA-L18 仍未满足，故保持 draft。UAA-L08 已满足（加载器拒绝 `verified`，不是证据绑定已落地）。UAA-L11 已满足（连接形态，不是生产批准）。UAA-L19 已改为范围外（仅 chat），不计入未满足，也不表示非 chat 生成已实现。
 - S5 试点规模、轮次与额度上限（astra 点名必须由用户确定）。未写下之前 UAA-L16 不能开始。
 - 准入裁决：claude-code 保持候选，还是以残留项具名的方式做有限准入
   （本 spec 建议保持候选、组合未准入）。

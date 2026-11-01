@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  PRESETS, validatePresets, findPreset, presetEntry, planInstantiation, runPresetsCommand, LOCAL_PLACEHOLDER_KEY,
+  PRESETS, validatePresets, findPreset, presetEntry, planInstantiation, runPresetsCommand, authDeclarationForEndpoint, LOCAL_PLACEHOLDER_KEY,
 } from './presets.js';
 import { discoverAll, type TransportListers } from './discovery.js';
 import { runModelsCommand } from './command.js';
@@ -40,6 +40,7 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   openaiCompatible: async () => ({ status: 'ok', models: ['gpt-6.1-sol'] }),
   gemini: async () => ({ status: 'ok', models: ['gemini-3.8-flash'] }),
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
+  gateway: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 
@@ -58,9 +59,13 @@ describe('preset catalog (acceptance 1, 5)', () => {
     expect(byId['anthropic']).toMatchObject({ base_url: 'https://api.anthropic.com/v1', api_key_env: 'ANTHROPIC_API_KEY' });
     expect(byId['ollama']).toMatchObject({ base_url: 'http://localhost:11434/v1', local: true });
     expect(byId['lmstudio']).toMatchObject({ base_url: 'http://localhost:1234/v1', local: true });
-    expect(byId['magpie']).toMatchObject({ base_url: 'http://127.0.0.1:3425/v1', local: true });
-    expect(byId['magpie'].transport).toBe('openai-compatible');
+    expect(byId['magpie'].transport).toBe('gateway');
+    expect(byId['magpie'].connection).toEqual({
+      endpoint: 'http://127.0.0.1:3425', wire_protocol: 'chat', route_profile: 'openai-chat-v1',
+    });
+    expect(byId['magpie'].base_url).toBeUndefined();
     expect(byId['magpie'].api_key_env).toBeUndefined();
+    expect(byId['magpie'].local).toBeUndefined();
   });
 
   it('passes its own integrity validation', () => {
@@ -121,7 +126,19 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
       const entry = rawParticipant(raw.raw, preset.id)!;
       expect(entry, preset.id).toBeDefined();
       expect(entry.transport).toBe(preset.transport);
-      if (preset.api_key_env) expect(entry.api_key).toBe('${' + preset.api_key_env + '}');
+      if (preset.connection) {
+        expect(entry).toEqual({ transport: 'gateway', connection: preset.id });
+        expect(entry.api_key).toBeUndefined();
+        expect(raw.raw.connections).toMatchObject({
+          [preset.id]: {
+            endpoint: preset.connection.endpoint,
+            wire_protocol: 'chat',
+            route_profile: preset.connection.route_profile,
+            auth_ref: preset.id,
+          },
+        });
+        expect((raw.raw.auth as Record<string, unknown>)[preset.id]).toEqual({ mode: 'none' });
+      } else if (preset.api_key_env) expect(entry.api_key).toBe('${' + preset.api_key_env + '}');
       else if (preset.local) expect(entry.api_key).toBe(LOCAL_PLACEHOLDER_KEY);
       else expect(entry.api_key).toBeUndefined();
       expect(entry.model).toBeUndefined(); // presets never pick a model
@@ -398,6 +415,7 @@ describe('mode exclusivity (acceptance 8)', () => {
       openaiCompatible: async () => { counts.openai++; return { status: 'ok', models: [] }; },
       gemini: async () => { counts.gemini++; return { status: 'ok', models: [] }; },
       cliStatus: async () => { counts.cli++; return { available: true }; },
+      gateway: async () => ({ status: 'ok', models: [] }),
     };
     // Seed sources that WOULD call every lister if discovery ran.
     const p = tempConfig([
@@ -418,5 +436,80 @@ describe('mode exclusivity (acceptance 8)', () => {
   it('an empty preset id is an unknown preset, not a crash', async () => {
     const p = tempConfig();
     await expect(runModelsCommand({ config: p, preset: '' })).rejects.toThrow(/Unknown preset ""/);
+  });
+});
+
+describe('magpie connection preset (UAA-L11)', () => {
+  it('preset magpie writes connections and a four-state auth_ref', async () => {
+    const p = tempConfig();
+    await runModelsCommand({ config: p, preset: 'magpie' });
+    const raw = readRawConfig(p);
+    // Falsifier: this fails when the preset stops emitting connections.
+    expect(raw.raw.connections).toMatchObject({
+      magpie: {
+        endpoint: 'http://127.0.0.1:3425',
+        wire_protocol: 'chat',
+        route_profile: 'openai-chat-v1',
+        auth_ref: 'magpie',
+      },
+    });
+    expect(raw.raw.auth).toEqual({ magpie: { mode: 'none' } });
+    expect(rawParticipant(raw.raw, 'magpie')).toEqual({ transport: 'gateway', connection: 'magpie' });
+    const text = readFileSync(p, 'utf8');
+    expect(text).not.toMatch(/api_key/);
+    expect(text).not.toContain('receipt_source');
+    expect(text).not.toContain('quota_group');
+    expect(authDeclarationForEndpoint('http://127.0.0.1:3425')).toEqual({ mode: 'none' });
+    expect(authDeclarationForEndpoint('http://192.168.1.20:3425')).toEqual({ mode: 'unknown' });
+    const renamed = tempConfig();
+    await runModelsCommand({ config: renamed, preset: 'magpie', as: 'office' });
+    const office = readRawConfig(renamed);
+    expect(office.raw.connections).toMatchObject({ office: { auth_ref: 'office', wire_protocol: 'chat' } });
+    expect(rawParticipant(office.raw, 'office')).toEqual({ transport: 'gateway', connection: 'office' });
+  });
+
+  it('legacy openai-compatible magpie config still loads', () => {
+    const p = tempConfig([
+      'version: 1',
+      'participants:',
+      '  magpie: { transport: openai-compatible, base_url: "http://127.0.0.1:3425/v1", api_key: local, model: codex/gpt-6.1-sol }',
+      'roles: { deliberators: [magpie], decider: magpie, summarizer: magpie, verifier: magpie }',
+      '',
+    ].join('\n'));
+    const cfg = loadConfig(p);
+    expect(cfg.participants.magpie).toMatchObject({
+      transport: 'openai-compatible',
+      base_url: 'http://127.0.0.1:3425/v1',
+      api_key: 'local',
+      model: 'codex/gpt-6.1-sol',
+    });
+    expect(cfg.connections).toBeUndefined();
+  });
+
+  it('magpie preset does not copy gateway secret files into config or command output', async () => {
+    const sentinel = 'WITAN_MAGPIE_SECRET_SENTINEL_7c2e';
+    const dir = mkdtempSync(join(tmpdir(), 'witan-magpie-secrets-'));
+    for (const name of ['providers.json', 'logins.json', 'caller-keys.json', 'settings.json']) {
+      writeFileSync(join(dir, name), JSON.stringify({ accessToken: sentinel, apiKey: sentinel }));
+    }
+    const p = join(dir, 'config.yaml');
+    writeFileSync(p, BASE);
+    const previous = process.env.MAGPIE_GATEWAY_KEY;
+    process.env.MAGPIE_GATEWAY_KEY = sentinel;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runModelsCommand({ config: p, preset: 'magpie', json: true });
+      await runModelsCommand({ config: p, json: true }, {
+        listers: stubListers({ gateway: async () => ({ status: 'ok', models: ['astra'] }) }),
+      });
+    } finally {
+      if (previous === undefined) delete process.env.MAGPIE_GATEWAY_KEY;
+      else process.env.MAGPIE_GATEWAY_KEY = previous;
+    }
+    const written = readFileSync(p, 'utf8');
+    const printed = log.mock.calls.flat().join('\n');
+    expect(written).not.toContain(sentinel);
+    expect(printed).not.toContain(sentinel);
+    expect(written).toContain('connections:');
   });
 });

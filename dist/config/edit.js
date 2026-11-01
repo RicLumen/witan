@@ -49,6 +49,8 @@ export function inheritConnection(source) {
         out.base_url = source.base_url;
     if (source.api_key !== undefined)
         out.api_key = source.api_key;
+    if (source.connection !== undefined)
+        out.connection = source.connection;
     if (source.quota !== undefined)
         out.quota = source.quota;
     if (source.quota_group !== undefined)
@@ -115,6 +117,47 @@ function flowInsert(text, mapValueEnd) {
     }
     return { pos, needsComma };
 }
+/**
+ * Insert new keys into a top-level mapping, or append the section.
+ * Existing keys are refused: instantiation never overwrites.
+ */
+function queueMapInserts(text, doc, splices, appends, section, entries) {
+    if (entries.length === 0)
+        return;
+    const node = doc.getIn([section], true);
+    if (node !== undefined && !isMap(node)) {
+        throw new Error(`${section} section is not a mapping; refusing to edit`);
+    }
+    if (node && isMap(node)) {
+        for (const [id] of entries) {
+            if (findPair(node, id))
+                throw new Error(`${section} entry "${id}" already exists; refusing to overwrite`);
+        }
+        const firstKeyIndent = node.items.length > 0 ? indentAt(text, rangeOf(node.items[0].key)[0]) : 2;
+        if (node.flow) {
+            const [, ve] = rangeOf(node);
+            const inner = entries
+                .map(([id, e]) => `${scalarText(id, true)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
+                .join(', ');
+            const ins = flowInsert(text, ve);
+            splices.push({ start: ins.pos, end: ins.pos, text: ins.needsComma && node.items.length > 0 ? `, ${inner}` : inner });
+        }
+        else if (node.items.length === 0) {
+            const [vs, ve] = rangeOf(node);
+            const body = entries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+            splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: `\n${body}` });
+        }
+        else {
+            const [, ve] = rangeOf(node);
+            const body = entries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+            splices.push({ ...insertLinesAt(text, ve, body), ord: 1 });
+        }
+    }
+    else {
+        const body = entries.map(([id, e]) => blockEntry(id, e, 2)).join('\n');
+        appends.push(`${section}:\n${body}`);
+    }
+}
 /** Apply edits as source splices; untouched bytes are preserved exactly. */
 export function editConfigText(text, edits) {
     const doc = parseDocument(text);
@@ -122,6 +165,8 @@ export function editConfigText(text, edits) {
         throw new Error(`Config YAML parse error: ${doc.errors[0].message}`);
     const splices = [];
     const appends = [];
+    queueMapInserts(text, doc, splices, appends, 'connections', Object.entries(edits.newConnections ?? {}));
+    queueMapInserts(text, doc, splices, appends, 'auth', Object.entries(edits.newAuth ?? {}));
     const participantsNode = doc.getIn(['participants'], true);
     const newEntries = Object.entries(edits.newParticipants ?? {});
     const patches = Object.entries(edits.patchParticipants ?? {});
@@ -325,6 +370,14 @@ export function editConfigText(text, edits) {
     }
     if (edits.roles)
         expected.roles = edits.roles;
+    if (edits.newConnections && Object.keys(edits.newConnections).length > 0) {
+        expected.connections ??= {};
+        Object.assign(expected.connections, edits.newConnections);
+    }
+    if (edits.newAuth && Object.keys(edits.newAuth).length > 0) {
+        expected.auth ??= {};
+        Object.assign(expected.auth, edits.newAuth);
+    }
     if (!isDeepStrictEqual(parse(out), expected)) {
         throw new Error('Config edit changed YAML semantics; refusing to write');
     }

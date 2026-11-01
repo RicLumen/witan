@@ -66,6 +66,7 @@ function sameConnection(a, b) {
     return a.transport === b.transport
         && (a.base_url ?? '') === (b.base_url ?? '')
         && (a.api_key ?? '') === (b.api_key ?? '')
+        && (a.connection ?? '') === (b.connection ?? '')
         && (a.quota_group ?? '') === (b.quota_group ?? '');
 }
 export function buildSave(rawFile, discoveries, selections, activate, config) {
@@ -201,10 +202,20 @@ export async function runModelsCommand(opts, deps = {}) {
         }
         validateConfig(rawFile.raw);
         const plan = planInstantiation(rawFile, opts.preset, opts.as);
-        const newText = editConfigText(rawFile.text, { newParticipants: { [plan.id]: plan.entry } });
+        const newText = editConfigText(rawFile.text, {
+            newParticipants: { [plan.id]: plan.entry },
+            newConnections: plan.connections,
+            newAuth: plan.auth,
+        });
         writeConfigAtomic(rawFile.path, newText, rawFile.text);
         if (opts.json) {
-            console.log(JSON.stringify({ created: plan.id, preset: plan.preset.id, participant: plan.entry }, null, 2));
+            console.log(JSON.stringify({
+                created: plan.id,
+                preset: plan.preset.id,
+                participant: plan.entry,
+                ...(plan.connections ? { connections: plan.connections } : {}),
+                ...(plan.auth ? { auth: plan.auth } : {}),
+            }, null, 2));
         }
         else {
             console.log(`Created source "${plan.id}" from preset "${plan.preset.id}" (${plan.preset.name}).`);

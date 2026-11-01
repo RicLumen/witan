@@ -1,4 +1,4 @@
-import { type ParticipantConfig, type RolesConfig } from './types.js';
+import { type AuthDeclaration, type ConnectionConfig, type ParticipantConfig, type RolesConfig } from './types.js';
 export interface RawConfigFile {
     path: string;
     text: string;
@@ -25,6 +25,10 @@ export interface ConfigEdits {
     newParticipants?: Record<string, ParticipantConfig>;
     /** Existing participants; only the named fields are touched. */
     patchParticipants?: Record<string, ParticipantPatch>;
+    /** Connection entries that do not exist yet. Existing keys are refused. */
+    newConnections?: Record<string, ConnectionConfig>;
+    /** Auth declarations that do not exist yet. Existing keys are refused. */
+    newAuth?: Record<string, AuthDeclaration>;
     roles?: RolesConfig;
 }
 /** Apply edits as source splices; untouched bytes are preserved exactly. */

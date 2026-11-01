@@ -30,7 +30,7 @@ provider 登录/API 配好后，一条命令列出每家可用模型（含可用
 
 ## 非目标
 
-- 网关适配：magpie 本地预设已以 openai-compatible 形态落地（S2）。它不是 `gateway` transport，也不等于生产接入已锁定；锁定条件见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)。cc-switch 式聚合仍不在本 spec 内
+- cc-switch 式聚合仍不在本 spec 内。magpie 预设写入 gateway 连接（见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) 的 UAA-L11），不是生产批准
 - MCP `list_models` 工具：后续项，本期只做 CLI
 - 自建 key 管理、key 明文落盘：凭据只以引用形式存在于配置
 - 会话式 GUI：不做

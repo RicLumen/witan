@@ -8,6 +8,7 @@ import { getProfile } from '../../gateway/profiles.js';
 import { managerToInjector } from '../../gateway/token-injector.js';
 import { createProvider } from '../factory.js';
 import { GatewayApiProvider, GatewayUpstreamError } from './gateway.js';
+import { formatReceipt } from '../../deliberation/output.js';
 
 /** In-memory port holding one oauth record with an account id. */
 class SingleStore implements CredentialStorePort {
@@ -37,8 +38,8 @@ function oauthRecord(): CredentialRecord {
 }
 
 interface Upstream {
-  hits: Array<{ auth: string | undefined; account: string | undefined; body: string }>;
-  behavior: (hit: number) => { status: number; body: string };
+  hits: Array<{ method: string | undefined; path: string | undefined; auth: string | undefined; account: string | undefined; body: string }>;
+  behavior: (hit: number) => { status: number; body: string; headers?: Record<string, string> };
 }
 
 async function withUpstream(behavior: Upstream['behavior']) {
@@ -48,12 +49,14 @@ async function withUpstream(behavior: Upstream['behavior']) {
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
       up.hits.push({
+        method: req.method,
+        path: req.url,
         auth: req.headers.authorization,
         account: typeof req.headers['chatgpt-account-id'] === 'string' ? req.headers['chatgpt-account-id'] : undefined,
         body: Buffer.concat(chunks).toString('utf8'),
       });
-      const { status, body } = behavior(up.hits.length);
-      res.writeHead(status, { 'content-type': 'application/json' });
+      const { status, body, headers } = behavior(up.hits.length);
+      res.writeHead(status, { 'content-type': 'application/json', ...headers });
       res.end(body);
     });
   });
@@ -253,6 +256,40 @@ describe('gateway API provider (S3 production wiring)', () => {
       expect(second.receipt.source).toBe('gateway');
       expect(second.receipt.reportedModel).toBeNull();
       expect(second.receipt.upstreamReported).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  it('chat receipt copies X-Magpie-Provider and X-Magpie-Model without calling quotas', async () => {
+    const { up, port, close } = await withUpstream(() => ({
+      status: 200,
+      body: chatOk('served-model'),
+      headers: { 'X-Magpie-Provider': 'codex', 'X-Magpie-Model': 'codex/gpt-6.1-sol' },
+    }));
+    try {
+      const store = new SingleStore(oauthRecord());
+      const manager = new TokenManager(store, { now: () => Date.parse('2026-10-27T09:00:00.000Z') });
+      const ctx = {
+        connections: {
+          gw: { endpoint: `http://127.0.0.1:${port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'gw-auth' },
+        },
+        auth: { 'gw-auth': { mode: 'credential' as const, scheme: 'bearer', credential_ref: { store: 'witan' as const, id: 'v1' } } },
+        store, manager,
+      };
+      const provider = createProvider('g', { transport: 'gateway', connection: 'gw', model: 'requested-model' }, undefined, ctx);
+      const reply = await provider.chatWithReceipt!([{ role: 'user', content: 'hi' }]);
+      expect(await provider.checkAvailability()).toEqual({ available: true });
+      expect(reply.receipt.reportedModel).toBe('served-model');
+      expect(reply.receipt.gatewayReported).toEqual({ provider: 'codex', model: 'codex/gpt-6.1-sol' });
+      expect(reply.receipt.source).toBe('gateway');
+      const line = formatReceipt('round 1 g', reply.receipt)!;
+      expect(line).toContain('网关所报 provider codex / model codex/gpt-6.1-sol');
+      expect(line).not.toMatch(/已证实|无 fallback|换模型|上游已报/);
+      expect(up.hits.map((hit) => `${hit.method} ${hit.path}`)).toEqual([
+        'POST /v1/chat/completions',
+      ]);
+      expect(up.hits.some((hit) => hit.path?.includes('quota'))).toBe(false);
     } finally {
       await close();
     }

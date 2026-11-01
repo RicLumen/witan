@@ -36,7 +36,7 @@ v1 在可用性预检之前做受限读准入：`toolPolicy: disabled` 按构造
 - OpenAI-compatible：空 key 返回 `no_auth`；`/models` 是软探测，401 视为认证失败，403/404/405 仅表示枚举不可用，允许保留“聊天未验证”的状态。429 标记额度不可用。模型枚举成功也不证明所配 model 可生成。
 - Gemini：调用 models-list，不通过生成式 ping 消耗生成配额；返回 key/model 列表范围的信息，生成额度仍未验证。
 - CLI：`--version` 只证明进程能启动并报告版本，未证明登录、订阅档位、余额或生成能力。
-- gateway：只核对连接的本地认证状态，不证明上游生成额度。不可用时该参与者为 `no_auth`，doctor 继续报告其余参与者。
+- gateway：只核对连接的本地认证状态，不证明上游生成额度。不可用时该参与者为 `no_auth`，doctor 继续报告其余参与者。还没有 model 的 gateway source 打印 SKIP，不参加这次预检。若配置里有 chat 连接，doctor 在预检之后另读 magpie 的 `GET /v1/magpie/quotas?kept=1`，失败只显示「未报」，不改变 OK/FAIL，也不拦截之后的调用。
 - mock：只证明本地替身可用。
 
 预检后的生成仍可能 401/429、超时或返回非法结构；应依据协议结果及阶段错误处理。SDK 内部隐藏重试在 OpenAI-compatible 中已关闭，走调度器时由 Witan 记录实际尝试。CLI v1/v2、MCP 与 `witan tune` 共用持久 quota 账本，见[配置指南](configuration.md)。

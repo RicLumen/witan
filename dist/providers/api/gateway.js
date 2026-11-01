@@ -20,6 +20,14 @@ export class GatewayUpstreamError extends Error {
         this.code = status === 401 ? 'UPSTREAM_AUTH_REJECTED' : 'UPSTREAM_ERROR';
     }
 }
+function headerText(headers, name) {
+    const value = headers[name];
+    const raw = Array.isArray(value) ? value[0] : value;
+    if (typeof raw !== 'string')
+        return undefined;
+    const trimmed = raw.trim();
+    return trimmed || undefined;
+}
 export class GatewayApiProvider {
     name;
     transport = 'gateway';
@@ -92,6 +100,14 @@ export class GatewayApiProvider {
             const choice = parsed.choices?.[0];
             const usage = parsed.usage;
             const upstreamReported = upstreamReportedFrom(parsed.upstream_reported);
+            const reportedProvider = headerText(res.headers, 'x-magpie-provider');
+            const reportedGatewayModel = headerText(res.headers, 'x-magpie-model');
+            const gatewayReported = reportedProvider || reportedGatewayModel
+                ? {
+                    ...(reportedProvider ? { provider: reportedProvider } : {}),
+                    ...(reportedGatewayModel ? { model: reportedGatewayModel } : {}),
+                }
+                : undefined;
             // This transport is the gateway. The receipt source is that fact.
             // A participant receipt_source does not relabel it (UAA-L06).
             const receipt = {
@@ -108,6 +124,7 @@ export class GatewayApiProvider {
                 source: 'gateway',
                 attempts: res.attempts,
                 ...(upstreamReported !== undefined ? { upstreamReported } : {}),
+                ...(gatewayReported ? { gatewayReported } : {}),
             };
             assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
             const text = choice?.message?.content ?? '';

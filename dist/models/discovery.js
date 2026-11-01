@@ -7,6 +7,9 @@
  * Failures are isolated per source: one bad source does not affect others.
  */
 import OpenAI from 'openai';
+import { CredentialStore } from '../auth/credential-store.js';
+import { resolveAuthDir } from '../auth/commands.js';
+import { resolveConnection } from '../connections/auth-resolver.js';
 import { createProvider } from '../providers/factory.js';
 import { catalogModelsForTransport, lookupCatalog } from './catalog.js';
 const TIMEOUT_MS = 15000;
@@ -103,6 +106,69 @@ export const defaultListers = {
             return { status: 'error', detail: safeDetail(err.message, profile) };
         }
     },
+    async gateway(profile) {
+        if (!profile.endpoint)
+            return { status: 'error', detail: 'gateway connection has no endpoint' };
+        if (profile.authState !== 'no-auth' && profile.authState !== 'configured') {
+            return { status: 'no_auth', detail: 'gateway auth is not admissible' };
+        }
+        if (profile.authState === 'configured' && !profile.apiKey) {
+            return { status: 'no_auth', detail: 'gateway credential is missing' };
+        }
+        let url;
+        try {
+            const base = profile.endpoint.endsWith('/') ? profile.endpoint : `${profile.endpoint}/`;
+            url = new URL('/v1/models', base);
+        }
+        catch {
+            return { status: 'error', detail: 'gateway endpoint is not a URL' };
+        }
+        const headers = { accept: 'application/json' };
+        if (profile.apiKey)
+            headers.authorization = `Bearer ${profile.apiKey}`;
+        try {
+            const res = await fetch(url, {
+                method: 'GET',
+                headers,
+                redirect: 'error',
+                credentials: 'omit',
+                signal: AbortSignal.timeout(TIMEOUT_MS),
+            });
+            if (res.status === 401 || res.status === 403)
+                return { status: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+            if (res.status === 404 || res.status === 405)
+                return { status: 'enumeration_unavailable', detail: `model enumeration unavailable (HTTP ${res.status})` };
+            if (res.status === 429)
+                return { status: 'error', detail: 'rate limited during discovery (HTTP 429)' };
+            if (!res.ok)
+                return { status: 'error', detail: `models list HTTP ${res.status}` };
+            let body;
+            try {
+                body = await res.json();
+            }
+            catch {
+                return { status: 'error', detail: 'models list was not JSON' };
+            }
+            const data = body.data;
+            if (!Array.isArray(data))
+                return { status: 'error', detail: 'models list has no data array' };
+            const models = [];
+            for (const item of data) {
+                if (!item || typeof item !== 'object')
+                    continue;
+                const id = item.id;
+                if (typeof id !== 'string')
+                    continue;
+                const trimmed = id.trim();
+                if (trimmed)
+                    models.push(trimmed);
+            }
+            return { status: 'ok', models: [...new Set(models)].sort() };
+        }
+        catch (err) {
+            return { status: 'error', detail: safeDetail(err.message, profile) };
+        }
+    },
     async cliStatus(profile) {
         const provider = createProvider(profile.id, {
             transport: profile.transport,
@@ -117,19 +183,77 @@ export const defaultListers = {
         }
     },
 };
+function bearerOf(value) {
+    if (!value)
+        return undefined;
+    if (value.kind === 'api-key')
+        return value.apiKey;
+    if (value.kind === 'oauth')
+        return value.accessToken;
+    return undefined;
+}
+/** Opens the auth dir only when a credential is actually looked up. */
+export function defaultGatewayCredentials() {
+    let store;
+    let broken = false;
+    const load = (id) => {
+        if (broken)
+            return undefined;
+        try {
+            store ??= new CredentialStore(resolveAuthDir());
+            return store.load({ store: 'witan', id });
+        }
+        catch {
+            broken = true;
+            return undefined;
+        }
+    };
+    return {
+        exists(id) { return load(id) !== undefined; },
+        bearer(id) { return bearerOf(load(id)?.value); },
+    };
+}
+function gatewaySource(id, participant, config, creds, freeTier, quotaGroup) {
+    const name = participant.connection;
+    const conn = name ? config.connections?.[name] : undefined;
+    const base = { id, transport: 'gateway', endpoint: conn?.endpoint, quotaGroup, freeTier };
+    if (!name || !conn)
+        return { ...base, authState: 'invalid' };
+    const resolved = resolveConnection(name, conn, config.auth, {
+        credentialExists: (ref) => ref.store === 'witan' && creds.exists(ref.id),
+    });
+    if (resolved.auth.state === 'no-auth')
+        return { ...base, authState: 'no-auth' };
+    if (resolved.auth.state === 'unknown')
+        return { ...base, authState: 'unknown' };
+    if (resolved.auth.state === 'invalid')
+        return { ...base, authState: 'invalid' };
+    return { ...base, authState: 'configured', apiKey: creds.bearer(resolved.auth.credentialRef.id) };
+}
 /** Derive one source profile per configured participant. */
-export function deriveSources(config) {
-    return Object.entries(config.participants).map(([id, p]) => ({
-        id,
-        transport: p.transport,
-        baseUrl: p.base_url,
-        apiKey: p.api_key,
-        quotaGroup: p.quota_group,
-        freeTier: p.free_tier === true ? 'yes' : p.free_tier === false ? 'no' : 'unknown',
-    }));
+export function deriveSources(config, creds) {
+    const reader = creds ?? { exists: () => false, bearer: () => undefined };
+    return Object.entries(config.participants).map(([id, p]) => {
+        const freeTier = p.free_tier === true ? 'yes' : p.free_tier === false ? 'no' : 'unknown';
+        if (p.transport === 'gateway')
+            return gatewaySource(id, p, config, reader, freeTier, p.quota_group);
+        return {
+            id,
+            transport: p.transport,
+            baseUrl: p.base_url,
+            apiKey: p.api_key,
+            quotaGroup: p.quota_group,
+            freeTier,
+        };
+    });
 }
 /** Zero-tool admission for a transport, via its provider's declared toolPolicy. */
 export function transportAdmitted(profile) {
+    // GatewayApiProvider is tool-free by construction. Constructing one
+    // needs a model and a gateway context, which a connection source does
+    // not have yet. Admission of the transport does not check auth.
+    if (profile.transport === 'gateway')
+        return true;
     try {
         const provider = createProvider(profile.id, {
             transport: profile.transport,
@@ -191,6 +315,14 @@ export async function discoverSource(profile, listers = defaultListers) {
             }
             return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
         }
+        case 'gateway': {
+            const r = await listers.gateway(profile);
+            if (r.status === 'ok') {
+                return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
+            }
+            // No catalog of gateway model names. An unavailable list is empty.
+            return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
+        }
         case 'codex-cli':
         case 'claude-code': {
             // No reliable live enumeration: catalog is the source of truth,
@@ -218,7 +350,8 @@ export async function discoverSource(profile, listers = defaultListers) {
     }
 }
 /** Discover all sources; per-source failures never abort the whole run. */
-export async function discoverAll(config, listers = defaultListers) {
+export async function discoverAll(config, listers = defaultListers, creds) {
+    const reader = creds ?? defaultGatewayCredentials();
     const results = [];
     for (const [id, participant] of Object.entries(config.participants)) {
         // Derivation belongs inside the isolation boundary too: YAML may contain nulls.
@@ -228,7 +361,7 @@ export async function discoverAll(config, listers = defaultListers) {
                 typeof participant.transport !== 'string') {
                 throw new Error(`Invalid participant "${id}": expected an object with a transport string`);
             }
-            [profile] = deriveSources({ ...config, participants: { [id]: participant } });
+            [profile] = deriveSources({ ...config, participants: { [id]: participant } }, reader);
             results.push(await discoverSource(profile, listers));
         }
         catch (err) {

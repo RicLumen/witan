@@ -48,7 +48,7 @@ Slice 1/2 有通过的修复回归，不能一概称“全部评审闭环”；v
 
 ## 统一 API 接入（S0–S4）
 
-契约在 [unified-api-access](docs/protocols/unified-api-access.md)，状态仍为 draft。锁定条件是该文的 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)（回执来源三种标注、传输判定的 `source`、v2 CLI/MCP 回执投影已满足；UAA-L08 已满足：加载器拒绝 `pool_state: verified`，不把它当成归属已核验。非 chat 生成经 owner 定为范围外，仅 chat。仍未满足：magpie 与 gateway 连接汇合、方向 C 映射、真实网关试点、连接字段）。锁定前不把下列切片说成生产接入已就绪。S5 试点规模仍在 spec 的「待用户定」里，对应清单 UAA-L16。
+契约在 [unified-api-access](docs/protocols/unified-api-access.md)，状态仍为 draft。锁定条件是该文的 [生产就绪验收](docs/protocols/unified-api-access.md#uaa-lock-criteria)（回执来源三种标注、传输判定的 `source`、v2 CLI/MCP 回执投影已满足；UAA-L08 已满足：加载器拒绝 `pool_state: verified`，不把它当成归属已核验。magpie 预设已与 gateway 连接汇合，UAA-L11。非 chat 生成经 owner 定为范围外，仅 chat。仍未满足：方向 C 映射、真实网关试点、连接字段 UAA-L18）。锁定前不把下列切片说成生产接入已就绪。S5 试点规模仍在 spec 的「待用户定」里，对应清单 UAA-L16。
 
 | 切片 | 已在 `dev` 落地的内容 |
 | --- | --- |

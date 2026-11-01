@@ -51,6 +51,14 @@ export interface GatewayApiProviderOptions {
   timeoutMs?: number;
 }
 
+function headerText(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+  const value = headers[name];
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed || undefined;
+}
+
 interface ChatCompletionResponse {
   id?: string;
   model?: string;
@@ -136,6 +144,14 @@ export class GatewayApiProvider implements AIProvider {
       const choice = parsed.choices?.[0];
       const usage = parsed.usage;
       const upstreamReported = upstreamReportedFrom(parsed.upstream_reported);
+      const reportedProvider = headerText(res.headers, 'x-magpie-provider');
+      const reportedGatewayModel = headerText(res.headers, 'x-magpie-model');
+      const gatewayReported = reportedProvider || reportedGatewayModel
+        ? {
+          ...(reportedProvider ? { provider: reportedProvider } : {}),
+          ...(reportedGatewayModel ? { model: reportedGatewayModel } : {}),
+        }
+        : undefined;
       // This transport is the gateway. The receipt source is that fact.
       // A participant receipt_source does not relabel it (UAA-L06).
       const receipt: ProviderReceipt = {
@@ -152,6 +168,7 @@ export class GatewayApiProvider implements AIProvider {
         source: 'gateway',
         attempts: res.attempts,
         ...(upstreamReported !== undefined ? { upstreamReported } : {}),
+        ...(gatewayReported ? { gatewayReported } : {}),
       };
       assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
       const text = choice?.message?.content ?? '';

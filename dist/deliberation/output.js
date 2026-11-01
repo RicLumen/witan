@@ -50,13 +50,25 @@ export function formatReceipt(label, receipt) {
     const notes = receiptNotes(receipt);
     const u = receipt.usage;
     if (u.basis === 'unknown')
-        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知`;
+        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知${gatewayReportedSuffix(receipt)}`;
     const parts = [`输入 ${u.input ?? '未知'}`, `输出 ${u.output ?? '未知'}`];
     if (u.cached !== undefined)
         parts.push(`缓存 ${u.cached}`);
     if (u.reasoning !== undefined)
         parts.push(`推理 ${u.reasoning}`);
-    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）`;
+    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）${gatewayReportedSuffix(receipt)}`;
+}
+/** X-Magpie-Provider / X-Magpie-Model, labelled as gateway-reported. */
+function gatewayReportedSuffix(receipt) {
+    const reported = receipt.gatewayReported;
+    if (!reported)
+        return '';
+    const parts = [];
+    if (reported.provider)
+        parts.push(`provider ${reported.provider}`);
+    if (reported.model)
+        parts.push(`model ${reported.model}`);
+    return parts.length > 0 ? `；网关所报 ${parts.join(' / ')}` : '';
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export function collectV1Receipts(result) {
@@ -78,6 +90,7 @@ export function collectV1Receipts(result) {
             receiptUnreported: facts.receiptUnreported,
             upstreamUnreported: facts.upstreamUnreported,
             upstreamReportUnknown: facts.upstreamReportUnknown,
+            ...(receipt.gatewayReported ? { gatewayReported: receipt.gatewayReported } : {}),
         });
     };
     for (const round of result.rounds) {
@@ -115,6 +128,7 @@ export function collectV2Receipts(usage) {
             upstreamUnreported: hasReceipt && row.upstreamReported === false,
             upstreamReportUnknown: hasReceipt && row.gatewayVisibility === 'gateway' && row.upstreamReported === undefined,
             ok: row.ok,
+            ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
         };
     });
 }
@@ -142,6 +156,7 @@ export function formatLedgerReceipt(row) {
         },
         source: row.gatewayVisibility ?? 'unknown',
         ...(row.upstreamReported !== undefined ? { upstreamReported: row.upstreamReported } : {}),
+        ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
     });
 }
 /** Observation-source label for display (S0 §Quota). */

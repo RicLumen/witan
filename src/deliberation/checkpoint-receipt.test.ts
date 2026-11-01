@@ -71,6 +71,9 @@ describe('v1 pending 回执贯通（S1 round-1 P1-1）', () => {
       receipt({ source: 'proxy' }),
       receipt({ reportedModel: '' }),
       receipt({ upstreamReported: 'no' }),
+      receipt({ gatewayReported: 'codex' }),
+      receipt({ gatewayReported: { provider: 'codex', accessToken: 'secret' } }),
+      receipt({ gatewayReported: { provider: '' } }),
     ];
     for (const r of bad) {
       expect(() => validateCheckpoint({
@@ -83,6 +86,10 @@ describe('v1 pending 回执贯通（S1 round-1 P1-1）', () => {
     const okState = v1State('summarize', 2);
     (okState as Record<string, unknown>).summaryReceipt = receipt();
     (okState as { rounds: { responses: unknown[] }[] }).rounds[0].responses = [{ participant: 'a', ok: true, text: 'x', receipt: receipt() }];
+    (okState as Record<string, unknown>).summaryReceipt = receipt({
+      source: 'gateway',
+      gatewayReported: { provider: 'codex', model: 'codex/gpt-6.1-sol' },
+    });
     expect(() => validateCheckpoint({ ...base(), phase: 'summarize', state: okState })).not.toThrow();
     const badState = v1State('summarize', 2);
     (badState as Record<string, unknown>).summaryReceipt = {};

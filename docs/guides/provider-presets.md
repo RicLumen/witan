@@ -49,7 +49,7 @@ applies_to: release/v0.4
 | `anthropic` | Anthropic API（兼容端点） | openai-compatible | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | witan 无原生 anthropic-api transport（明确不支持），走其 OpenAI 兼容端点 |
 | `ollama` | Ollama（本地） | openai-compatible | `http://localhost:11434/v1` | —（占位，见设计） | 默认本地服务不验 key；当前 provider 要求非空 key，故落盘占位字面值 |
 | `lmstudio` | LM Studio（本地） | openai-compatible | `http://localhost:1234/v1` | —（占位，同上） | 默认本地服务未开启认证时忽略 key；若服务端开启了 token 认证，把占位值改成 `${LM_STUDIO_API_KEY}` 引用 |
-| `magpie` | Magpie 网关（本地订阅转 API） | openai-compatible | `http://127.0.0.1:3425/v1` | —（占位，同上） | 需本机 magpie 网关进程开着；模型名是网关名（`codex/<模型>`、`claude/<模型>`），网关持有你的登录、witan 不碰上游 token；默认本机直连无需有效网关凭据，占位值仅满足 SDK 非空要求；改用远程／共享访问路径时，配置网关 key 引用及相应地址；同前缀不代表同账号池，不推断 `quota_group`。端点返回的 usage 进入 openai-compatible 回执，缺失保持未知；本预设不写 `receipt_source`。自定义 base URL 的来源由传输判定为 `unknown`，配置里的 `receipt_source` 不能改写它。生产锁定见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria) |
+| `magpie` | Magpie 网关（本地订阅转 API） | gateway | origin `http://127.0.0.1:3425`（连接，不是 `/v1` 基址） | 本机 `auth.mode: none`；其它地址为 `unknown`，用既有 `witan auth add-api-key` 加 bearer | 需本机 magpie 进程开着。写入 `connections` + 四态 auth + `transport: gateway` 的 source，不写占位 `api_key`，不读 magpie 配置文件。模型名是网关名；没有单独的 astra 处理。发现是 origin 上的 `GET /v1/models`。配额与 `X-Magpie-*` 头按 magpie 所报展示，池状态保持未知，不推断 `quota_group`。旧的 openai-compatible 条目仍能加载。生产锁定见 [生产就绪验收](../protocols/unified-api-access.md#uaa-lock-criteria)；本预设不是生产批准 |
 
 ## 设计
 
@@ -65,11 +65,11 @@ witan models --preset gemini-aistudio [--as gemini-2]
 
 **前置条件（R1 P1）**：配置文件必须已存在（先 `witan init`），且实例化是纯追加——写入通道 `writeConfigAtomic` 校验的是**编辑后的完整配置**（含既有 roles 的完整性）。若既有配置本身不合法（如 roles 悬空），实例化会以该校验错误失败、文件不变；本命令**绝不**为通过校验去改 roles 或自动激活。无文件时报错并指向 `witan init`（与 models 保存路径同一行为）。
 
-1. **模式分发在发现之前**：`--preset` 是独立模式，进入命令先处理实例化，不跑发现（零 lister/生成调用）。互斥规则：与 `--models`、`--activate`、`--interactive` 任一同用即报错（`--interactive` 本身能保存+激活，不只是 `--activate`）；`--as` 无 `--preset` 时报错（孤儿参数）；`-c` 照常生效。`--preset --json` 合法，输出 `{ created, preset, participant }`。
+1. **模式分发在发现之前**：`--preset` 是独立模式，进入命令先处理实例化，不跑发现（零 lister/生成调用）。互斥规则：与 `--models`、`--activate`、`--interactive` 任一同用即报错（`--interactive` 本身能保存+激活，不只是 `--activate`）；`--as` 无 `--preset` 时报错（孤儿参数）；`-c` 照常生效。`--preset --json` 合法，输出 `{ created, preset, participant }`；magpie 另带 `connections` 与 `auth`。
 2. 查 preset；不存在 → 报错并列出可用 id。
 3. 定 participant id：`--as` 优先，否则 preset id；须过 id 语法。id 已存在于配置 → 报错（不覆盖、不 patch；改名用 `--as`）。注：这比 models 保存路径**刻意更严**——保存路径允许对同连接同 model 的既有条目做字段 patch；实例化只负责「从无到有」新建 source，改既有条目不归它管。
-4. 组装条目：`transport` 必写；`base_url` 有则写；凭据三形态——有 `api_key_env` 写 `api_key: ${ENV}`；本地无 key preset 写 `api_key: local`（占位字面值，note 中明示本地默认服务忽略它、且该占位不是密钥）；CLI preset 不写 api_key。
-5. 落盘复用 `editConfigText({ newParticipants })` + `writeConfigAtomic`（源级拼接、校验、原子替换，与 models 保存同一通道）。
+4. 组装条目：`transport` 必写；`base_url` 有则写；凭据三形态——有 `api_key_env` 写 `api_key: ${ENV}`；本地无 key preset 写 `api_key: local`（占位字面值，note 中明示本地默认服务忽略它、且该占位不是密钥）；CLI preset 不写 api_key。magpie 不走这三种：它写 `connections`、四态 `auth`，参与者是 `transport: gateway` 且只带 `connection`。
+5. 落盘复用 `editConfigText`（参与者，以及 magpie 的 `connections` / `auth`）+ `writeConfigAtomic`（源级拼接、校验、原子替换，与 models 保存同一通道）。
 6. 输出：已创建 source `<id>`（preset 名）；提示下一步 `witan models` 发现模型。
 
 ### `witan presets` 列表
@@ -87,7 +87,7 @@ witan models --preset gemini-aistudio [--as gemini-2]
 2. 对每个 preset 实例化到临时配置：**编辑后的完整配置**通过 `validateConfig`；凭据按三形态断言——API preset 的 `api_key` 恒为 `${ENV}` 未展开文本、本地 preset 为占位字面值、CLI preset 无该字段；配置其余部分逐字节不变（拼接测试）。哨兵测试：把某 env 设为哨兵密钥值，实例化后再走一轮 models 保存，断言哨兵值不出现在文件任何位置（env 已设/未设两种情形）。
 3. 重复实例化同一 id 报错且文件不变；`--as` 改名可成功；`--as` 不合 id 语法报错；未知 preset id 报错并列出可用 id。
 4. 前置条件：配置文件不存在 → 报错指向 `witan init`；既有配置不合法（如 roles 悬空）→ 实例化失败、文件逐字节不变，且错误不被吞。
-5. 本地 preset（ollama/lmstudio/magpie）落盘条目含占位 `api_key` 且 doctor/models 对其发现失败是优雅的 error 状态（连不上本地服务时），不崩溃。
+5. 本地 preset（ollama/lmstudio）落盘条目含占位 `api_key`。magpie 写连接与 `mode: none`，不写占位 key。doctor/models 对连不上的本地服务给出 error 状态，不崩溃。
 6. preset 数据完整性单测：transport 合法、id 唯一且合语法、env 名格式、gemini-api 无 base_url、base_url 协议规则。
 7. preset 生成的 source 与同连接手写 source 在 `discoverAll` 下结果一致（注入 lister 对比测试）；且准入链完整：CLI preset 生成的 source 发现→存候选成功、激活被拒且不落盘（交互/非交互一致）。
 8. 模式互斥：`--preset` 与 `--models`/`--activate`/`--interactive`/孤儿 `--as` 同用报错；`--preset` 路径零 lister/生成调用（计数断言）；`witan presets` 不读配置不联网（离线可跑）。
