@@ -11,8 +11,21 @@
  * Local no-auth presets write a placeholder literal (not a secret);
  * subscription CLI presets write no api_key at all.
  */
-import type { ParticipantConfig } from '../config/types.js';
+import type { AuthDeclaration, ConnectionConfig, ParticipantConfig } from '../config/types.js';
 import type { RawConfigFile } from '../config/edit.js';
+import { getProfile } from '../gateway/profiles.js';
+
+/**
+ * Gateway preset connection. The endpoint is an origin. Auth is one of
+ * the four states: loopback writes explicit `none`; anything else writes
+ * `unknown` until the user points it at a bearer credential from
+ * `witan auth add-api-key`. No placeholder key is written.
+ */
+export interface PresetConnection {
+  endpoint: string;
+  wire_protocol: 'chat';
+  route_profile: string;
+}
 
 export interface ProviderPreset {
   id: string;
@@ -23,6 +36,8 @@ export interface ProviderPreset {
   api_key_env?: string;
   /** Local endpoint whose default server ignores credentials; a placeholder literal is written. */
   local?: boolean;
+  /** When set, instantiation writes connections + auth and a gateway participant. */
+  connection?: PresetConnection;
   note?: string;
 }
 
@@ -94,14 +109,36 @@ export const PRESETS: ProviderPreset[] = [
   {
     id: 'magpie',
     name: 'Magpie gateway (local subscriptions as APIs)',
-    transport: 'openai-compatible',
-    base_url: 'http://127.0.0.1:3425/v1',
-    local: true,
-    note: 'Requires the magpie gateway running on this machine (default 127.0.0.1:3425). Model names are gateway names (codex/<model>, claude/<model>); the gateway holds your logins — witan never sees them, and no upstream credential is ever imported. The placeholder key satisfies the SDK; loopback requests need no valid gateway credential. If you access the gateway remotely or via a shared path, replace it with a ${MAGPIE_GATEWAY_KEY} reference and use the corresponding address. Chat receipts record the usage the endpoint actually returns; missing usage stays unknown and is never stored as zero. This preset does not set receipt_source. A custom base URL records source unknown; receipt_source cannot relabel that transport result. The served subscription is unverified; a shared model prefix does NOT imply a shared account pool, so no quota_group is inferred — set one yourself only if you know the accounts share a pool.',
+    transport: 'gateway',
+    connection: {
+      endpoint: 'http://127.0.0.1:3425',
+      wire_protocol: 'chat',
+      route_profile: 'openai-chat-v1',
+    },
+    note: 'Requires the magpie gateway (default 127.0.0.1:3425). Writes a chat connection and a gateway participant. Loopback auth is explicit none: witan sends no gateway key and does not read magpie config files. For any other address, the auth entry stays unknown until you add a bearer with `witan auth add-api-key` and point the connection at that credential. Model names are gateway names; none is special-cased. Quotas and X-Magpie-Provider / X-Magpie-Model are shown as magpie reported them. Pool attribution stays unknown, and a shared model prefix does not infer quota_group.',
   },
 ];
 
-const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock'];
+const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'];
+
+/** 127.0.0.0/8, localhost, and ::1. Magpie's default listener is 127.0.0.1. */
+export function isLoopbackEndpoint(endpoint: string): boolean {
+  const host = new URL(endpoint).hostname.toLowerCase();
+  if (host === 'localhost' || host === '::1') return true;
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  return nums[0] === 127 && nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+}
+
+/**
+ * Four-state auth for a gateway preset endpoint. Loopback is explicit
+ * no-auth. Any other host is `unknown` (not admissible) until the user
+ * replaces it with a bearer credential ref. Never a placeholder key.
+ */
+export function authDeclarationForEndpoint(endpoint: string): AuthDeclaration {
+  return isLoopbackEndpoint(endpoint) ? { mode: 'none' } : { mode: 'unknown' };
+}
 
 /** Integrity rules for the built-in catalog (spec acceptance 5). Throws on the first violation. */
 export function validatePresets(presets: ProviderPreset[] = PRESETS): void {
@@ -122,6 +159,42 @@ export function validatePresets(presets: ProviderPreset[] = PRESETS): void {
     if (p.local && p.api_key_env !== undefined) {
       throw new Error(`Preset "${p.id}": local presets must not declare api_key_env`);
     }
+    if (p.local && p.connection !== undefined) {
+      throw new Error(`Preset "${p.id}": a connection preset is not a placeholder-key local preset`);
+    }
+    if (p.connection !== undefined) {
+      if (p.transport !== 'gateway') throw new Error(`Preset "${p.id}": a connection preset must use transport gateway`);
+      if (p.base_url !== undefined || p.api_key_env !== undefined) {
+        throw new Error(`Preset "${p.id}": a connection preset must not set base_url or api_key_env`);
+      }
+      if (p.connection.wire_protocol !== 'chat') {
+        throw new Error(`Preset "${p.id}": production generation is chat only`);
+      }
+      let profile;
+      try {
+        profile = getProfile(p.connection.route_profile);
+      } catch {
+        throw new Error(`Preset "${p.id}": unknown route profile "${p.connection.route_profile}"`);
+      }
+      if (profile.wireProtocol !== 'chat') {
+        throw new Error(`Preset "${p.id}": route profile "${p.connection.route_profile}" is not chat`);
+      }
+      let url: URL;
+      try {
+        url = new URL(p.connection.endpoint);
+      } catch {
+        throw new Error(`Preset "${p.id}": connection endpoint is not a URL`);
+      }
+      if (url.pathname !== '/' && url.pathname !== '') {
+        throw new Error(`Preset "${p.id}": connection endpoint must be an origin`);
+      }
+      const isLocal = isLoopbackEndpoint(p.connection.endpoint);
+      if (url.protocol !== 'https:' && !(isLocal && url.protocol === 'http:')) {
+        throw new Error(`Preset "${p.id}": connection endpoint must be https (http only for loopback)`);
+      }
+    } else if (p.transport === 'gateway') {
+      throw new Error(`Preset "${p.id}": transport gateway requires a connection`);
+    }
     if (p.base_url !== undefined) {
       const url = new URL(p.base_url);
       const isLocal = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
@@ -136,8 +209,9 @@ export function findPreset(id: string): ProviderPreset | undefined {
   return PRESETS.find((p) => p.id === id);
 }
 
-/** The participant entry a preset instantiates to. Connection fields only. */
-export function presetEntry(preset: ProviderPreset): ParticipantConfig {
+/** The participant entry a preset instantiates to. `id` is the written participant name. */
+export function presetEntry(preset: ProviderPreset, id: string = preset.id): ParticipantConfig {
+  if (preset.connection) return { transport: 'gateway', connection: id };
   const entry: ParticipantConfig = { transport: preset.transport };
   if (preset.base_url !== undefined) entry.base_url = preset.base_url;
   if (preset.api_key_env !== undefined) entry.api_key = '${' + preset.api_key_env + '}';
@@ -149,6 +223,10 @@ export interface Instantiation {
   id: string;
   preset: ProviderPreset;
   entry: ParticipantConfig;
+  /** Present when the preset writes a connection. Keyed by the participant id. */
+  connections?: Record<string, ConnectionConfig>;
+  /** Present with `connections`. Loopback is `none`; other hosts are `unknown`. */
+  auth?: Record<string, AuthDeclaration>;
 }
 
 /**
@@ -173,10 +251,43 @@ export function planInstantiation(rawFile: RawConfigFile, presetId: string, asNa
   if (Object.prototype.hasOwnProperty.call(participants, id)) {
     throw new Error(`Participant "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
   }
-  return { id, preset, entry: presetEntry(preset) };
+  const entry = presetEntry(preset, id);
+  if (!preset.connection) return { id, preset, entry };
+  const connections = rawFile.raw.connections;
+  if (connections !== undefined && (typeof connections !== 'object' || connections === null || Array.isArray(connections))) {
+    throw new Error('connections section is not a mapping; refusing to edit');
+  }
+  if (connections !== undefined && Object.prototype.hasOwnProperty.call(connections, id)) {
+    throw new Error(`Connection "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
+  }
+  const authMap = rawFile.raw.auth;
+  if (authMap !== undefined && (typeof authMap !== 'object' || authMap === null || Array.isArray(authMap))) {
+    throw new Error('auth section is not a mapping; refusing to edit');
+  }
+  if (authMap !== undefined && Object.prototype.hasOwnProperty.call(authMap, id)) {
+    throw new Error(`Auth "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
+  }
+  const connection: ConnectionConfig = {
+    endpoint: preset.connection.endpoint,
+    wire_protocol: preset.connection.wire_protocol,
+    route_profile: preset.connection.route_profile,
+    auth_ref: id,
+  };
+  return {
+    id,
+    preset,
+    entry,
+    connections: { [id]: connection },
+    auth: { [id]: authDeclarationForEndpoint(preset.connection.endpoint) },
+  };
 }
 
 export function presetAuthLabel(preset: ProviderPreset): string {
+  if (preset.connection) {
+    return authDeclarationForEndpoint(preset.connection.endpoint).mode === 'none'
+      ? 'loopback (no auth)'
+      : 'unknown until a bearer credential is added';
+  }
   if (preset.api_key_env) return '${' + preset.api_key_env + '}';
   if (preset.local) return 'local (no auth)';
   return 'subscription login';
@@ -191,6 +302,7 @@ export async function runPresetsCommand(opts: { json?: boolean }): Promise<void>
       if (p.base_url !== undefined) out.base_url = p.base_url;
       if (p.api_key_env !== undefined) out.api_key_env = p.api_key_env;
       if (p.local) out.local = true;
+      if (p.connection) out.connection = p.connection;
       if (p.note !== undefined) out.note = p.note;
       return out;
     }), null, 2));
@@ -200,7 +312,8 @@ export async function runPresetsCommand(opts: { json?: boolean }): Promise<void>
   console.log('  witan models --preset <id> [--as <name>]\n');
   for (const p of PRESETS) {
     console.log(`${p.id}  ${p.name}`);
-    console.log(`      transport: ${p.transport}  endpoint: ${p.base_url ?? '(built-in)'}  auth: ${presetAuthLabel(p)}`);
+    const endpoint = p.connection?.endpoint ?? p.base_url ?? '(built-in)';
+    console.log(`      transport: ${p.transport}  endpoint: ${endpoint}  auth: ${presetAuthLabel(p)}`);
     if (p.note) console.log(`      ${p.note}`);
   }
 }

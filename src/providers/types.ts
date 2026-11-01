@@ -134,6 +134,13 @@ export interface ProviderReceipt {
    * receipt with this absent is 「上游是否报告未知」.
    */
   upstreamReported?: boolean;
+  /**
+   * Identity headers the gateway attached (`X-Magpie-Provider` /
+   * `X-Magpie-Model`). Gateway-reported, not proof of who served the
+   * call, and not a pool verification. Absent when the response had
+   * neither header.
+   */
+  gatewayReported?: { provider?: string; model?: string };
 }
 
 /**

@@ -1,9 +1,11 @@
+import { createServer } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, chmodSync, statSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { lookupCatalog, resolveReasoningEffort, catalogModelsForTransport } from './catalog.js';
-import { discoverAll, defaultListers, type TransportListers } from './discovery.js';
+import { discoverAll, defaultListers, deriveSources, type TransportListers } from './discovery.js';
+import { getProfile } from '../gateway/profiles.js';
 import { parseSelections, participantIdFor, buildSave, runModelsCommand, type Selection } from './command.js';
 import { editConfigText, writeConfigAtomic, inheritConnection, readRawConfig, rawParticipant, type RawConfigFile } from '../config/edit.js';
 import { loadConfig, validateConfig } from '../config/loader.js';
@@ -81,6 +83,7 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   openaiCompatible: async () => ({ status: 'ok', models: ['gpt-6.1-sol', 'other-model'] }),
   gemini: async () => ({ status: 'no_auth', detail: 'models list rejected (HTTP 403)' }),
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
+  gateway: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 
@@ -736,37 +739,97 @@ describe('magpie preset flow (S2)', () => {
     const raw = { participants: { magpie: { transport: 'openai-compatible', base_url: 'http://127.0.0.1:3425/v1', api_key: 'local' } } };
     expect(participantIdFor(raw, { source: 'magpie', model: 'codex/gpt-6.1-sol' })).toBe('magpie-codex-gpt-6.1-sol');
   });
-  it('saves gateway models as openai-compatible participants, activates offline, infers no quota_group', async () => {
-    const text = [
+  it('saves magpie models as gateway participants on the preset connection', async () => {
+    const doc = [
       'version: 1',
       'participants:',
-      '  magpie: { transport: openai-compatible, base_url: "http://127.0.0.1:3425/v1", api_key: local }',
-      'roles: { deliberators: [magpie], decider: magpie, summarizer: magpie, verifier: magpie }',
+      '  m1: { transport: mock }',
+      '  magpie: { transport: gateway, connection: magpie }',
+      'roles: { deliberators: [m1], decider: m1, summarizer: m1, verifier: m1 }',
+      'connections:',
+      '  magpie:',
+      '    endpoint: http://127.0.0.1:3425',
+      '    wire_protocol: chat',
+      '    route_profile: openai-chat-v1',
+      '    auth_ref: magpie',
+      'auth:',
+      '  magpie: { mode: none }',
       '',
     ].join('\n');
-    const rawFile = rawFileOf(text);
+    const rawFile = rawFileOf(doc);
     const cfg = loadConfig(rawFile.path);
     const listers = stubListers({
-      openaiCompatible: async (profile) => profile.baseUrl?.includes('3425')
-        ? { status: 'ok', models: ['codex/gpt-6.1-sol', 'codex/gpt-5.6-sol'] }
-        : { status: 'ok', models: ['gpt-6.1-sol'] },
+      gateway: async () => ({ status: 'ok', models: ['astra', 'codex/gpt-6.1-sol'] }),
     });
-    const discoveries = await discoverAll(cfg, listers);
+    const discoveries = await discoverAll(cfg, listers, { exists: () => false, bearer: () => { throw new Error('no credential'); } });
     const mag = discoveries.find((d) => d.source === 'magpie')!;
     expect(mag.status).toBe('ok');
+    expect(mag.transport).toBe('gateway');
     expect(mag.admitted).toBe(true);
-    expect(mag.models.map((m) => m.model)).toEqual(['codex/gpt-6.1-sol', 'codex/gpt-5.6-sol']);
-    const plan = buildSave(rawFile, discoveries, [{ source: 'magpie', model: 'codex/gpt-6.1-sol' }], true, cfg);
-    expect(plan.savedIds).toEqual(['magpie-codex-gpt-6.1-sol']);
-    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol']).toMatchObject({
-      transport: 'openai-compatible',
-      base_url: 'http://127.0.0.1:3425/v1',
-      api_key: 'local',
-      model: 'codex/gpt-6.1-sol',
+    expect(mag.models.map((m) => m.model).sort()).toEqual(['astra', 'codex/gpt-6.1-sol']);
+    const plan = buildSave(rawFile, discoveries, [
+      { source: 'magpie', model: 'codex/gpt-6.1-sol' },
+      { source: 'magpie', model: 'astra' },
+    ], true, cfg);
+    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol']).toEqual({
+      transport: 'gateway', connection: 'magpie', model: 'codex/gpt-6.1-sol',
     });
-    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol'].quota_group).toBeUndefined();
-    expect(plan.newParticipants['magpie-codex-gpt-6.1-sol'].receipt_source).toBeUndefined();
-    expect(plan.roles?.deliberators).toEqual(['magpie-codex-gpt-6.1-sol']);
+    // astra is a model name, not a special participant shape.
+    expect(plan.newParticipants['magpie-astra']).toEqual({
+      transport: 'gateway', connection: 'magpie', model: 'astra',
+    });
+    expect(plan.newParticipants['magpie-astra'].quota_group).toBeUndefined();
+    expect(plan.newParticipants['magpie-astra'].receipt_source).toBeUndefined();
+    expect(plan.newParticipants['magpie-astra'].api_key).toBeUndefined();
+    expect(plan.roles?.deliberators.sort()).toEqual(['magpie-astra', 'magpie-codex-gpt-6.1-sol']);
+  });
+  it('gateway discovery lists GET /v1/models and leaves the chat route profile unchanged', async () => {
+    expect(getProfile('openai-chat-v1').routes.map((r) => `${r.incoming.method} ${r.incoming.path}`))
+      .toEqual(['POST /v1/chat/completions']);
+    const sentinel = 'WITAN_MAGPIE_SECRET_SENTINEL_7c2e';
+    const seen: Array<{ method: string | undefined; url: string | undefined; auth: string | undefined; host: string | undefined }> = [];
+    const server = createServer((req, res) => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        auth: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+        host: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 'astra', secret: sentinel },
+          { id: 'codex/gpt-6.1-sol', owned_by: sentinel },
+        ],
+        accessToken: sentinel,
+      }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('bind failed');
+    try {
+      const cfg = {
+        version: 1,
+        participants: { magpie: { transport: 'gateway', connection: 'magpie' } },
+        roles: { deliberators: ['magpie'], decider: 'magpie', summarizer: 'magpie', verifier: 'magpie' },
+        connections: {
+          magpie: { endpoint: `http://127.0.0.1:${address.port}`, wire_protocol: 'chat', route_profile: 'openai-chat-v1', auth_ref: 'magpie' },
+        },
+        auth: { magpie: { mode: 'none' as const } },
+      };
+      const [profile] = deriveSources(cfg);
+      expect(profile.authState).toBe('no-auth');
+      expect(profile.apiKey).toBeUndefined();
+      const result = await defaultListers.gateway(profile);
+      expect(result).toEqual({ status: 'ok', models: ['astra', 'codex/gpt-6.1-sol'] });
+      expect(seen.map((hit) => `${hit.method} ${hit.url}`)).toEqual(['GET /v1/models']);
+      expect(seen[0].auth).toBeUndefined();
+      expect(seen[0].host).toBe(`127.0.0.1:${address.port}`);
+      expect(JSON.stringify(result)).not.toContain(sentinel);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
   });
   it('lists gateway-shaped /v1/models through the real openai-compatible lister', async () => {
     const body = { data: [{ id: 'claude/opus-5.5' }, { id: 'codex/gpt-6.1-sol' }], object: 'list' };

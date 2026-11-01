@@ -31,10 +31,10 @@
 
 ### Changed
 
-- 统一 API spec 仍是 draft。`docs/protocols/unified-api-access.md` 的生产就绪验收（UAA-L01–L20）里，UAA-L05、UAA-L06、UAA-L15 已满足，UAA-L19 改为范围外（生产生成仅 chat，不是 responses / anthropic / gemini 已实现）。仍未满足的是 UAA-L08、UAA-L11、UAA-L16、UAA-L17、UAA-L18。ROADMAP / README 指向该清单，不把 S0–S4 写成生产接入已就绪。
+- 统一 API spec 仍是 draft。`docs/protocols/unified-api-access.md` 的生产就绪验收（UAA-L01–L20）里，UAA-L05、UAA-L06、UAA-L11、UAA-L15 已满足，UAA-L19 改为范围外（生产生成仅 chat，不是 responses / anthropic / gemini 已实现）。UAA-L11 是 magpie 预设改走 `connection` + 四态 auth，不是生产批准。仍未满足的是 UAA-L08、UAA-L16、UAA-L17、UAA-L18。ROADMAP / README 指向该清单，不把 S0–S4 写成生产接入已就绪。
 - 回执展示把「回执未报」「上游未报」「上游是否报告未知」分成三个独立事实，不收成互斥枚举。chat JSON 的布尔字段 `upstream_reported` 才证明上游报了或没报模型名；网关回执没有这份元数据时，上游是否报告为未知。
 - 回执 `source` 由传输判定。`receipt_source` 仍可写在旧配置里，但不能改写来源：`gateway` 恒为 `gateway`；`openai-compatible` 只在默认端点（没有自定义 `base_url`、也没有 `OPENAI_BASE_URL`）时为 `direct`，否则为 `unknown`。
-- magpie 预设说明不再声称用量未入账，也不再说手写 `receipt_source: gateway` 能改来源。openai-compatible 回执记下端点实际返回的 usage，缺失保持未知；预设不写 `receipt_source`，自定义 base URL 的来源是 `unknown`。
+- `witan models --preset magpie` 写入 chat 连接、四态 auth（本机 `mode: none`；其它地址 `mode: unknown`，直到用既有 `witan auth add-api-key` 加上 bearer）和 `transport: gateway` 的参与者。不写占位 `api_key`，不读 magpie 的配置文件。发现请求连接 origin 的 `GET /v1/models`，不放宽 host 转发白名单。配额展示 magpie `GET /v1/magpie/quotas?kept=1` 报告的窗口（`used`、`resetsAt`、`unit`，以及存在时的 `limit` 与 `balance`；源码没有 `remaining`），池状态保持 `unknown`，且不拦截调用。回执记下 `X-Magpie-Provider` / `X-Magpie-Model`，标为网关所报。旧的 openai-compatible magpie 配置仍能加载。
 - v2 CLI 在模型调用数之后打印回执和配额池（与 v1 同一套展示）。MCP v2 结果外层有 `receipts`，字段来自结果上的 `usage` 账本；没有账本的旧结果投影为 `[]`。
 
 ## [0.7.0] - 2026-10-31

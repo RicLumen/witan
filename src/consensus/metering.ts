@@ -298,6 +298,11 @@ export interface AttemptUsage {
    * transport had no such metadata. Not a display-label enum.
    */
   upstreamReported?: boolean;
+  /**
+   * Gateway identity headers copied off the receipt
+   * (`X-Magpie-Provider` / `X-Magpie-Model`). Not pool verification.
+   */
+  gatewayReported?: { provider?: string; model?: string };
 }
 
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
@@ -363,6 +368,16 @@ export async function meteredCall(
       usage.reportedModel = r.reportedModel;
       usage.gatewayVisibility = r.source;
       if (typeof r.upstreamReported === 'boolean') usage.upstreamReported = r.upstreamReported;
+      if (r.gatewayReported) {
+        const provider = typeof r.gatewayReported.provider === 'string' && r.gatewayReported.provider.trim()
+          ? r.gatewayReported.provider : undefined;
+        const model = typeof r.gatewayReported.model === 'string' && r.gatewayReported.model.trim()
+          ? r.gatewayReported.model : undefined;
+        if (provider || model) usage.gatewayReported = {
+          ...(provider ? { provider } : {}),
+          ...(model ? { model } : {}),
+        };
+      }
       if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
       if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
       // S1 round-1 P2-3: external usage numbers enter the budget only

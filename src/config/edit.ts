@@ -16,7 +16,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { readFileSync, writeFileSync, renameSync, existsSync, rmSync, statSync, chmodSync, openSync, closeSync } from 'node:fs';
 import { parse, parseDocument, stringify, isMap, type YAMLMap } from 'yaml';
-import { DEFAULT_CONFIG, type ParticipantConfig, type RolesConfig, type WitanConfig } from './types.js';
+import { DEFAULT_CONFIG, type AuthDeclaration, type ConnectionConfig, type ParticipantConfig, type RolesConfig, type WitanConfig } from './types.js';
 import { expandEnv, validateConfig, defaultConfigPath } from './loader.js';
 
 export interface RawConfigFile {
@@ -55,6 +55,7 @@ export function inheritConnection(source: ParticipantConfig): ParticipantConfig 
   const out: ParticipantConfig = { transport: source.transport };
   if (source.base_url !== undefined) out.base_url = source.base_url;
   if (source.api_key !== undefined) out.api_key = source.api_key;
+  if (source.connection !== undefined) out.connection = source.connection;
   if (source.quota !== undefined) out.quota = source.quota;
   if (source.quota_group !== undefined) out.quota_group = source.quota_group;
   if (source.free_tier !== undefined) out.free_tier = source.free_tier;
@@ -72,6 +73,10 @@ export interface ConfigEdits {
   newParticipants?: Record<string, ParticipantConfig>;
   /** Existing participants; only the named fields are touched. */
   patchParticipants?: Record<string, ParticipantPatch>;
+  /** Connection entries that do not exist yet. Existing keys are refused. */
+  newConnections?: Record<string, ConnectionConfig>;
+  /** Auth declarations that do not exist yet. Existing keys are refused. */
+  newAuth?: Record<string, AuthDeclaration>;
   roles?: RolesConfig;
 }
 
@@ -81,7 +86,7 @@ const lineStart = (text: string, offset: number) => text.lastIndexOf('\n', offse
 const indentAt = (text: string, offset: number) => offset - lineStart(text, offset);
 const scalarText = (value: string, flow = false) => flow ? JSON.stringify(value) : stringify(value).replace(/\n$/, '');
 
-function blockEntry(id: string, entry: ParticipantConfig, indent: number): string {
+function blockEntry(id: string, entry: object, indent: number): string {
   const pad = ' '.repeat(indent);
   const body = stringify(entry).replace(/\n$/, '');
   const bodyIndented = body.split('\n').map((l) => ' '.repeat(indent + 2) + l).join('\n');
@@ -138,12 +143,59 @@ function flowInsert(text: string, mapValueEnd: number): { pos: number; needsComm
   return { pos, needsComma };
 }
 
+/**
+ * Insert new keys into a top-level mapping, or append the section.
+ * Existing keys are refused: instantiation never overwrites.
+ */
+function queueMapInserts(
+  text: string,
+  doc: ReturnType<typeof parseDocument>,
+  splices: Splice[],
+  appends: string[],
+  section: string,
+  entries: [string, object][],
+): void {
+  if (entries.length === 0) return;
+  const node = doc.getIn([section], true) as YAMLMap | undefined;
+  if (node !== undefined && !isMap(node)) {
+    throw new Error(`${section} section is not a mapping; refusing to edit`);
+  }
+  if (node && isMap(node)) {
+    for (const [id] of entries) {
+      if (findPair(node, id)) throw new Error(`${section} entry "${id}" already exists; refusing to overwrite`);
+    }
+    const firstKeyIndent = node.items.length > 0 ? indentAt(text, rangeOf(node.items[0].key)[0]) : 2;
+    if (node.flow) {
+      const [, ve] = rangeOf(node);
+      const inner = entries
+        .map(([id, e]) => `${scalarText(id, true)}: ${stringify(e, { collectionStyle: 'flow' }).replace(/\n$/, '')}`)
+        .join(', ');
+      const ins = flowInsert(text, ve);
+      splices.push({ start: ins.pos, end: ins.pos, text: ins.needsComma && node.items.length > 0 ? `, ${inner}` : inner });
+    } else if (node.items.length === 0) {
+      const [vs, ve] = rangeOf(node);
+      const body = entries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+      splices.push({ start: vs, end: replaceEnd(text, vs, ve), text: `\n${body}` });
+    } else {
+      const [, ve] = rangeOf(node);
+      const body = entries.map(([id, e]) => blockEntry(id, e, firstKeyIndent)).join('\n');
+      splices.push({ ...insertLinesAt(text, ve, body), ord: 1 });
+    }
+  } else {
+    const body = entries.map(([id, e]) => blockEntry(id, e, 2)).join('\n');
+    appends.push(`${section}:\n${body}`);
+  }
+}
+
 /** Apply edits as source splices; untouched bytes are preserved exactly. */
 export function editConfigText(text: string, edits: ConfigEdits): string {
   const doc = parseDocument(text);
   if (doc.errors.length > 0) throw new Error(`Config YAML parse error: ${doc.errors[0].message}`);
   const splices: Splice[] = [];
   const appends: string[] = [];
+
+  queueMapInserts(text, doc, splices, appends, 'connections', Object.entries(edits.newConnections ?? {}));
+  queueMapInserts(text, doc, splices, appends, 'auth', Object.entries(edits.newAuth ?? {}));
 
   const participantsNode = doc.getIn(['participants'], true) as YAMLMap | undefined;
   const newEntries = Object.entries(edits.newParticipants ?? {});
@@ -321,6 +373,14 @@ export function editConfigText(text: string, edits: ConfigEdits): string {
     for (const [id, entry] of newEntries) expected.participants[id] = entry;
   }
   if (edits.roles) expected.roles = edits.roles;
+  if (edits.newConnections && Object.keys(edits.newConnections).length > 0) {
+    expected.connections ??= {};
+    Object.assign(expected.connections, edits.newConnections);
+  }
+  if (edits.newAuth && Object.keys(edits.newAuth).length > 0) {
+    expected.auth ??= {};
+    Object.assign(expected.auth, edits.newAuth);
+  }
   if (!isDeepStrictEqual(parse(out), expected)) {
     throw new Error('Config edit changed YAML semantics; refusing to write');
   }

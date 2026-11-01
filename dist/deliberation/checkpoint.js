@@ -260,7 +260,23 @@ function validateReceipt(v, field) {
     if (o.upstreamReported !== undefined && typeof o.upstreamReported !== 'boolean') {
         fail(`${field}.upstreamReported must be a boolean when present`);
     }
+    validateGatewayReported(o.gatewayReported, field);
     return v;
+}
+/** X-Magpie-* identity copied onto a receipt. Unknown keys are refused. */
+function validateGatewayReported(v, field) {
+    if (v === undefined)
+        return;
+    if (!isObj(v))
+        fail(`${field}.gatewayReported must be an object when present`);
+    if (Object.keys(v).some((k) => k !== 'provider' && k !== 'model')) {
+        fail(`${field}.gatewayReported has an unknown field`);
+    }
+    for (const k of ['provider', 'model']) {
+        if (v[k] !== undefined && (typeof v[k] !== 'string' || !v[k].trim())) {
+            fail(`${field}.gatewayReported.${k} must be a non-empty string when present`);
+        }
+    }
 }
 function optReceipt(v, field) {
     if (v === undefined)
@@ -776,6 +792,7 @@ export function validateV2CheckpointState(v, phase) {
             fail(`v2 state.usage[${i}].responseId must be a string when present`);
         if (uu.upstreamReported !== undefined && typeof uu.upstreamReported !== 'boolean')
             fail(`v2 state.usage[${i}].upstreamReported must be a boolean when present`);
+        validateGatewayReported(uu.gatewayReported, `v2 state.usage[${i}]`);
     }
     validateRiskList(v.risks, 'v2 state.risks');
     validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');

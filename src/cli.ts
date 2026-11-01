@@ -185,6 +185,7 @@ program
       for (const line of receiptLines) console.log(`  ${line}`);
     }
     printQuotaPools(config, ledger);
+    await printMagpieQuotaStatus(config);
 
     if (opts.output) {
       writeFileSync(opts.output, JSON.stringify(result, null, 2));
@@ -217,17 +218,27 @@ program
   .action(async (opts) => {
     const { resolveParticipants, withProviderScope } = await import('./providers/factory.js');
     const config = loadConfig(opts.config);
-    const ids = [...new Set(Object.keys(config.participants))];
+    const skipped: string[] = [];
+    const ids: string[] = [];
+    for (const id of Object.keys(config.participants)) {
+      const participant = config.participants[id];
+      // A gateway connection source has no model until `witan models`
+      // saves one. Constructing it throws; it is not a runnable check.
+      if (participant?.transport === 'gateway' && !participant.model) skipped.push(id);
+      else ids.push(id);
+    }
     await withProviderScope(async () => {
-      const resolved = await resolveParticipants(ids, config.participants, gatewayCreateProvider(config));
+      const resolved = ids.length === 0 ? [] : await resolveParticipants(ids, config.participants, gatewayCreateProvider(config));
       console.log('Availability is preflight only — a passing check does not guarantee');
       console.log('login, subscription tier, or generation quota at call time.\n');
+      for (const id of skipped) console.log(`SKIP ${id} (gateway source, no model yet)`);
       for (const r of resolved) {
         const mark = r.status.available ? 'OK  ' : 'FAIL';
         console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
         console.log(`      ${r.status.detail ?? r.status.reason ?? ''}`);
       }
     });
+    await printMagpieQuotaStatus(config);
   });
 
 program
@@ -433,6 +444,15 @@ program
     });
   });
 
+/** After the run. A magpie read failure is a status line, not a failed run. */
+async function printMagpieQuotaStatus(config: import('./config/types.js').WitanConfig): Promise<void> {
+  const { magpieQuotaStatusLines } = await import('./providers/api/magpie-quota.js');
+  const lines = await magpieQuotaStatusLines(config);
+  if (lines.length === 0) return;
+  console.log('\nMagpie quotas (reported by magpie, pool unknown, does not gate calls):');
+  for (const line of lines) console.log(`  ${line}`);
+}
+
 function printQuotaPools(
   config: import('./config/types.js').WitanConfig,
   ledger?: import('./deliberation/scheduler.js').QuotaLedger,
@@ -530,6 +550,7 @@ async function runDeliberateV2(
     for (const line of receiptLines) console.log(`  ${line}`);
   }
   printQuotaPools(config, ledger);
+  await printMagpieQuotaStatus(config);
 
   if (opts.output) {
     writeFileSync(opts.output, JSON.stringify(result, null, 2));

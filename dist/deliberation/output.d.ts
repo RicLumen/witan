@@ -152,6 +152,8 @@ export interface V1ReceiptEntry {
     receiptUnreported: boolean;
     upstreamUnreported: boolean;
     upstreamReportUnknown: boolean;
+    /** Gateway response headers, when the receipt carried them. */
+    gatewayReported?: ProviderReceipt['gatewayReported'];
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export declare function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[];
@@ -175,6 +177,11 @@ export interface LedgerReceiptRow {
     reportedReasoningTokens?: number;
     upstreamAttempts?: number;
     upstreamReported?: boolean;
+    /** Copied from the receipt. Gateway-reported identity, not verification. */
+    gatewayReported?: {
+        provider?: string;
+        model?: string;
+    };
 }
 /** MCP / CLI projection of one ledger row. Fields copy the row; they are not recomputed usage. */
 export interface V2ReceiptEntry {
@@ -196,6 +203,10 @@ export interface V2ReceiptEntry {
     upstreamUnreported: boolean;
     upstreamReportUnknown: boolean;
     ok: boolean;
+    gatewayReported?: {
+        provider?: string;
+        model?: string;
+    };
 }
 /** Project the v2 attempt ledger. Missing ledger (older results) is an empty list, not fabricated rows. */
 export declare function collectV2Receipts(usage: readonly LedgerReceiptRow[] | undefined): V2ReceiptEntry[];
