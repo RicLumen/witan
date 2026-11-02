@@ -12,6 +12,8 @@ export interface RefreshResult {
     refreshToken?: string;
     idToken?: string;
     expiresAt?: string;
+    /** Present when the refresher replaced the granted scope list. */
+    scopes?: string[];
 }
 /** Profile-specific refresh. Throws AuthError with the Q3 taxonomy. */
 export interface TokenRefresher {

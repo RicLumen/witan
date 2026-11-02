@@ -14,6 +14,7 @@ import { ClaudeCodeProvider } from './cli/claude-code.js';
 import { GeminiApiProvider } from './api/gemini.js';
 import { OpenAICompatibleProvider } from './api/openai-compatible.js';
 import { GatewayApiProvider } from './api/gateway.js';
+import { OpenAIResponsesProvider } from './api/openai-responses.js';
 import { MockProvider } from './mock.js';
 import { createGatewayClient } from '../gateway/client.js';
 import { compileRoutes } from '../gateway/routes.js';
@@ -70,6 +71,24 @@ function gatewayAuthLabel(auth: ResolvedAuth): string {
  * send: chat fails closed, and availability is no_auth — the same
  * shape as an empty API key on the other API transports.
  */
+function inadmissibleResponsesProvider(id: string, model: string, detail: string): AIProvider {
+  const status: ProviderStatus = { available: false, reason: 'no_auth', detail };
+  return {
+    name: id,
+    transport: 'openai-responses',
+    model,
+    toolPolicy: 'disabled',
+    async chat() {
+      throwIfAborted();
+      throw new Error(detail);
+    },
+    async checkAvailability(options?: { signal?: AbortSignal }) {
+      throwIfAborted(currentSignal(options?.signal));
+      return status;
+    },
+  };
+}
+
 function inadmissibleGatewayProvider(id: string, model: string, detail: string): AIProvider {
   const status: ProviderStatus = { available: false, reason: 'no_auth', detail };
   return {
@@ -265,6 +284,89 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
       });
       break;
     }
+    case 'openai-responses': {
+      if (!gatewayCtx) {
+        throw new Error(
+          `Participant "${id}": transport "openai-responses" requires a gateway context (connections + auth + credential store). ` +
+          'Build one with buildGatewayContext(config) and pass it to createProvider.'
+        );
+      }
+      const connectionName = cfg.connection;
+      if (!connectionName) throw new Error(`Participant "${id}": transport "openai-responses" requires a "connection".`);
+      const conn = gatewayCtx.connections[connectionName];
+      if (!conn) throw new Error(`Participant "${id}": connection "${connectionName}" is not declared in config.connections.`);
+      if (!cfg.model) throw new Error(`Participant "${id}": transport "openai-responses" requires a "model".`);
+      const credentialExists = (ref: { store: string; id: string }) => {
+        try {
+          return gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
+        } catch (err) {
+          if (err instanceof AuthError && err.code === 'AUTH_CONFIG_INVALID') return false;
+          throw err;
+        }
+      };
+      const resolved = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+      if (resolved.auth.state !== 'configured') {
+        const detail = `Participant "${id}": connection "${connectionName}" is not admissible (auth state ${gatewayAuthLabel(resolved.auth)}).`;
+        provider = inadmissibleResponsesProvider(id, cfg.model, detail);
+        break;
+      }
+      if (resolved.wireProtocol !== 'responses' || resolved.routeProfile !== 'openai-responses-v1') {
+        throw new Error(`Participant "${id}": transport "openai-responses" requires wire responses and profile openai-responses-v1.`);
+      }
+      if (conn.visibility !== 'direct' || conn.capability?.generation !== 'responses') {
+        throw new Error(`Participant "${id}": openai-responses requires visibility direct and capability.generation responses.`);
+      }
+      let origin: URL;
+      try {
+        origin = new URL(conn.endpoint);
+      } catch {
+        throw new Error(`Participant "${id}": openai-responses endpoint must be https://api.openai.com`);
+      }
+      if (origin.origin !== 'https://api.openai.com' || origin.username || origin.password || (origin.pathname !== '/' && origin.pathname !== '') || origin.search || origin.hash) {
+        throw new Error(`Participant "${id}": openai-responses endpoint must be https://api.openai.com`);
+      }
+      const profile = getProfile(resolved.routeProfile);
+      const route = profile.routes.find((r) => r.incoming.method === 'POST' && r.incoming.path === '/v1/responses' && r.upstream.path === '/v1/responses');
+      if (!route || profile.identityHeaders?.includes('chatgpt-account-id')) {
+        throw new Error(`Participant "${id}": route profile "${resolved.routeProfile}" is not the official responses route.`);
+      }
+      const loaded = gatewayCtx.store.load({ store: 'witan', id: resolved.auth.credentialRef.id });
+      const kind = loaded?.value?.kind === 'api-key' ? 'api-key' : 'oauth';
+      const injector = managerToInjector(gatewayCtx.manager, resolved.auth.credentialRef, resolved.auth.scheme, []);
+      const checkConnection = async (): Promise<ProviderStatus> => {
+        const current = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+        const verdict = checkConnectionAdmissible(current, (ref) => {
+          const record = gatewayCtx.store.load({ store: 'witan', id: ref.id });
+          if (!record) return undefined;
+          const oauth = record.value !== null && record.value.kind === 'oauth' ? record.value : undefined;
+          return {
+            id: record.credentialVersion,
+            providerProfile: record.providerProfile,
+            state: record.state,
+            credentialVersion: record.credentialVersion,
+            revision: record.revision,
+            expiresAt: oauth?.expiresAt,
+            hasRefreshToken: oauth?.refreshToken !== undefined,
+            lastRefresh: oauth?.lastRefresh,
+            retryAfter: record.retryAfter,
+            reauthReason: record.reauthReason,
+          };
+        });
+        return verdict.admissible
+          ? { available: true }
+          : { available: false, reason: 'no_auth', detail: verdict.reason };
+      };
+      provider = new OpenAIResponsesProvider({
+        name: id,
+        model: cfg.model,
+        auth: injector,
+        credentialKind: kind,
+        effectiveReasoningEffort: effective,
+        checkConnection,
+        timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms, conn.call_timeout_ms),
+      });
+      break;
+    }
     // Explicitly unsupported: fail loudly instead of silently misrouting (R19).
     case 'anthropic-api':
       throw new Error(
@@ -297,7 +399,7 @@ export interface ResolvedParticipant {
  * reporting it as effective is forbidden (spec §4). Such participants
  * fail explicitly at run preparation, before any generation.
  */
-export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api', 'gateway']);
+export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api', 'gateway', 'openai-responses']);
 
 /** Build providers for the given ids and check each one's availability. */
 export async function resolveParticipants(

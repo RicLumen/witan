@@ -84,6 +84,7 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   gemini: async () => ({ status: 'no_auth', detail: 'models list rejected (HTTP 403)' }),
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
   gateway: async () => ({ status: 'ok', models: [] }),
+  openaiResponses: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 

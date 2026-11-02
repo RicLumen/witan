@@ -34,7 +34,7 @@ function fail(msg) {
 export function validateCredentialRecord(v) {
     if (!isObj(v))
         fail('record must be an object');
-    const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'reauthReason', 'value'];
+    const allowed = ['schemaVersion', 'revision', 'credentialVersion', 'providerProfile', 'state', 'refreshAttempt', 'retryAfter', 'reauthReason', 'clientId', 'subject', 'value'];
     if (Object.keys(v).some((k) => !allowed.includes(k)))
         fail('unknown field');
     if (v.schemaVersion !== 1)
@@ -60,6 +60,12 @@ export function validateCredentialRecord(v) {
     if (v.reauthReason !== undefined && (typeof v.reauthReason !== 'string' || !v.reauthReason)) {
         fail('reauthReason must be a non-empty string');
     }
+    if (v.clientId !== undefined && (typeof v.clientId !== 'string' || !/^oaiapp_[A-Za-z0-9_-]+$/.test(v.clientId))) {
+        fail('clientId must be an issued oaiapp_ id');
+    }
+    if (v.subject !== undefined && (typeof v.subject !== 'string' || !v.subject || v.subject.length > 512)) {
+        fail('subject must be a non-empty string');
+    }
     const value = v.value;
     if (value === null) {
         // Signed-out tombstone or uninitialized record: no secret.
@@ -82,7 +88,15 @@ export function validateCredentialRecord(v) {
                 fail(`oauth ${k} must be a parseable date string`);
             }
         }
-        if (Object.keys(value).some((k) => !['kind', 'accessToken', 'refreshToken', 'idToken', 'accountId', 'expiresAt', 'lastRefresh'].includes(k))) {
+        if (value.scopes !== undefined) {
+            if (!Array.isArray(value.scopes) || value.scopes.some((s) => typeof s !== 'string' || !s)) {
+                fail('oauth scopes must be an array of non-empty strings');
+            }
+        }
+        if (value.email !== undefined && (typeof value.email !== 'string' || !value.email)) {
+            fail('oauth email must be a non-empty string');
+        }
+        if (Object.keys(value).some((k) => !['kind', 'accessToken', 'refreshToken', 'idToken', 'accountId', 'expiresAt', 'lastRefresh', 'scopes', 'email'].includes(k))) {
             fail('unknown oauth field');
         }
     }
@@ -180,7 +194,7 @@ export class CredentialStore {
         return validateCredentialRecord(parsed);
     }
     /** Create a new credential. Returns its ref and stored record. */
-    create(providerProfile, value) {
+    create(providerProfile, value, registration) {
         if (typeof providerProfile !== 'string' || !providerProfile) {
             throw new AuthError('AUTH_CONFIG_INVALID', 'providerProfile must be a non-empty string');
         }
@@ -191,6 +205,8 @@ export class CredentialStore {
             credentialVersion: randomUUID(),
             providerProfile,
             state: 'ready',
+            ...(registration?.clientId ? { clientId: registration.clientId } : {}),
+            ...(registration?.subject ? { subject: registration.subject } : {}),
             value,
         };
         validateCredentialRecord(record);

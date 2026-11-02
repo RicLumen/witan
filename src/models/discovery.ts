@@ -71,6 +71,8 @@ export interface TransportListers {
   cliStatus(profile: SourceProfile): Promise<ProviderStatus>;
   /** GET {origin}/v1/models. Not the host forwarder. */
   gateway(profile: SourceProfile): Promise<ListerResult>;
+  /** GET https://api.openai.com/v1/models. Not a generation call. */
+  openaiResponses(profile: SourceProfile): Promise<ListerResult>;
 }
 
 const TIMEOUT_MS = 15000;
@@ -206,6 +208,55 @@ export const defaultListers: TransportListers = {
     }
   },
 
+  async openaiResponses(profile) {
+    if (profile.authState !== 'configured') {
+      return { status: 'no_auth', detail: 'openai-responses auth is not admissible' };
+    }
+    if (!profile.apiKey) return { status: 'no_auth', detail: 'openai-responses credential is missing' };
+    if (profile.endpoint !== 'https://api.openai.com') {
+      return { status: 'error', detail: 'openai-responses endpoint must be https://api.openai.com' };
+    }
+    try {
+      const res = await fetch('https://api.openai.com/v1/models', {
+        method: 'GET',
+        headers: { accept: 'application/json', authorization: `Bearer ${profile.apiKey}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (res.status === 401 || res.status === 403) return { status: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+      if (res.status === 404 || res.status === 405) return { status: 'enumeration_unavailable', detail: `model enumeration unavailable (HTTP ${res.status})` };
+      if (res.status === 429) return { status: 'error', detail: 'rate limited during discovery (HTTP 429)' };
+      if (!res.ok) return { status: 'error', detail: `models list HTTP ${res.status}` };
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        return { status: 'error', detail: 'models list was not JSON' };
+      }
+      const data = (body as { data?: unknown }).data;
+      if (!Array.isArray(data)) return { status: 'error', detail: 'models list has no data array' };
+      const models: string[] = [];
+      for (const item of data) {
+        if (!item || typeof item !== 'object') continue;
+        const row = item as { id?: unknown; slug?: unknown; visibility?: unknown };
+        if (row.visibility !== undefined) {
+          if (row.visibility !== 'list') continue;
+          if (typeof row.slug === 'string' && row.slug.trim()) models.push(row.slug.trim());
+          continue;
+        }
+        if (typeof row.id === 'string' && row.id.trim()) models.push(row.id.trim());
+      }
+      return { status: 'ok', models: [...new Set(models)].sort() };
+    } catch (err) {
+      const code = (err as { cause?: { code?: string }; code?: string }).code
+        ?? (err as { cause?: { code?: string } }).cause?.code;
+      if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ETIMEDOUT' || code === 'EHOSTUNREACH') {
+        return { status: 'error', detail: 'local-unreachable' };
+      }
+      return { status: 'error', detail: safeDetail((err as Error).message, profile) };
+    }
+  },
+
   async cliStatus(profile) {
     const provider = createProvider(profile.id, {
       transport: profile.transport,
@@ -247,7 +298,8 @@ export function defaultGatewayCredentials(): GatewayCredentialReader {
   };
 }
 
-function gatewaySource(
+function connectionSource(
+  transport: string,
   id: string,
   participant: ParticipantConfig,
   config: WitanConfig,
@@ -257,7 +309,7 @@ function gatewaySource(
 ): SourceProfile {
   const name = participant.connection;
   const conn = name ? config.connections?.[name] : undefined;
-  const base: SourceProfile = { id, transport: 'gateway', endpoint: conn?.endpoint, quotaGroup, freeTier };
+  const base: SourceProfile = { id, transport, endpoint: conn?.endpoint, quotaGroup, freeTier };
   if (!name || !conn) return { ...base, authState: 'invalid' };
   const resolved = resolveConnection(name, conn, config.auth, {
     credentialExists: (ref) => ref.store === 'witan' && creds.exists(ref.id),
@@ -273,7 +325,9 @@ export function deriveSources(config: WitanConfig, creds?: GatewayCredentialRead
   const reader = creds ?? { exists: () => false, bearer: () => undefined };
   return Object.entries(config.participants).map(([id, p]) => {
     const freeTier: FreeTier = p.free_tier === true ? 'yes' : p.free_tier === false ? 'no' : 'unknown';
-    if (p.transport === 'gateway') return gatewaySource(id, p, config, reader, freeTier, p.quota_group);
+    if (p.transport === 'gateway' || p.transport === 'openai-responses') {
+      return connectionSource(p.transport, id, p, config, reader, freeTier, p.quota_group);
+    }
     return {
       id,
       transport: p.transport,
@@ -290,7 +344,7 @@ export function transportAdmitted(profile: SourceProfile): boolean {
   // GatewayApiProvider is tool-free by construction. Constructing one
   // needs a model and a gateway context, which a connection source does
   // not have yet. Admission of the transport does not check auth.
-  if (profile.transport === 'gateway') return true;
+  if (profile.transport === 'gateway' || profile.transport === 'openai-responses') return true;
   try {
     const provider = createProvider(profile.id, {
       transport: profile.transport,
@@ -353,6 +407,13 @@ export async function discoverSource(
           detail: safeDetail(r.detail, profile),
           models: annotate(profile.id, profile.transport, known, false),
         };
+      }
+      return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
+    }
+    case 'openai-responses': {
+      const r = await listers.openaiResponses(profile);
+      if (r.status === 'ok') {
+        return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
       }
       return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
     }

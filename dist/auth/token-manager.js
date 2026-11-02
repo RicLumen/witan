@@ -14,6 +14,25 @@
  */
 import { randomUUID } from 'node:crypto';
 import { AuthError } from './errors.js';
+/** Rebuild the oauth value after a refresh. Scopes replace only when the refresher sent them. */
+function refreshedOauthValue(previous, result, lastRefresh) {
+    const prev = previous !== null && previous.kind === 'oauth' ? previous : undefined;
+    const value = {
+        kind: 'oauth',
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken ?? prev?.refreshToken,
+        idToken: result.idToken ?? prev?.idToken,
+        accountId: prev?.accountId,
+        expiresAt: result.expiresAt,
+        lastRefresh,
+    };
+    const scopes = result.scopes ?? prev?.scopes;
+    if (scopes !== undefined)
+        value.scopes = [...scopes];
+    if (prev?.email !== undefined)
+        value.email = prev.email;
+    return value;
+}
 const DEFAULT_AHEAD_MS = 5 * 60 * 1000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 30_000;
 const DEFAULT_BACKOFF_MS = 60_000;
@@ -171,17 +190,7 @@ export class TokenManager {
         record.refreshAttempt = undefined;
         record.retryAfter = undefined;
         record.reauthReason = undefined;
-        record.value = {
-            kind: 'oauth',
-            accessToken: pending.result.accessToken,
-            refreshToken: pending.result.refreshToken ?? (record.value !== null && record.value.kind === 'oauth' ? record.value.refreshToken : undefined),
-            idToken: pending.result.idToken ?? (record.value !== null && record.value.kind === 'oauth' ? record.value.idToken : undefined),
-            accountId: record.value !== null && record.value.kind === 'oauth' ? record.value.accountId : undefined,
-            // No expiry inheritance: an unknown expiry stays unknown (use
-            // until 401), never the old token's expiry (round-1 fix P1-5).
-            expiresAt: pending.result.expiresAt,
-            lastRefresh: new Date(this.now()).toISOString(),
-        };
+        record.value = refreshedOauthValue(record.value, pending.result, new Date(this.now()).toISOString());
         record.credentialVersion = randomUUID();
         try {
             await tx.commit();
@@ -325,18 +334,7 @@ export class TokenManager {
         record.refreshAttempt = undefined;
         record.retryAfter = undefined;
         record.reauthReason = undefined;
-        record.value = {
-            kind: 'oauth',
-            accessToken: result.accessToken,
-            refreshToken: result.refreshToken ?? oauth.refreshToken,
-            idToken: result.idToken ?? oauth.idToken,
-            accountId: oauth.accountId,
-            // No expiry inheritance (round-1 fix P1-5): without a new expiry
-            // the token is used until a 401 forces a refresh, never treated
-            // as expiring at the old token's deadline.
-            expiresAt: result.expiresAt,
-            lastRefresh: new Date(this.now()).toISOString(),
-        };
+        record.value = refreshedOauthValue(oauth, result, new Date(this.now()).toISOString());
         record.credentialVersion = randomUUID();
         try {
             await tx.commit();

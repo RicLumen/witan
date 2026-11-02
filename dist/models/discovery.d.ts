@@ -50,6 +50,8 @@ export interface TransportListers {
     cliStatus(profile: SourceProfile): Promise<ProviderStatus>;
     /** GET {origin}/v1/models. Not the host forwarder. */
     gateway(profile: SourceProfile): Promise<ListerResult>;
+    /** GET https://api.openai.com/v1/models. Not a generation call. */
+    openaiResponses(profile: SourceProfile): Promise<ListerResult>;
 }
 export declare const defaultListers: TransportListers;
 /** Opens the auth dir only when a credential is actually looked up. */

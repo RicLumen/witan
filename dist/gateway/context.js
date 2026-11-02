@@ -19,11 +19,15 @@
 import { CredentialStore } from '../auth/credential-store.js';
 import { resolveAuthDir } from '../auth/commands.js';
 import { CodexRefresher } from '../auth/refreshers/codex.js';
+import { SiwcRefresher } from '../auth/refreshers/siwc.js';
+import { SIWC_PROFILE } from '../auth/siwc-token.js';
 import { TokenManager } from '../auth/token-manager.js';
 /** Store + token manager for one auth dir. Does not read connections. */
 export function createGatewayLifecycle() {
     const store = new CredentialStore(resolveAuthDir());
-    const manager = new TokenManager(store, { refreshers: { codex: new CodexRefresher() } });
+    const manager = new TokenManager(store, {
+        refreshers: { codex: new CodexRefresher(), [SIWC_PROFILE]: new SiwcRefresher() },
+    });
     return { store, manager };
 }
 export function buildGatewayContext(config) {

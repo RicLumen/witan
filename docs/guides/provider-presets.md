@@ -42,6 +42,7 @@ applies_to: release/v0.4
 | id | name | transport | base_url | api_key_env | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | `codex` | ChatGPT（Codex CLI 订阅） | codex-cli | — | — | 需本机已登录 Codex CLI；CLI transport 不满足零工具准入，只能作候选来源 |
+| `codex-responses` | ChatGPT（官方 Responses） | openai-responses | origin `https://api.openai.com` | `mode: unknown`，直到 `witan auth login` 或 `witan auth add-api-key` 把声明改成 `credential` / bearer | wire `responses`，profile `openai-responses-v1`，`generation: responses`，`visibility: direct`，`pool_state: unknown`。不写模型、roles、占位 key、`receipt_source`。不读 `~/.codex` |
 | `claude-code` | Claude（Claude Code CLI 订阅） | claude-code | — | — | 同上，需本机已登录 Claude Code |
 | `gemini-aistudio` | Google AI Studio（Gemini API） | gemini-api | —（官方端点，transport 不接受 base_url） | `GOOGLE_API_KEY` | 免费层实测某 AI Studio 项目约 5 RPM / 20 RPD（2026-10，按模型/项目而异，以账号实际限额为准）；免费层用户自行补 `quota`/`quota_group`/`free_tier: true` |
 | `openai` | OpenAI API | openai-compatible | `https://api.openai.com/v1` | `OPENAI_API_KEY` | — |
@@ -83,7 +84,7 @@ witan models --preset gemini-aistudio [--as gemini-2]
 
 ## 验收标准
 
-1. `witan presets` 列出首批 9 个 preset，transport/endpoint/auth 与上表一致；`--json` 结构稳定（快照测试）。
+1. `witan presets` 列出上表的 preset（含后加的 `codex-responses`），transport/endpoint/auth 与上表一致；`--json` 结构稳定（快照测试）。
 2. 对每个 preset 实例化到临时配置：**编辑后的完整配置**通过 `validateConfig`；凭据按三形态断言——API preset 的 `api_key` 恒为 `${ENV}` 未展开文本、本地 preset 为占位字面值、CLI preset 无该字段；配置其余部分逐字节不变（拼接测试）。哨兵测试：把某 env 设为哨兵密钥值，实例化后再走一轮 models 保存，断言哨兵值不出现在文件任何位置（env 已设/未设两种情形）。
 3. 重复实例化同一 id 报错且文件不变；`--as` 改名可成功；`--as` 不合 id 语法报错；未知 preset id 报错并列出可用 id。
 4. 前置条件：配置文件不存在 → 报错指向 `witan init`；既有配置不合法（如 roles 悬空）→ 实例化失败、文件逐字节不变，且错误不被吞。

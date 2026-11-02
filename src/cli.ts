@@ -224,14 +224,14 @@ program
       const participant = config.participants[id];
       // A gateway connection source has no model until `witan models`
       // saves one. Constructing it throws; it is not a runnable check.
-      if (participant?.transport === 'gateway' && !participant.model) skipped.push(id);
+      if ((participant?.transport === 'gateway' || participant?.transport === 'openai-responses') && !participant.model) skipped.push(id);
       else ids.push(id);
     }
     await withProviderScope(async () => {
       const resolved = ids.length === 0 ? [] : await resolveParticipants(ids, config.participants, gatewayCreateProvider(config));
       console.log('Availability is preflight only — a passing check does not guarantee');
       console.log('login, subscription tier, or generation quota at call time.\n');
-      for (const id of skipped) console.log(`SKIP ${id} (gateway source, no model yet)`);
+      for (const id of skipped) console.log(`SKIP ${id} (${config.participants[id]?.transport ?? 'gateway'} source, no model yet)`);
       for (const r of resolved) {
         const mark = r.status.available ? 'OK  ' : 'FAIL';
         console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
@@ -565,6 +565,33 @@ async function runDeliberateV2(
 const authCommand = program
   .command('auth')
   .description('Manage witan-held credentials (S3 native auth foundation)');
+
+authCommand
+  .command('login')
+  .description('Sign in with ChatGPT (official SIWC) and store the credential under ~/.witan')
+  .option('--credential <id>', 'reauthorize an existing credential with its issued client id')
+  .action(async (opts) => {
+    const { spawn } = await import('node:child_process');
+    const { resolveAuthDir } = await import('./auth/commands.js');
+    const { signInWithChatGpt } = await import('./auth/siwc-login.js');
+    const { ref, record } = await signInWithChatGpt({
+      authDir: resolveAuthDir(),
+      credentialId: opts.credential,
+      onAuthorizeUrl(url) {
+        const parsed = new URL(url);
+        if (parsed.searchParams.has('id_token_hint')) console.log('Opening the browser to continue with ChatGPT.');
+        else console.log(`Continue with ChatGPT:\n${url}`);
+      },
+      openUrl(url) {
+        const command = process.platform === 'darwin' ? 'open' : 'xdg-open';
+        const child = spawn(command, [url], { stdio: 'ignore', detached: true });
+        child.on('error', () => {});
+        child.unref();
+      },
+    });
+    console.log(`Stored oauth credential ${ref.id} (profile: ${record.providerProfile}, state: ${record.state})`);
+    console.log(`Set the connection auth to mode: credential, scheme: bearer, credential_ref id ${ref.id}`);
+  });
 
 authCommand
   .command('import')
