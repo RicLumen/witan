@@ -18,7 +18,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fsyncDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
 import { AuthError } from './errors.js';
@@ -111,6 +111,12 @@ export function validateCredentialRecord(v) {
  * by the current user at 0700 — symlinks, wrong owners and wrong modes
  * are refused, never followed or silently repaired (a credential parent
  * that is a symlink would defeat the per-file lstat checks).
+ *
+ * Missing ancestors are created with the same 0700 rule. An ancestor
+ * that already exists is left alone (a home directory is not 0700) but
+ * must be a real directory: a symlink or non-directory parent is refused
+ * rather than followed. `mkdir` of only the leaf fails with ENOENT when
+ * `~/.witan` itself is absent.
  */
 function strictEnsureDir(dir) {
     let st;
@@ -122,9 +128,29 @@ function strictEnsureDir(dir) {
             throw err;
     }
     if (st === undefined) {
+        const parent = dirname(dir);
+        if (parent !== dir) {
+            let parentStat;
+            try {
+                parentStat = lstatSync(parent);
+            }
+            catch (err) {
+                if (err.code !== 'ENOENT')
+                    throw err;
+            }
+            if (parentStat === undefined) {
+                strictEnsureDir(parent);
+            }
+            else if (parentStat.isSymbolicLink()) {
+                throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory parent must not be a symlink');
+            }
+            else if (!parentStat.isDirectory()) {
+                throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory parent must be a directory');
+            }
+        }
         mkdirSync(dir, { mode: 0o700 });
         chmodSync(dir, 0o700);
-        fsyncDir(join(dir, '..'));
+        fsyncDir(parent);
         return;
     }
     if (st.isSymbolicLink())

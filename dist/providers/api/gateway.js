@@ -1,3 +1,4 @@
+import { probeEndpoint } from '../reachability.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { upstreamReportedFrom, } from '../types.js';
@@ -34,6 +35,7 @@ export class GatewayApiProvider {
     toolPolicy = 'disabled';
     model;
     client;
+    endpoint;
     incomingPath;
     effectiveReasoningEffort;
     checkConnection;
@@ -42,6 +44,7 @@ export class GatewayApiProvider {
         this.name = opts.name;
         this.model = opts.model;
         this.client = opts.client;
+        this.endpoint = opts.endpoint;
         this.incomingPath = opts.incomingPath;
         this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
         this.checkConnection = opts.checkConnection;
@@ -148,6 +151,14 @@ export class GatewayApiProvider {
     async checkAvailability(options) {
         const signal = currentSignal(options?.signal);
         throwIfAborted(signal);
-        return this.checkConnection();
+        const status = await this.checkConnection();
+        if (!status.available)
+            return status;
+        throwIfAborted(signal);
+        const reach = await probeEndpoint(this.endpoint);
+        if (reach === 'local-unreachable') {
+            return { available: false, reason: 'local-unreachable', detail: 'local-unreachable: local service unreachable' };
+        }
+        return status;
     }
 }

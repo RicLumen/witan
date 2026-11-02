@@ -469,6 +469,34 @@ describe('S3 credential store', () => {
     }
   }, 30000);
 
+  it('creates missing parents at 0700 and leaves an existing parent mode alone', () => {
+    const dir = tmpRoot();
+    try {
+      const auth = join(dir, 'no-witan', 'auth');
+      const store = new CredentialStore(auth);
+      expect(lstatSync(join(dir, 'no-witan')).isDirectory()).toBe(true);
+      expect(lstatSync(join(dir, 'no-witan')).mode & 0o777).toBe(0o700);
+      expect(lstatSync(auth).mode & 0o777).toBe(0o700);
+      expect(lstatSync(join(auth, 'credentials')).mode & 0o777).toBe(0o700);
+      const { ref } = store.create('codex', { kind: 'api-key', apiKey: 'k1' });
+      expect(store.load(ref)?.value).toMatchObject({ kind: 'api-key', apiKey: 'k1' });
+
+      const looseParent = join(dir, 'home');
+      mkdirSync(looseParent, { mode: 0o755 });
+      chmodSync(looseParent, 0o755);
+      const child = join(looseParent, 'auth');
+      new CredentialStore(child);
+      expect(lstatSync(looseParent).mode & 0o777).toBe(0o755);
+      expect(lstatSync(child).mode & 0o777).toBe(0o700);
+
+      const link = join(dir, 'linked-home');
+      symlinkSync(looseParent, link);
+      expect(() => new CredentialStore(join(link, 'fresh-auth'))).toThrow(/parent must not be a symlink/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a symlinked auth root and a wrong-mode auth root', async () => {
     const dir = tmpRoot();
     try {

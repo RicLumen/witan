@@ -92,6 +92,7 @@ describe('gateway API provider (S3 production wiring)', () => {
       });
       const provider = new GatewayApiProvider({
         name: 'gw-1', model: 'requested-model', client,
+        endpoint: `http://127.0.0.1:${port}`,
         incomingPath: '/v1/chat/completions',
         checkConnection: async () => ({ available: true }),
       });
@@ -315,6 +316,7 @@ describe('gateway API provider (S3 production wiring)', () => {
       name: 'gw-stall',
       model: 'm',
       client,
+      endpoint: `http://127.0.0.1:${address.port}`,
       incomingPath: '/v1/chat/completions',
       checkConnection: async () => ({ available: true }),
       timeoutMs: 50,

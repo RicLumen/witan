@@ -223,6 +223,7 @@ program
     .option('-c, --config <path>', 'config file path')
     .action(async (opts) => {
     const { resolveParticipants, withProviderScope } = await import('./providers/factory.js');
+    const { probeEndpoint } = await import('./providers/reachability.js');
     const config = loadConfig(opts.config);
     const skipped = [];
     const ids = [];
@@ -239,8 +240,17 @@ program
         const resolved = ids.length === 0 ? [] : await resolveParticipants(ids, config.participants, gatewayCreateProvider(config));
         console.log('Availability is preflight only — a passing check does not guarantee');
         console.log('login, subscription tier, or generation quota at call time.\n');
-        for (const id of skipped)
-            console.log(`SKIP ${id} (${config.participants[id]?.transport ?? 'gateway'} source, no model yet)`);
+        for (const id of skipped) {
+            const participant = config.participants[id];
+            const name = participant?.connection;
+            const endpoint = name ? config.connections?.[name]?.endpoint : undefined;
+            if (participant?.transport === 'gateway' && endpoint && await probeEndpoint(endpoint) === 'local-unreachable') {
+                console.log(`FAIL ${id} (gateway/no model)`);
+                console.log('      local-unreachable: local service unreachable');
+                continue;
+            }
+            console.log(`SKIP ${id} (${participant?.transport ?? 'gateway'} source, no model yet)`);
+        }
         for (const r of resolved) {
             const mark = r.status.available ? 'OK  ' : 'FAIL';
             console.log(`${mark} ${r.id} (${r.provider.transport}/${r.provider.model || 'default'})`);
