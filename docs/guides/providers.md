@@ -14,6 +14,7 @@ applies_to: dev
 | --- | --- | --- |
 | `openai-compatible` | [OpenAI chat-completions API](../../src/providers/api/openai-compatible.ts)，API key、model、可选 base_url | 声明 `disabled`；不发 tools；端点必须实际实现兼容请求/响应，原生 Anthropic messages API 不能直接混用 |
 | `gemini-api` | [Gemini 官方 SDK](../../src/providers/api/gemini.ts)，API key、model | 声明 `disabled`；明确拒绝自定义 base_url；自定义兼容网关应使用相应协议的 transport |
+| `gemini-generate` | [官方 streamGenerateContent](../../src/providers/api/gemini-generate.ts)，经 `connection` 用 API key 或用户自己的 Cloud OAuth | 声明 `disabled`；只打 `generativelanguage.googleapis.com` 的 `:streamGenerateContent`；不接 Vertex / v1internal。认证不可用时该参与者为 `no_auth`。本文不是生产批准 |
 | `mock` | [确定性替身](../../src/providers/mock.ts)，无网络 | 声明 `disabled`；普通固定回复不保证满足协议 JSON schema |
 | `gateway` | [网关 chat 适配器](../../src/providers/api/gateway.ts)，经 `connection` 解析端点与认证，不读参与者自己的 `api_key` / `base_url` | 声明 `disabled`；只支持 chat wire。配置里有 `connections` 时，doctor、deliberate、tune、MCP 使用同一套 gateway context。认证未配置或不可用时该参与者为 `no_auth`（构造期不抛错）；整场是否继续仍按 quorum |
 | `codex-cli` | [CLI 适配器](../../src/providers/cli/codex.ts)，可复用 CLI 登录 | 代码声明 `toolPolicy: sandboxed` 并传 `-s read-only`，但该配方不能当作读约束：S7 探针显示所测 read-only 配方可以读工作区外文件，且没有受限读 binding。`restricted_read` 在加载时直接拒绝。声明 `sandboxed` 本身不准入；CLI 预检可用不代表可参加 v1/v2 审议 |

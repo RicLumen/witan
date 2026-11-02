@@ -21,6 +21,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync 
 import { dirname, join } from 'node:path';
 import { fsyncDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
+import { geminiClientIdAllowed } from './refreshers/gemini-oauth.js';
 import { AuthError } from './errors.js';
 import type { CredentialMetadata, CredentialRecord, CredentialRef, CredentialTransaction, CredentialValue } from './types.js';
 
@@ -89,7 +90,13 @@ export function validateCredentialRecord(v: unknown): CredentialRecord {
     if (value.email !== undefined && (typeof value.email !== 'string' || !value.email)) {
       fail('oauth email must be a non-empty string');
     }
-    if (Object.keys(value).some((k) => !['kind', 'accessToken', 'refreshToken', 'idToken', 'accountId', 'expiresAt', 'lastRefresh', 'scopes', 'email'].includes(k))) {
+    for (const k of ['googleClientId', 'googleClientSecret'] as const) {
+      if (value[k] !== undefined && (typeof value[k] !== 'string' || !value[k])) fail(`oauth ${k} must be a non-empty string`);
+    }
+    if (typeof value.googleClientId === 'string' && !geminiClientIdAllowed(value.googleClientId)) {
+      fail('oauth googleClientId must be the user\'s own client id');
+    }
+    if (Object.keys(value).some((k) => !['kind', 'accessToken', 'refreshToken', 'idToken', 'accountId', 'expiresAt', 'lastRefresh', 'scopes', 'email', 'googleClientId', 'googleClientSecret'].includes(k))) {
       fail('unknown oauth field');
     }
   } else {

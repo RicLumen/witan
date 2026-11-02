@@ -11,6 +11,10 @@ export interface SourceProfile {
     apiKey?: string;
     /** Gateway connection origin. Discovery GETs this origin; it is not a base path. */
     endpoint?: string;
+    /** Official Gemini credential shape. API keys use the key query; oauth uses Bearer. */
+    credentialKind?: 'api-key' | 'oauth';
+    /** Cloud project id for x-goog-user-project. Absent on API keys. */
+    userProject?: string;
     /** Four-state auth for a gateway source. Absent on other transports. */
     authState?: 'no-auth' | 'configured' | 'unknown' | 'invalid';
     quotaGroup?: string;
@@ -20,6 +24,8 @@ export interface SourceProfile {
 export interface GatewayCredentialReader {
     exists(id: string): boolean;
     bearer(id: string): string | undefined;
+    kind?(id: string): 'api-key' | 'oauth' | undefined;
+    accountId?(id: string): string | undefined;
 }
 export interface DiscoveredModel {
     source: string;
@@ -52,6 +58,8 @@ export interface TransportListers {
     gateway(profile: SourceProfile): Promise<ListerResult>;
     /** GET https://api.openai.com/v1/models. Not a generation call. */
     openaiResponses(profile: SourceProfile): Promise<ListerResult>;
+    /** GET the official Gemini models list. Not a generation call. */
+    geminiGenerate(profile: SourceProfile): Promise<ListerResult>;
 }
 export declare const defaultListers: TransportListers;
 /** Opens the auth dir only when a credential is actually looked up. */

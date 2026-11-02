@@ -229,6 +229,77 @@ export const defaultListers = {
             return { status: 'error', detail: safeDetail(err.message, profile) };
         }
     },
+    async geminiGenerate(profile) {
+        if (profile.authState !== 'configured') {
+            return { status: 'no_auth', detail: 'gemini-generate auth is not admissible' };
+        }
+        if (!profile.apiKey)
+            return { status: 'no_auth', detail: 'gemini-generate credential is missing' };
+        if (profile.endpoint !== 'https://generativelanguage.googleapis.com') {
+            return { status: 'error', detail: 'gemini-generate endpoint must be https://generativelanguage.googleapis.com' };
+        }
+        try {
+            const models = [];
+            const seenTokens = new Set();
+            let pageToken;
+            let truncated = false;
+            for (let page = 0; page < 50; page++) {
+                const url = new URL('https://generativelanguage.googleapis.com/v1beta/models');
+                const headers = { accept: 'application/json' };
+                if (profile.credentialKind === 'oauth') {
+                    headers.authorization = `Bearer ${profile.apiKey}`;
+                    if (profile.userProject)
+                        headers['x-goog-user-project'] = profile.userProject;
+                }
+                else {
+                    url.searchParams.set('key', profile.apiKey);
+                }
+                if (pageToken)
+                    url.searchParams.set('pageToken', pageToken);
+                const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
+                if (res.status === 400 || res.status === 401 || res.status === 403) {
+                    return { status: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
+                }
+                if (res.status === 404 || res.status === 405) {
+                    return { status: 'enumeration_unavailable', detail: `model enumeration unavailable (HTTP ${res.status})` };
+                }
+                if (res.status === 429)
+                    return { status: 'error', detail: 'rate limited during discovery (HTTP 429)' };
+                if (!res.ok)
+                    return { status: 'error', detail: `models list HTTP ${res.status}` };
+                const body = (await res.json());
+                for (const m of body.models ?? []) {
+                    const name = (m.name ?? '').replace(/^models\//, '');
+                    if (name && !name.includes('/') && !name.includes('\\') && !name.includes('..') && !name.includes(':'))
+                        models.push(name);
+                }
+                const next = body.nextPageToken;
+                if (!next)
+                    break;
+                if (seenTokens.has(next)) {
+                    truncated = true;
+                    break;
+                }
+                seenTokens.add(next);
+                pageToken = next;
+                if (page === 49)
+                    truncated = true;
+            }
+            return {
+                status: 'ok',
+                models: [...new Set(models)].sort(),
+                ...(truncated ? { detail: 'model list may be incomplete (pagination limit reached)' } : {}),
+            };
+        }
+        catch (err) {
+            const code = err.code
+                ?? err.cause?.code;
+            if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'ETIMEDOUT' || code === 'EHOSTUNREACH') {
+                return { status: 'error', detail: 'local-unreachable' };
+            }
+            return { status: 'error', detail: safeDetail(err.message, profile) };
+        }
+    },
     async cliStatus(profile) {
         const provider = createProvider(profile.id, {
             transport: profile.transport,
@@ -271,6 +342,16 @@ export function defaultGatewayCredentials() {
     return {
         exists(id) { return load(id) !== undefined; },
         bearer(id) { return bearerOf(load(id)?.value); },
+        kind(id) {
+            const value = load(id)?.value;
+            if (!value)
+                return undefined;
+            return value.kind === 'api-key' || value.kind === 'oauth' ? value.kind : undefined;
+        },
+        accountId(id) {
+            const value = load(id)?.value;
+            return value && value.kind === 'oauth' ? value.accountId : undefined;
+        },
     };
 }
 function connectionSource(transport, id, participant, config, creds, freeTier, quotaGroup) {
@@ -288,14 +369,20 @@ function connectionSource(transport, id, participant, config, creds, freeTier, q
         return { ...base, authState: 'unknown' };
     if (resolved.auth.state === 'invalid')
         return { ...base, authState: 'invalid' };
-    return { ...base, authState: 'configured', apiKey: creds.bearer(resolved.auth.credentialRef.id) };
+    return {
+        ...base,
+        authState: 'configured',
+        apiKey: creds.bearer(resolved.auth.credentialRef.id),
+        credentialKind: creds.kind?.(resolved.auth.credentialRef.id),
+        userProject: creds.accountId?.(resolved.auth.credentialRef.id),
+    };
 }
 /** Derive one source profile per configured participant. */
 export function deriveSources(config, creds) {
     const reader = creds ?? { exists: () => false, bearer: () => undefined };
     return Object.entries(config.participants).map(([id, p]) => {
         const freeTier = p.free_tier === true ? 'yes' : p.free_tier === false ? 'no' : 'unknown';
-        if (p.transport === 'gateway' || p.transport === 'openai-responses') {
+        if (p.transport === 'gateway' || p.transport === 'openai-responses' || p.transport === 'gemini-generate') {
             return connectionSource(p.transport, id, p, config, reader, freeTier, p.quota_group);
         }
         return {
@@ -313,7 +400,7 @@ export function transportAdmitted(profile) {
     // GatewayApiProvider is tool-free by construction. Constructing one
     // needs a model and a gateway context, which a connection source does
     // not have yet. Admission of the transport does not check auth.
-    if (profile.transport === 'gateway' || profile.transport === 'openai-responses')
+    if (profile.transport === 'gateway' || profile.transport === 'openai-responses' || profile.transport === 'gemini-generate')
         return true;
     try {
         const provider = createProvider(profile.id, {
@@ -373,6 +460,13 @@ export async function discoverSource(profile, listers = defaultListers) {
                     detail: safeDetail(r.detail, profile),
                     models: annotate(profile.id, profile.transport, known, false),
                 };
+            }
+            return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
+        }
+        case 'gemini-generate': {
+            const r = await listers.geminiGenerate(profile);
+            if (r.status === 'ok') {
+                return { ...base, status: 'ok', detail: safeDetail(r.detail, profile), models: annotate(profile.id, profile.transport, r.models ?? [], true) };
             }
             return { ...base, status: r.status, detail: safeDetail(r.detail, profile), models: [] };
         }

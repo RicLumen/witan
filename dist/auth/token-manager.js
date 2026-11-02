@@ -31,6 +31,10 @@ function refreshedOauthValue(previous, result, lastRefresh) {
         value.scopes = [...scopes];
     if (prev?.email !== undefined)
         value.email = prev.email;
+    if (prev?.googleClientId !== undefined)
+        value.googleClientId = prev.googleClientId;
+    if (prev?.googleClientSecret !== undefined)
+        value.googleClientSecret = prev.googleClientSecret;
     return value;
 }
 const DEFAULT_AHEAD_MS = 5 * 60 * 1000;

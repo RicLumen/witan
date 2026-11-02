@@ -196,6 +196,20 @@ export interface AttemptUsage {
         provider?: string;
         model?: string;
     };
+    /**
+     * Completed continuation hops copied off the receipt. Each hop's usage
+     * stands alone; `reported*` fields are the sum, and only for fields
+     * every hop reported.
+     */
+    hops?: {
+        usage: {
+            input?: number;
+            output?: number;
+            cached?: number;
+            reasoning?: number;
+            basis: 'reported' | 'estimated' | 'unknown';
+        };
+    }[];
 }
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
 export interface MeteringCtx {

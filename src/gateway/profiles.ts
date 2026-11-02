@@ -96,6 +96,23 @@ const PROFILES: RouteProfile[] = [
     ],
   },
   {
+    id: 'gemini-generate-content-v1',
+    wireProtocol: 'gemini',
+    authSchemes: ['bearer'],
+    identityHeaders: ['x-goog-user-project'],
+    note: 'Official Gemini API streamGenerateContent. The {model} segment is the participant model id, not a wildcard. Not Vertex.',
+    routes: [
+      {
+        id: 'gemini-stream-generate',
+        wireProtocol: 'gemini',
+        incoming: { method: 'POST', path: '/v1beta/models/{model}:streamGenerateContent' },
+        upstream: { method: 'POST', path: '/v1beta/models/{model}:streamGenerateContent' },
+        queryKeys: ['alt', 'key'],
+        retryOnAuth401: true,
+      },
+    ],
+  },
+  {
     id: 'openai-chat-v1',
     wireProtocol: 'chat',
     authSchemes: ['bearer'],

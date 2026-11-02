@@ -85,6 +85,7 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
   gateway: async () => ({ status: 'ok', models: [] }),
   openaiResponses: async () => ({ status: 'ok', models: [] }),
+  geminiGenerate: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 

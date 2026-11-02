@@ -154,6 +154,8 @@ export interface V1ReceiptEntry {
     upstreamReportUnknown: boolean;
     /** Gateway response headers, when the receipt carried them. */
     gatewayReported?: ProviderReceipt['gatewayReported'];
+    /** Continuation hops, when the receipt carried them. */
+    hops?: ProviderReceipt['hops'];
 }
 /** Structured receipt ledger for a v1 result (MCP projection input). */
 export declare function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[];
@@ -182,6 +184,8 @@ export interface LedgerReceiptRow {
         provider?: string;
         model?: string;
     };
+    /** Continuation hops copied off the receipt. Not recomputed. */
+    hops?: ProviderReceipt['hops'];
 }
 /** MCP / CLI projection of one ledger row. Fields copy the row; they are not recomputed usage. */
 export interface V2ReceiptEntry {
@@ -207,6 +211,7 @@ export interface V2ReceiptEntry {
         provider?: string;
         model?: string;
     };
+    hops?: ProviderReceipt['hops'];
 }
 /** Project the v2 attempt ledger. Missing ledger (older results) is an empty list, not fabricated rows. */
 export declare function collectV2Receipts(usage: readonly LedgerReceiptRow[] | undefined): V2ReceiptEntry[];

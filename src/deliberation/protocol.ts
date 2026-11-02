@@ -35,7 +35,7 @@ import { effectiveQuota } from '../config/pool-state.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions } from '../providers/types.js';
-import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
+import { GenerationCallError, IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import type { EffortDiagnostic } from '../models/catalog.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
@@ -72,7 +72,8 @@ import { callWithReceipt, type ProviderReceipt } from '../providers/types.js';
 
 /** Receipt of a truncated completion, if this failure carried one. The text stays off the record. */
 function failureReceipt(err: unknown): ProviderReceipt | undefined {
-  return err instanceof IncompleteGenerationError ? err.receipt : undefined;
+  if (err instanceof IncompleteGenerationError || err instanceof GenerationCallError) return err.receipt;
+  return undefined;
 }
 
 export type { DeliberationResult };

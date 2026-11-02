@@ -19,6 +19,7 @@
 import { CredentialStore } from '../auth/credential-store.js';
 import { resolveAuthDir } from '../auth/commands.js';
 import { CodexRefresher } from '../auth/refreshers/codex.js';
+import { GeminiOAuthRefresher, GEMINI_OAUTH_PROFILE } from '../auth/refreshers/gemini-oauth.js';
 import { SiwcRefresher } from '../auth/refreshers/siwc.js';
 import { SIWC_PROFILE } from '../auth/siwc-token.js';
 import { TokenManager } from '../auth/token-manager.js';
@@ -26,7 +27,11 @@ import { TokenManager } from '../auth/token-manager.js';
 export function createGatewayLifecycle() {
     const store = new CredentialStore(resolveAuthDir());
     const manager = new TokenManager(store, {
-        refreshers: { codex: new CodexRefresher(), [SIWC_PROFILE]: new SiwcRefresher() },
+        refreshers: {
+            codex: new CodexRefresher(),
+            [SIWC_PROFILE]: new SiwcRefresher(),
+            [GEMINI_OAUTH_PROFILE]: new GeminiOAuthRefresher(),
+        },
     });
     return { store, manager };
 }

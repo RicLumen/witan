@@ -1,6 +1,6 @@
 import { callWithReceipt } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
-import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
+import { GenerationCallError, IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
@@ -224,6 +224,17 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
                 usage.responseId = r.responseId;
             if (typeof r.attempts === 'number')
                 usage.upstreamAttempts = r.attempts;
+            if (Array.isArray(r.hops) && r.hops.length > 0) {
+                usage.hops = r.hops.map((hop) => ({
+                    usage: {
+                        basis: hop.usage.basis,
+                        ...(hop.usage.input !== undefined ? { input: hop.usage.input } : {}),
+                        ...(hop.usage.output !== undefined ? { output: hop.usage.output } : {}),
+                        ...(hop.usage.cached !== undefined ? { cached: hop.usage.cached } : {}),
+                        ...(hop.usage.reasoning !== undefined ? { reasoning: hop.usage.reasoning } : {}),
+                    },
+                }));
+            }
             // S1 round-1 P2-3: external usage numbers enter the budget only
             // when finite and non-negative; an invalid side falls back to
             // the estimate and is audited, never silently clipped or charged.
@@ -335,7 +346,7 @@ export async function meteredCall(mctx, cls, providerId, provider, prompt, what,
             // already reported usage. Settle that. Other failures before a
             // receipt stay unknown. A gateway upstream failure still carries
             // its send count.
-            if (err instanceof IncompleteGenerationError && err.receipt)
+            if ((err instanceof IncompleteGenerationError || err instanceof GenerationCallError) && err.receipt)
                 applyReceipt(err.receipt);
             if (err instanceof GatewayUpstreamError)
                 usage.upstreamAttempts = err.attempts;

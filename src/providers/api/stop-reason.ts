@@ -35,6 +35,23 @@ const CONTENT_FILTER = new Set([
 
 export type IncompleteGenerationKind = 'token_limit' | 'content_filter';
 
+/**
+ * A generation failure that is not one of the two incomplete kinds.
+ * `OTHER`, a stream that dies, and a continuation that cannot finish
+ * use this. The receipt may list hop usage. It never carries answer text.
+ */
+export class GenerationCallError extends Error {
+  readonly code: string;
+  readonly receipt?: ProviderReceipt;
+
+  constructor(code: string, message: string, receipt?: ProviderReceipt) {
+    super(message);
+    this.name = 'GenerationCallError';
+    this.code = code;
+    this.receipt = receipt;
+  }
+}
+
 export class IncompleteGenerationError extends Error {
   readonly kind: IncompleteGenerationKind;
   /** Upstream value, unchanged apart from being the string that was reported. */
