@@ -49,6 +49,9 @@ applies_to: dev
 - 生产生成范围仅 chat（owner 决定，见 UAA-L19）。responses、Anthropic、
   Gemini 的生成路径不在本 spec 的生产范围内。路由表可以存在；
   它们不是生成实现，本条「范围外」也不表示这三条路径已经可用。
+  2026-11-02 的 owner 决定另开草案，要在 witan 内直接配置 Codex 与
+  Antigravity/Gemini 的官方登录（[native-official-login](native-official-login.md)）。
+  该草案未实现前，本条与 UAA-L19 仍描述当前代码。Anthropic 生成仍不在该草案内。
 
 ## 定义
 
@@ -451,4 +454,4 @@ CLI 没有 `witan resume` 是断点工作的既有限制（ROADMAP 第 4 项）�
 - 准入裁决：claude-code 保持候选，还是以残留项具名的方式做有限准入
   （本 spec 建议保持候选、组合未准入）。
 - 网络隔离口径（`--share-net` + 代理路由 vs netns）。
-- agy 方向：自有代理继续，还是 magpie 网关路线。
+- agy 方向：2026-11-02 owner 决定改为 witan 内原生官方登录，magpie 保留为可选网关。HTTP 契约与未决项见 [native-official-login](native-official-login.md)。该草案是 draft，不改 UAA-L19 的当前代码锁。
