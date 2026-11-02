@@ -42,13 +42,14 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
   gateway: async () => ({ status: 'ok', models: [] }),
   openaiResponses: async () => ({ status: 'ok', models: [] }),
+  geminiGenerate: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 
 describe('preset catalog (acceptance 1, 5)', () => {
   it('contains the spec presets with the specified connection facts', () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
-      'codex', 'codex-responses', 'claude-code', 'gemini-aistudio', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio', 'magpie',
+      'codex', 'codex-responses', 'claude-code', 'gemini-aistudio', 'gemini-generate', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio', 'magpie',
     ]);
     const byId = Object.fromEntries(PRESETS.map((p) => [p.id, p]));
     expect(byId['codex'].transport).toBe('codex-cli');
@@ -61,6 +62,12 @@ describe('preset catalog (acceptance 1, 5)', () => {
     expect(byId['claude-code'].transport).toBe('claude-code');
     expect(byId['gemini-aistudio']).toMatchObject({ transport: 'gemini-api', api_key_env: 'GOOGLE_API_KEY' });
     expect(byId['gemini-aistudio'].base_url).toBeUndefined();
+    expect(byId['gemini-generate'].transport).toBe('gemini-generate');
+    expect(byId['gemini-generate'].connection).toEqual({
+      endpoint: 'https://generativelanguage.googleapis.com', wire_protocol: 'gemini', route_profile: 'gemini-generate-content-v1',
+    });
+    expect(byId['gemini-generate'].api_key_env).toBeUndefined();
+    expect(byId['gemini-generate'].base_url).toBeUndefined();
     expect(byId['openai']).toMatchObject({ base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY' });
     expect(byId['deepseek']).toMatchObject({ base_url: 'https://api.deepseek.com/v1', api_key_env: 'DEEPSEEK_API_KEY' });
     expect(byId['anthropic']).toMatchObject({ base_url: 'https://api.anthropic.com/v1', api_key_env: 'ANTHROPIC_API_KEY' });
@@ -110,7 +117,7 @@ describe('preset catalog (acceptance 1, 5)', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await runPresetsCommand({ json: true });
     const parsed = JSON.parse(log.mock.calls.map((c) => c.join(' ')).join('\n'));
-    expect(parsed).toHaveLength(10);
+    expect(parsed).toHaveLength(11);
     expect(parsed.find((p: { id: string }) => p.id === 'openai')).toEqual({
       id: 'openai', name: 'OpenAI API', transport: 'openai-compatible',
       base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY',
@@ -161,6 +168,23 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
         expect((raw.raw.auth as Record<string, unknown>)['codex-responses']).toEqual({ mode: 'unknown' });
         expect(readFileSync(p, 'utf-8')).not.toMatch(/api_key/);
         expect(readFileSync(p, 'utf-8')).not.toContain('receipt_source');
+      } else if (preset.id === 'gemini-generate') {
+        expect(entry).toEqual({ transport: 'gemini-generate', connection: 'gemini-generate' });
+        expect(entry.api_key).toBeUndefined();
+        expect(entry.model).toBeUndefined();
+        expect((raw.raw.connections as Record<string, unknown>)['gemini-generate']).toEqual({
+          endpoint: 'https://generativelanguage.googleapis.com',
+          wire_protocol: 'gemini',
+          route_profile: 'gemini-generate-content-v1',
+          auth_ref: 'gemini-generate',
+          quota_pool: { pool_state: 'unknown' },
+          capability: { generation: 'gemini', tools: 'none' },
+          visibility: 'direct',
+        });
+        expect((raw.raw.auth as Record<string, unknown>)['gemini-generate']).toEqual({ mode: 'unknown' });
+        expect(readFileSync(p, 'utf-8')).not.toMatch(/api_key/);
+        expect(readFileSync(p, 'utf-8')).not.toContain('receipt_source');
+        expect(readFileSync(p, 'utf-8')).not.toContain('v1internal');
       } else if (preset.api_key_env) expect(entry.api_key).toBe('${' + preset.api_key_env + '}');
       else if (preset.local) expect(entry.api_key).toBe(LOCAL_PLACEHOLDER_KEY);
       else expect(entry.api_key).toBeUndefined();
@@ -440,6 +464,7 @@ describe('mode exclusivity (acceptance 8)', () => {
       cliStatus: async () => { counts.cli++; return { available: true }; },
       gateway: async () => ({ status: 'ok', models: [] }),
       openaiResponses: async () => ({ status: 'ok', models: [] }),
+      geminiGenerate: async () => ({ status: 'ok', models: [] }),
     };
     // Seed sources that WOULD call every lister if discovery ran.
     const p = tempConfig([

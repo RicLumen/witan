@@ -32,7 +32,7 @@
 import type { AIProvider, ChatMessage, ProviderReceipt } from '../providers/types.js';
 import { callWithReceipt } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
-import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
+import { GenerationCallError, IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -303,6 +303,12 @@ export interface AttemptUsage {
    * (`X-Magpie-Provider` / `X-Magpie-Model`). Not pool verification.
    */
   gatewayReported?: { provider?: string; model?: string };
+  /**
+   * Completed continuation hops copied off the receipt. Each hop's usage
+   * stands alone; `reported*` fields are the sum, and only for fields
+   * every hop reported.
+   */
+  hops?: { usage: { input?: number; output?: number; cached?: number; reasoning?: number; basis: 'reported' | 'estimated' | 'unknown' } }[];
 }
 
 /** meteredCall 需要的最小运行上下文（避免循环导入）。 */
@@ -380,6 +386,17 @@ export async function meteredCall(
       }
       if (typeof r.responseId === 'string' && r.responseId) usage.responseId = r.responseId;
       if (typeof r.attempts === 'number') usage.upstreamAttempts = r.attempts;
+      if (Array.isArray(r.hops) && r.hops.length > 0) {
+        usage.hops = r.hops.map((hop) => ({
+          usage: {
+            basis: hop.usage.basis,
+            ...(hop.usage.input !== undefined ? { input: hop.usage.input } : {}),
+            ...(hop.usage.output !== undefined ? { output: hop.usage.output } : {}),
+            ...(hop.usage.cached !== undefined ? { cached: hop.usage.cached } : {}),
+            ...(hop.usage.reasoning !== undefined ? { reasoning: hop.usage.reasoning } : {}),
+          },
+        }));
+      }
       // S1 round-1 P2-3: external usage numbers enter the budget only
       // when finite and non-negative; an invalid side falls back to
       // the estimate and is audited, never silently clipped or charged.
@@ -477,7 +494,7 @@ export async function meteredCall(
       // already reported usage. Settle that. Other failures before a
       // receipt stay unknown. A gateway upstream failure still carries
       // its send count.
-      if (err instanceof IncompleteGenerationError && err.receipt) applyReceipt(err.receipt);
+      if ((err instanceof IncompleteGenerationError || err instanceof GenerationCallError) && err.receipt) applyReceipt(err.receipt);
       if (err instanceof GatewayUpstreamError) usage.upstreamAttempts = err.attempts;
       usage.usageSource ??= 'unknown';
       usage.gatewayVisibility ??= 'unknown';

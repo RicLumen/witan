@@ -225,7 +225,7 @@ program
       const participant = config.participants[id];
       // A gateway connection source has no model until `witan models`
       // saves one. Constructing it throws; it is not a runnable check.
-      if ((participant?.transport === 'gateway' || participant?.transport === 'openai-responses') && !participant.model) skipped.push(id);
+      if ((participant?.transport === 'gateway' || participant?.transport === 'openai-responses' || participant?.transport === 'gemini-generate') && !participant.model) skipped.push(id);
       else ids.push(id);
     }
     await withProviderScope(async () => {

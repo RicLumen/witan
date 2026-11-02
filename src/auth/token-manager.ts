@@ -90,6 +90,8 @@ function refreshedOauthValue(previous: CredentialValue, result: RefreshResult, l
   const scopes = result.scopes ?? prev?.scopes;
   if (scopes !== undefined) value.scopes = [...scopes];
   if (prev?.email !== undefined) value.email = prev.email;
+  if (prev?.googleClientId !== undefined) value.googleClientId = prev.googleClientId;
+  if (prev?.googleClientSecret !== undefined) value.googleClientSecret = prev.googleClientSecret;
   return value;
 }
 

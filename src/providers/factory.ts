@@ -15,6 +15,7 @@ import { GeminiApiProvider } from './api/gemini.js';
 import { OpenAICompatibleProvider } from './api/openai-compatible.js';
 import { GatewayApiProvider } from './api/gateway.js';
 import { OpenAIResponsesProvider } from './api/openai-responses.js';
+import { GeminiGenerateProvider, GEMINI_ORIGIN } from './api/gemini-generate.js';
 import { MockProvider } from './mock.js';
 import { createGatewayClient } from '../gateway/client.js';
 import { compileRoutes } from '../gateway/routes.js';
@@ -76,6 +77,24 @@ function inadmissibleResponsesProvider(id: string, model: string, detail: string
   return {
     name: id,
     transport: 'openai-responses',
+    model,
+    toolPolicy: 'disabled',
+    async chat() {
+      throwIfAborted();
+      throw new Error(detail);
+    },
+    async checkAvailability(options?: { signal?: AbortSignal }) {
+      throwIfAborted(currentSignal(options?.signal));
+      return status;
+    },
+  };
+}
+
+function inadmissibleGeminiProvider(id: string, model: string, detail: string): AIProvider {
+  const status: ProviderStatus = { available: false, reason: 'no_auth', detail };
+  return {
+    name: id,
+    transport: 'gemini-generate',
     model,
     toolPolicy: 'disabled',
     async chat() {
@@ -368,6 +387,93 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
       });
       break;
     }
+    case 'gemini-generate': {
+      if (!gatewayCtx) {
+        throw new Error(
+          `Participant "${id}": transport "gemini-generate" requires a gateway context (connections + auth + credential store). ` +
+          'Build one with buildGatewayContext(config) and pass it to createProvider.'
+        );
+      }
+      const connectionName = cfg.connection;
+      if (!connectionName) throw new Error(`Participant "${id}": transport "gemini-generate" requires a "connection".`);
+      const conn = gatewayCtx.connections[connectionName];
+      if (!conn) throw new Error(`Participant "${id}": connection "${connectionName}" is not declared in config.connections.`);
+      if (!cfg.model) throw new Error(`Participant "${id}": transport "gemini-generate" requires a "model".`);
+      const credentialExists = (ref: { store: string; id: string }) => {
+        try {
+          return gatewayCtx.store.load({ store: 'witan', id: ref.id }) !== undefined;
+        } catch (err) {
+          if (err instanceof AuthError && err.code === 'AUTH_CONFIG_INVALID') return false;
+          throw err;
+        }
+      };
+      const resolved = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+      if (resolved.auth.state !== 'configured') {
+        const detail = `Participant "${id}": connection "${connectionName}" is not admissible (auth state ${gatewayAuthLabel(resolved.auth)}).`;
+        provider = inadmissibleGeminiProvider(id, cfg.model, detail);
+        break;
+      }
+      if (resolved.wireProtocol !== 'gemini' || resolved.routeProfile !== 'gemini-generate-content-v1') {
+        throw new Error(`Participant "${id}": transport "gemini-generate" requires wire gemini and profile gemini-generate-content-v1.`);
+      }
+      if (conn.visibility !== 'direct' || conn.capability?.generation !== 'gemini') {
+        throw new Error(`Participant "${id}": gemini-generate requires visibility direct and capability.generation gemini.`);
+      }
+      let origin: URL;
+      try {
+        origin = new URL(conn.endpoint);
+      } catch {
+        throw new Error(`Participant "${id}": gemini-generate endpoint must be ${GEMINI_ORIGIN}`);
+      }
+      if (origin.origin !== GEMINI_ORIGIN || origin.username || origin.password || (origin.pathname !== '/' && origin.pathname !== '') || origin.search || origin.hash) {
+        throw new Error(`Participant "${id}": gemini-generate endpoint must be ${GEMINI_ORIGIN}`);
+      }
+      const profile = getProfile(resolved.routeProfile);
+      const route = profile.routes.find((r) => r.incoming.method === 'POST' && r.upstream.path === '/v1beta/models/{model}:streamGenerateContent');
+      if (!route || profile.routes.some((r) => r.upstream.path.includes('v1internal') || r.upstream.path.includes('aiplatform.googleapis.com'))) {
+        throw new Error(`Participant "${id}": route profile "${resolved.routeProfile}" is not the official Gemini stream route.`);
+      }
+      const loaded = gatewayCtx.store.load({ store: 'witan', id: resolved.auth.credentialRef.id });
+      if (!loaded?.value) {
+        provider = inadmissibleGeminiProvider(id, cfg.model, `Participant "${id}": credential is missing.`);
+        break;
+      }
+      const kind = loaded.value.kind === 'oauth' ? 'oauth' : 'api-key';
+      const injector = managerToInjector(gatewayCtx.manager, resolved.auth.credentialRef, resolved.auth.scheme, profile.identityHeaders ?? []);
+      const checkConnection = async (): Promise<ProviderStatus> => {
+        const current = resolveConnection(connectionName, conn, gatewayCtx.auth, { credentialExists });
+        const verdict = checkConnectionAdmissible(current, (ref) => {
+          const record = gatewayCtx.store.load({ store: 'witan', id: ref.id });
+          if (!record) return undefined;
+          const oauth = record.value !== null && record.value.kind === 'oauth' ? record.value : undefined;
+          return {
+            id: record.credentialVersion,
+            providerProfile: record.providerProfile,
+            state: record.state,
+            credentialVersion: record.credentialVersion,
+            revision: record.revision,
+            expiresAt: oauth?.expiresAt,
+            hasRefreshToken: oauth?.refreshToken !== undefined,
+            lastRefresh: oauth?.lastRefresh,
+            retryAfter: record.retryAfter,
+            reauthReason: record.reauthReason,
+          };
+        });
+        return verdict.admissible
+          ? { available: true }
+          : { available: false, reason: 'no_auth', detail: verdict.reason };
+      };
+      provider = new GeminiGenerateProvider({
+        name: id,
+        model: cfg.model,
+        auth: injector,
+        credentialKind: kind,
+        effectiveReasoningEffort: effective,
+        checkConnection,
+        timeoutMs: resolveCallTimeoutMs(cfg.call_timeout_ms, conn.call_timeout_ms),
+      });
+      break;
+    }
     // Explicitly unsupported: fail loudly instead of silently misrouting (R19).
     case 'anthropic-api':
       throw new Error(
@@ -400,7 +506,7 @@ export interface ResolvedParticipant {
  * reporting it as effective is forbidden (spec §4). Such participants
  * fail explicitly at run preparation, before any generation.
  */
-export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api', 'gateway', 'openai-responses']);
+export const EFFORT_ENCODING_CHANNELS = new Set(['codex-cli', 'openai-compatible', 'gemini-api', 'gateway', 'openai-responses', 'gemini-generate']);
 
 /** Build providers for the given ids and check each one's availability. */
 export async function resolveParticipants(

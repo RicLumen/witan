@@ -47,6 +47,15 @@ const CATALOG = {
         reasoningEffortOptions: ['low', 'medium', 'high'],
         note: 'no free quota on AI Studio free tier',
     },
+    // Same native thinkingLevel values on the official stream transport.
+    'gemini-generate:gemini-3.8-flash': {
+        reasoningEffortOptions: ['low', 'medium', 'high'],
+        note: 'official Gemini API streamGenerateContent; billed as API usage',
+    },
+    'gemini-generate:gemini-3.8-pro': {
+        reasoningEffortOptions: ['low', 'medium', 'high'],
+        note: 'official Gemini API streamGenerateContent; billed as API usage',
+    },
     // Claude Code CLI: the CLI exposes no per-model native effort tiers to
     // witan, so through this transport no reasoning_effort options are
     // selectable (verified-unsupported via this transport, not a claim

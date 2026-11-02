@@ -261,7 +261,31 @@ function validateReceipt(v, field) {
         fail(`${field}.upstreamReported must be a boolean when present`);
     }
     validateGatewayReported(o.gatewayReported, field);
+    validateHops(o.hops, field);
     return v;
+}
+function validateUsageFields(u, field) {
+    if (u.basis !== 'reported' && u.basis !== 'estimated' && u.basis !== 'unknown') {
+        fail(`${field}.basis must be reported|estimated|unknown`);
+    }
+    for (const k of ['input', 'output', 'cached', 'reasoning']) {
+        if (u[k] !== undefined && !validUsageNumber(u[k]))
+            fail(`${field}.${k} must be a finite number >= 0 when present`);
+    }
+}
+function validateHops(v, field) {
+    if (v === undefined)
+        return;
+    if (!Array.isArray(v) || v.length === 0)
+        fail(`${field}.hops must be a non-empty array when present`);
+    for (let i = 0; i < v.length; i++) {
+        const hop = v[i];
+        if (!isObj(hop) || Object.keys(hop).some((k) => k !== 'usage'))
+            fail(`${field}.hops[${i}] must be { usage }`);
+        if (!isObj(hop.usage))
+            fail(`${field}.hops[${i}].usage must be an object`);
+        validateUsageFields(hop.usage, `${field}.hops[${i}].usage`);
+    }
 }
 /** X-Magpie-* identity copied onto a receipt. Unknown keys are refused. */
 function validateGatewayReported(v, field) {
@@ -799,6 +823,7 @@ export function validateV2CheckpointState(v, phase) {
         if (uu.upstreamReported !== undefined && typeof uu.upstreamReported !== 'boolean')
             fail(`v2 state.usage[${i}].upstreamReported must be a boolean when present`);
         validateGatewayReported(uu.gatewayReported, `v2 state.usage[${i}]`);
+        validateHops(uu.hops, `v2 state.usage[${i}]`);
     }
     validateRiskList(v.risks, 'v2 state.risks');
     validateRiskList(v.pendingRisks, 'v2 state.pendingRisks');

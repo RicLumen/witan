@@ -23,7 +23,7 @@ import { getProfile } from '../gateway/profiles.js';
  */
 export interface PresetConnection {
   endpoint: string;
-  wire_protocol: 'chat' | 'responses';
+  wire_protocol: 'chat' | 'responses' | 'gemini';
   route_profile: string;
 }
 
@@ -79,6 +79,17 @@ export const PRESETS: ProviderPreset[] = [
     note: 'Free tier measured at ~5 RPM / 20 RPD for one AI Studio project (2026-10; varies by model/project — check your account limits). Free-tier users should add quota / quota_group / free_tier: true themselves.',
   },
   {
+    id: 'gemini-generate',
+    name: 'Gemini API (official streamGenerateContent)',
+    transport: 'gemini-generate',
+    connection: {
+      endpoint: 'https://generativelanguage.googleapis.com',
+      wire_protocol: 'gemini',
+      route_profile: 'gemini-generate-content-v1',
+    },
+    note: 'Official POST https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent. Auth stays unknown until `witan auth add-api-key` or an imported gemini-oauth credential, then mode: credential, scheme: bearer. No Vertex, no Antigravity, no model, roles, or placeholder key.',
+  },
+  {
     id: 'openai',
     name: 'OpenAI API',
     transport: 'openai-compatible',
@@ -130,7 +141,7 @@ export const PRESETS: ProviderPreset[] = [
   },
 ];
 
-const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway', 'openai-responses'];
+const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway', 'openai-responses', 'gemini-generate'];
 
 /** 127.0.0.0/8, localhost, and ::1. Magpie's default listener is 127.0.0.1. */
 export function isLoopbackEndpoint(endpoint: string): boolean {
@@ -174,8 +185,8 @@ export function validatePresets(presets: ProviderPreset[] = PRESETS): void {
       throw new Error(`Preset "${p.id}": a connection preset is not a placeholder-key local preset`);
     }
     if (p.connection !== undefined) {
-      if (p.transport !== 'gateway' && p.transport !== 'openai-responses') {
-        throw new Error(`Preset "${p.id}": a connection preset must use transport gateway or openai-responses`);
+      if (p.transport !== 'gateway' && p.transport !== 'openai-responses' && p.transport !== 'gemini-generate') {
+        throw new Error(`Preset "${p.id}": a connection preset must use transport gateway, openai-responses, or gemini-generate`);
       }
       if (p.base_url !== undefined || p.api_key_env !== undefined) {
         throw new Error(`Preset "${p.id}": a connection preset must not set base_url or api_key_env`);
@@ -190,8 +201,12 @@ export function validatePresets(presets: ProviderPreset[] = PRESETS): void {
         if (p.connection.wire_protocol !== 'chat' || profile.wireProtocol !== 'chat') {
           throw new Error(`Preset "${p.id}": a gateway preset is chat only`);
         }
-      } else if (p.connection.wire_protocol !== 'responses' || p.connection.route_profile !== 'openai-responses-v1' || profile.wireProtocol !== 'responses') {
-        throw new Error(`Preset "${p.id}": openai-responses requires profile openai-responses-v1`);
+      } else if (p.transport === 'openai-responses') {
+        if (p.connection.wire_protocol !== 'responses' || p.connection.route_profile !== 'openai-responses-v1' || profile.wireProtocol !== 'responses') {
+          throw new Error(`Preset "${p.id}": openai-responses requires profile openai-responses-v1`);
+        }
+      } else if (p.connection.wire_protocol !== 'gemini' || p.connection.route_profile !== 'gemini-generate-content-v1' || profile.wireProtocol !== 'gemini') {
+        throw new Error(`Preset "${p.id}": gemini-generate requires profile gemini-generate-content-v1`);
       }
       let url: URL;
       try {
@@ -206,7 +221,7 @@ export function validatePresets(presets: ProviderPreset[] = PRESETS): void {
       if (url.protocol !== 'https:' && !(isLocal && url.protocol === 'http:')) {
         throw new Error(`Preset "${p.id}": connection endpoint must be https (http only for loopback)`);
       }
-    } else if (p.transport === 'gateway' || p.transport === 'openai-responses') {
+    } else if (p.transport === 'gateway' || p.transport === 'openai-responses' || p.transport === 'gemini-generate') {
       throw new Error(`Preset "${p.id}": transport ${p.transport} requires a connection`);
     }
     if (p.base_url !== undefined) {
@@ -282,6 +297,7 @@ export function planInstantiation(rawFile: RawConfigFile, presetId: string, asNa
     throw new Error(`Auth "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
   }
   const officialResponses = preset.transport === 'openai-responses';
+  const officialGemini = preset.transport === 'gemini-generate';
   const connection: ConnectionConfig = {
     endpoint: preset.connection.endpoint,
     wire_protocol: preset.connection.wire_protocol,
@@ -289,19 +305,21 @@ export function planInstantiation(rawFile: RawConfigFile, presetId: string, asNa
     auth_ref: id,
     // Magpie reports windows separately. This declaration is not a
     // verification of which account pays (UAA-L08, UAA-L11). The
-    // official Responses preset likewise does not claim a verified pool.
+    // official direct presets likewise do not claim a verified pool.
     quota_pool: { pool_state: 'unknown' },
     capability: officialResponses
       ? { generation: 'responses', tools: 'none' }
-      : { generation: 'chat', tools: 'none' },
-    visibility: officialResponses ? 'direct' : 'gateway',
+      : officialGemini
+        ? { generation: 'gemini', tools: 'none' }
+        : { generation: 'chat', tools: 'none' },
+    visibility: officialResponses || officialGemini ? 'direct' : 'gateway',
   };
   return {
     id,
     preset,
     entry,
     connections: { [id]: connection },
-    auth: { [id]: officialResponses ? { mode: 'unknown' } : authDeclarationForEndpoint(preset.connection.endpoint) },
+    auth: { [id]: officialResponses || officialGemini ? { mode: 'unknown' } : authDeclarationForEndpoint(preset.connection.endpoint) },
   };
 }
 

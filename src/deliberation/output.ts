@@ -176,11 +176,12 @@ export function formatReceipt(label: string, receipt?: ProviderReceipt): string 
   const reported = receipt.reportedModel ?? '回执未报';
   const notes = receiptNotes(receipt);
   const u = receipt.usage;
-  if (u.basis === 'unknown') return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知${gatewayReportedSuffix(receipt)}`;
+  const hops = receipt.hops && receipt.hops.length > 0 ? `；${receipt.hops.length} 跳` : '';
+  if (u.basis === 'unknown') return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知${hops}${gatewayReportedSuffix(receipt)}`;
   const parts = [`输入 ${u.input ?? '未知'}`, `输出 ${u.output ?? '未知'}`];
   if (u.cached !== undefined) parts.push(`缓存 ${u.cached}`);
   if (u.reasoning !== undefined) parts.push(`推理 ${u.reasoning}`);
-  return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）${gatewayReportedSuffix(receipt)}`;
+  return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）${hops}${gatewayReportedSuffix(receipt)}`;
 }
 
 /** X-Magpie-Provider / X-Magpie-Model, labelled as gateway-reported. */
@@ -209,6 +210,8 @@ export interface V1ReceiptEntry {
   upstreamReportUnknown: boolean;
   /** Gateway response headers, when the receipt carried them. */
   gatewayReported?: ProviderReceipt['gatewayReported'];
+  /** Continuation hops, when the receipt carried them. */
+  hops?: ProviderReceipt['hops'];
 }
 
 /** Structured receipt ledger for a v1 result (MCP projection input). */
@@ -231,6 +234,7 @@ export function collectV1Receipts(result: DeliberationResult): V1ReceiptEntry[] 
       upstreamUnreported: facts.upstreamUnreported,
       upstreamReportUnknown: facts.upstreamReportUnknown,
       ...(receipt.gatewayReported ? { gatewayReported: receipt.gatewayReported } : {}),
+      ...(receipt.hops ? { hops: receipt.hops } : {}),
     });
   };
   for (const round of result.rounds) {
@@ -264,6 +268,8 @@ export interface LedgerReceiptRow {
   upstreamReported?: boolean;
   /** Copied from the receipt. Gateway-reported identity, not verification. */
   gatewayReported?: { provider?: string; model?: string };
+  /** Continuation hops copied off the receipt. Not recomputed. */
+  hops?: ProviderReceipt['hops'];
 }
 
 /** MCP / CLI projection of one ledger row. Fields copy the row; they are not recomputed usage. */
@@ -287,6 +293,7 @@ export interface V2ReceiptEntry {
   upstreamReportUnknown: boolean;
   ok: boolean;
   gatewayReported?: { provider?: string; model?: string };
+  hops?: ProviderReceipt['hops'];
 }
 
 /** Project the v2 attempt ledger. Missing ledger (older results) is an empty list, not fabricated rows. */
@@ -315,6 +322,7 @@ export function collectV2Receipts(usage: readonly LedgerReceiptRow[] | undefined
       upstreamReportUnknown: hasReceipt && row.gatewayVisibility === 'gateway' && row.upstreamReported === undefined,
       ok: row.ok,
       ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
+      ...(row.hops ? { hops: row.hops } : {}),
     };
   });
 }
@@ -343,6 +351,7 @@ export function formatLedgerReceipt(row: LedgerReceiptRow): string | null {
     source: row.gatewayVisibility ?? 'unknown',
     ...(row.upstreamReported !== undefined ? { upstreamReported: row.upstreamReported } : {}),
     ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
+    ...(row.hops ? { hops: row.hops } : {}),
   });
 }
 

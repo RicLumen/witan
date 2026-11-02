@@ -21,7 +21,7 @@ import type { RawConfigFile } from '../config/edit.js';
  */
 export interface PresetConnection {
     endpoint: string;
-    wire_protocol: 'chat' | 'responses';
+    wire_protocol: 'chat' | 'responses' | 'gemini';
     route_profile: string;
 }
 export interface ProviderPreset {

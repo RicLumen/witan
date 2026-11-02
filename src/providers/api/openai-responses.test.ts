@@ -128,7 +128,7 @@ describe('openai-responses profile and loader', () => {
     expect(getProfile('codex-responses-v1').routes[0].upstream.path).toBe('/backend-api/codex/responses');
   });
 
-  it('accepts responses only with openai-responses-v1 and still rejects verified and gemini', () => {
+  it('accepts responses only with openai-responses-v1, accepts official gemini, and still rejects verified', () => {
     const dir = mkdtempSync(join(tmpdir(), 'witan-responses-'));
     const write = (body: string) => {
       const path = join(dir, 'c.yaml');
@@ -182,7 +182,7 @@ describe('openai-responses profile and loader', () => {
       '    capability: { generation: gemini, tools: none }',
       '',
     ].join('\n'));
-    expect(() => validateConfig(gemini)).toThrow(/UAA-L19/);
+    expect(() => validateConfig(gemini)).not.toThrow();
 
     const verified = write([
       'version: 1',

@@ -97,6 +97,14 @@ export interface ReceiptUsage {
 }
 
 /**
+ * One completed continuation hop. Usage is that hop alone.
+ * Absent fields stay absent. The hop does not carry answer text.
+ */
+export interface ReceiptHop {
+  usage: ReceiptUsage;
+}
+
+/**
  * Where a receipt came from. 'direct' = the upstream answered witan
  * directly; 'gateway' = the answer came through a gateway (e.g. magpie);
  * 'unknown' = the transport exposes no receipt provenance.
@@ -123,6 +131,12 @@ export interface ProviderReceipt {
    * transport cannot observe the send count.
    */
   attempts?: number;
+  /**
+   * Completed continuation hops, in order. Present when the transport
+   * hops. The summed `usage` is not a substitute for this list: a field
+   * is summed only when every hop reported it.
+   */
+  hops?: ReceiptHop[];
   /**
    * Source metadata about the upstream model name (UAA-L05). Independent
    * of `reportedModel` and of `source` — not one status enum.

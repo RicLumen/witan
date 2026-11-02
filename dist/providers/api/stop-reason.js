@@ -10,6 +10,21 @@ const CONTENT_FILTER = new Set([
     'spii',
     'image_safety',
 ]);
+/**
+ * A generation failure that is not one of the two incomplete kinds.
+ * `OTHER`, a stream that dies, and a continuation that cannot finish
+ * use this. The receipt may list hop usage. It never carries answer text.
+ */
+export class GenerationCallError extends Error {
+    code;
+    receipt;
+    constructor(code, message, receipt) {
+        super(message);
+        this.name = 'GenerationCallError';
+        this.code = code;
+        this.receipt = receipt;
+    }
+}
 export class IncompleteGenerationError extends Error {
     kind;
     /** Upstream value, unchanged apart from being the string that was reported. */

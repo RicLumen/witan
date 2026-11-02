@@ -672,3 +672,21 @@ astra。轮次一直加到再加一轮不再有帮助为止。rpm/rpd 留在参�
 无工具的多轮 REST 要不要回放 thought signature，思考文档没有对
 「不带函数声明」写成必须或不必。上游若因此拒绝，调用失败，不删历史
 再重试。这不是待 owner 选择的产品问题。
+
+## Slice 2 补记（规范没写、实现时定下的）
+
+2026-11-02，`gemini-generate` 这一条。本文仍是 draft。下面只记规范没有句子的格子；`CONTINUATION` 续跳、最终 `MAX_TOKENS` 不提高上限、`OTHER` 与安全类 `finishReason` 直接失败，都按上文，不在这里改。
+
+1. 请求 JSON 用 Generating content 参考里的 JSON 名：`systemInstruction`、`continuationToken`、`generationConfig.thinkingConfig.thinkingLevel`。上文的 `system_instruction` 是同一字段的 proto 名。不另发一份 snake_case。
+2. `messages` 里的 `system` 角色并进 `systemInstruction`，不写成 `contents` 的一轮。Gemini 的角色只有 `user` 和 `model`。
+3. 不发送 `maxOutputTokens`。续跳只在 `finishReason` 为 `CONTINUATION` 且这一跳给出了新的 `continuationToken` 时发生。最终 `MAX_TOKENS` 即使带着 token 也不再请求，也不把上限调高。
+4. 一次调用共用参与者的那个截止时间，不按跳重置。超时失败，不交已拼文本。
+5. 已完成跳的上限是 32。这是循环守卫，不是输出预算。到了仍是 `CONTINUATION` 则整次失败。
+6. 流里提前出现的 `continuationToken` 确认该点之前的非 thought 文本。流在 `finishReason` 之前断开：还没有 token 则失败且不重发；已有 token 则丢掉尚未确认的增量，用该 token 再请求一次。这一次再断开，整次失败。HTTP 错误不是这种断开，不靠 token 再试。401 仍只再试一次认证。
+7. 回执 `hops` 只记已经拿到 `finishReason` 的跳。没走完的断开不记成一跳。`modelVersion` 的最后一个非空字符串写入 `reportedModel`；`responseId` 同样取最后一次非空值。都没有则 `reportedModel` 为 null。
+8. 用量里非有限或负数的分项当作没报，不写成 0。
+9. `finishReason` 为 `OTHER` 是 `GenerationCallError`（code `OTHER`）。`promptFeedback.blockReason` 仍走内容过滤，包括 block 原因 `OTHER`。没列入上文的其它 `finishReason`（例如函数调用类）整次失败，不交文本。
+10. 有非 thought 文本、同时有 function call：交出文本，不执行调用。只有函数调用、没有文本：失败，错误里不带参数。
+11. API key 只放查询参数 `key`，不放 `Authorization`，也不放 `x-goog-api-key`。OAuth 用 `Authorization: Bearer`。Cloud 项目号用凭据上的 `accountId`，有则写 `x-goog-user-project`，没有不编一个。
+12. 不新做浏览器登录。API key 走既有 `witan auth add-api-key`。OAuth 走既有 `witan-oauth-v1` 导入，`providerProfile` 为 `gemini-oauth`，用户自己的 client id / client secret 写在 oauth 值的 `googleClientId` / `googleClientSecret`（登出时随 value 清掉）。刷新只打 `https://oauth2.googleapis.com/token`。响应里没有新的 refresh token 就留着原来的；失败不把旧的再送一次。Codex CLI 的 client id、`dynamic_agent_client`、`oaiapp_` 前缀不能存成这份 client id。不读取 `~/.gemini`。
+13. 列模型时 400、401、403 都是 `no_auth`。生成中的 401 再试一次；403 不重试，直接 `UPSTREAM_AUTH_REJECTED`。刷新失败（没有 refresher、要重新登录、结果不确定、退避中）也记成这一次的 `UPSTREAM_AUTH_REJECTED`，正文用固定短句。

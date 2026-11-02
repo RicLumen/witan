@@ -31,6 +31,13 @@ export type CredentialValue =
       /** Granted scopes from the token response. Absent on imported CLI sessions. */
       scopes?: string[];
       email?: string;
+      /**
+       * The user's own Google OAuth client id. Not the SIWC `clientId`
+       * on the record, and not a borrowed gemini-cli / agy client id.
+       */
+      googleClientId?: string;
+      /** Desktop client secret for that same client. A secret; wiped with the value. */
+      googleClientSecret?: string;
     }
   | null;
 

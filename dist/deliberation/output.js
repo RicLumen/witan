@@ -49,14 +49,15 @@ export function formatReceipt(label, receipt) {
     const reported = receipt.reportedModel ?? '回执未报';
     const notes = receiptNotes(receipt);
     const u = receipt.usage;
+    const hops = receipt.hops && receipt.hops.length > 0 ? `；${receipt.hops.length} 跳` : '';
     if (u.basis === 'unknown')
-        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知${gatewayReportedSuffix(receipt)}`;
+        return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；用量未知${hops}${gatewayReportedSuffix(receipt)}`;
     const parts = [`输入 ${u.input ?? '未知'}`, `输出 ${u.output ?? '未知'}`];
     if (u.cached !== undefined)
         parts.push(`缓存 ${u.cached}`);
     if (u.reasoning !== undefined)
         parts.push(`推理 ${u.reasoning}`);
-    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）${gatewayReportedSuffix(receipt)}`;
+    return `${label}: 请求 ${receipt.requestedModel} / 回执 ${reported}${notes}；${parts.join(' / ')}（${receiptUsageLabel(receipt)}）${hops}${gatewayReportedSuffix(receipt)}`;
 }
 /** X-Magpie-Provider / X-Magpie-Model, labelled as gateway-reported. */
 function gatewayReportedSuffix(receipt) {
@@ -91,6 +92,7 @@ export function collectV1Receipts(result) {
             upstreamUnreported: facts.upstreamUnreported,
             upstreamReportUnknown: facts.upstreamReportUnknown,
             ...(receipt.gatewayReported ? { gatewayReported: receipt.gatewayReported } : {}),
+            ...(receipt.hops ? { hops: receipt.hops } : {}),
         });
     };
     for (const round of result.rounds) {
@@ -129,6 +131,7 @@ export function collectV2Receipts(usage) {
             upstreamReportUnknown: hasReceipt && row.gatewayVisibility === 'gateway' && row.upstreamReported === undefined,
             ok: row.ok,
             ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
+            ...(row.hops ? { hops: row.hops } : {}),
         };
     });
 }
@@ -157,6 +160,7 @@ export function formatLedgerReceipt(row) {
         source: row.gatewayVisibility ?? 'unknown',
         ...(row.upstreamReported !== undefined ? { upstreamReported: row.upstreamReported } : {}),
         ...(row.gatewayReported ? { gatewayReported: row.gatewayReported } : {}),
+        ...(row.hops ? { hops: row.hops } : {}),
     });
 }
 /** Observation-source label for display (S0 §Quota). */

@@ -65,16 +65,18 @@ export type QuotaPool = PoolObservation;
 
 /**
  * What production generation a connection is allowed to perform.
- * `responses` is the official OpenAI Responses connection. Other
- * generation names, including gemini, stay rejected (UAA-L19).
+ * `responses` is the official OpenAI Responses connection.
+ * `gemini` is the official Gemini streamGenerateContent connection.
+ * Other generation names, including anthropic, stay rejected (UAA-L19).
  */
-export type ConnectionGeneration = 'chat' | 'none' | 'responses';
+export type ConnectionGeneration = 'chat' | 'none' | 'responses' | 'gemini';
 
 export interface ConnectionCapability {
   /**
    * `chat` may generate chat. `responses` may generate on the official
-   * OpenAI Responses profile. `none` is not a generation endpoint.
-   * Gemini and Anthropic generation stay rejected.
+   * OpenAI Responses profile. `gemini` may generate on the official
+   * Gemini stream profile. `none` is not a generation endpoint.
+   * Anthropic generation stays rejected.
    */
   generation: ConnectionGeneration;
   /** API and gateway connections are constructed with no tools. */
