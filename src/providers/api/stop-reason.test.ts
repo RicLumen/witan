@@ -172,6 +172,7 @@ describe('gateway', () => {
       name: 'gw',
       model: 'm',
       client: clientReturning(body),
+      endpoint: 'http://127.0.0.1:9',
       incomingPath: '/v1/chat/completions',
       checkConnection: async () => ({ available: true }),
     });

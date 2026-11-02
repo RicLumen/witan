@@ -11,6 +11,7 @@
  * the openai-compatible provider.
  */
 import type { GatewayClient } from '../../gateway/client.js';
+import { probeEndpoint } from '../reachability.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import {
@@ -42,6 +43,8 @@ export interface GatewayApiProviderOptions {
   name: string;
   model: string;
   client: GatewayClient;
+  /** Connection origin. Doctor probes it; a refused socket is not an upstream error. */
+  endpoint: string;
   /** Incoming path of the profile's chat route (e.g. /v1/chat/completions). */
   incomingPath: string;
   effectiveReasoningEffort?: string;
@@ -79,6 +82,7 @@ export class GatewayApiProvider implements AIProvider {
   readonly toolPolicy = 'disabled' as const;
   readonly model: string;
   private readonly client: GatewayClient;
+  private readonly endpoint: string;
   private readonly incomingPath: string;
   private readonly effectiveReasoningEffort?: string;
   private readonly checkConnection: () => Promise<ProviderStatus>;
@@ -88,6 +92,7 @@ export class GatewayApiProvider implements AIProvider {
     this.name = opts.name;
     this.model = opts.model;
     this.client = opts.client;
+    this.endpoint = opts.endpoint;
     this.incomingPath = opts.incomingPath;
     this.effectiveReasoningEffort = opts.effectiveReasoningEffort;
     this.checkConnection = opts.checkConnection;
@@ -188,6 +193,13 @@ export class GatewayApiProvider implements AIProvider {
   async checkAvailability(options?: ProviderCallOptions): Promise<ProviderStatus> {
     const signal = currentSignal(options?.signal);
     throwIfAborted(signal);
-    return this.checkConnection();
+    const status = await this.checkConnection();
+    if (!status.available) return status;
+    throwIfAborted(signal);
+    const reach = await probeEndpoint(this.endpoint);
+    if (reach === 'local-unreachable') {
+      return { available: false, reason: 'local-unreachable', detail: 'local-unreachable: local service unreachable' };
+    }
+    return status;
   }
 }

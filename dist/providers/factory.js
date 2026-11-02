@@ -238,6 +238,7 @@ export function createProvider(id, cfg, requestedEffort, gatewayCtx) {
                 name: id,
                 model: cfg.model,
                 client,
+                endpoint: conn.endpoint,
                 incomingPath: chatRoute.incoming.path,
                 effectiveReasoningEffort: effective,
                 checkConnection,

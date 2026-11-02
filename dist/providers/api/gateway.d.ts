@@ -28,6 +28,8 @@ export interface GatewayApiProviderOptions {
     name: string;
     model: string;
     client: GatewayClient;
+    /** Connection origin. Doctor probes it; a refused socket is not an upstream error. */
+    endpoint: string;
     /** Incoming path of the profile's chat route (e.g. /v1/chat/completions). */
     incomingPath: string;
     effectiveReasoningEffort?: string;
@@ -42,6 +44,7 @@ export declare class GatewayApiProvider implements AIProvider {
     readonly toolPolicy: "disabled";
     readonly model: string;
     private readonly client;
+    private readonly endpoint;
     private readonly incomingPath;
     private readonly effectiveReasoningEffort?;
     private readonly checkConnection;

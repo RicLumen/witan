@@ -362,7 +362,7 @@ describe('doctor and tune with gateway participants', () => {
     });
   }
 
-  const yaml = (auth: string) => `version: 1
+  const yaml = (auth: string, endpoint = 'http://127.0.0.1:9') => `version: 1
 participants:
   gw:
     transport: gateway
@@ -372,7 +372,7 @@ participants:
     transport: mock
 connections:
   local:
-    endpoint: http://127.0.0.1:9
+    endpoint: ${endpoint}
     wire_protocol: chat
     route_profile: openai-chat-v1
     auth_ref: local-auth
@@ -380,12 +380,43 @@ auth:
 ${auth}
 `;
 
-  it('reports an explicit no-auth gateway as available and a missing credential as no_auth', () => {
+  async function listenOnce(): Promise<{ port: number; close: () => Promise<void> }> {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('doctor probe server failed to bind');
+    return {
+      port: address.port,
+      close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    };
+  }
+
+  async function closedPort(): Promise<number> {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('doctor dead port failed to bind');
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    return address.port;
+  }
+
+  it('reports an explicit no-auth gateway as available and a missing credential as no_auth', async () => {
     const dir = tempDir();
-    const open = doctor(writeConfig(dir, yaml('  local-auth:\n    mode: none\n')), join(dir, 'auth-open'));
-    expect(open.status, open.stderr).toBe(0);
-    expect(open.stdout).toMatch(/OK\s+gw \(gateway\/m\)/);
-    expect(open.stdout).toMatch(/OK\s+alice \(mock\/mock\)/);
+    const up = await listenOnce();
+    try {
+      const open = doctor(
+        writeConfig(dir, yaml('  local-auth:\n    mode: none\n', `http://127.0.0.1:${up.port}`)),
+        join(dir, 'auth-open'),
+      );
+      expect(open.status, open.stderr).toBe(0);
+      expect(open.stdout).toMatch(/OK\s+gw \(gateway\/m\)/);
+      expect(open.stdout).toMatch(/OK\s+alice \(mock\/mock\)/);
+    } finally {
+      await up.close();
+    }
 
     const missing = doctor(writeConfig(dir, yaml(`  local-auth:
     mode: credential
@@ -399,6 +430,54 @@ ${auth}
     expect(missing.stdout).toMatch(/not admissible \(auth state invalid \(missing-ref\)\)/);
     expect(missing.stdout).toMatch(/OK\s+alice \(mock\/mock\)/);
     expect(missing.stderr).not.toMatch(/gateway context/);
+    expect(missing.stdout).not.toMatch(/local-unreachable/);
+    expect(missing.stdout).not.toMatch(/upstream_error/);
+  });
+
+  it('labels a refused local gateway connection local-unreachable and does not crash', async () => {
+    const dir = tempDir();
+    const port = await closedPort();
+    const refused = doctor(
+      writeConfig(dir, yaml('  local-auth:\n    mode: none\n', `http://127.0.0.1:${port}`)),
+      join(dir, 'missing-home', 'auth'),
+    );
+    expect(refused.status, refused.stderr).toBe(0);
+    expect(refused.stderr).not.toMatch(/ENOENT/);
+    expect(refused.stdout).toMatch(/FAIL gw \(gateway\/m\)/);
+    expect(refused.stdout).toMatch(/local-unreachable/);
+    expect(refused.stdout).toMatch(/local service unreachable/);
+    expect(refused.stdout).not.toMatch(/OK\s+gw/);
+    expect(refused.stdout).not.toMatch(/upstream_error/);
+    expect(refused.stdout).toMatch(/OK\s+alice \(mock\/mock\)/);
+
+    const bare = `version: 1
+participants:
+  magpie:
+    transport: gateway
+    connection: magpie
+  alice:
+    transport: mock
+connections:
+  magpie:
+    endpoint: http://127.0.0.1:${port}
+    wire_protocol: chat
+    route_profile: openai-chat-v1
+    auth_ref: magpie
+auth:
+  magpie:
+    mode: none
+roles:
+  deliberators: [alice]
+  decider: alice
+  summarizer: alice
+  verifier: alice
+`;
+    const skipped = doctor(writeConfig(dir, bare), join(dir, 'auth-skip'));
+    expect(skipped.status, skipped.stderr).toBe(0);
+    expect(skipped.stdout).toMatch(/FAIL magpie \(gateway\/no model\)/);
+    expect(skipped.stdout).toMatch(/local-unreachable/);
+    expect(skipped.stdout).not.toMatch(/SKIP magpie/);
+    expect(skipped.stdout).not.toMatch(/upstream_error/);
   });
 
   it('tunes a usable gateway participant and records a missing credential as blocked, not an error', async () => {
