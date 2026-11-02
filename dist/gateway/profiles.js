@@ -71,6 +71,21 @@ const PROFILES = [
         ],
     },
     {
+        id: 'openai-responses-v1',
+        wireProtocol: 'responses',
+        authSchemes: ['bearer'],
+        routes: [
+            {
+                id: 'openai-responses',
+                wireProtocol: 'responses',
+                incoming: { method: 'POST', path: '/v1/responses' },
+                upstream: { method: 'POST', path: '/v1/responses' },
+                queryKeys: [],
+                retryOnAuth401: true,
+            },
+        ],
+    },
+    {
         id: 'openai-chat-v1',
         wireProtocol: 'chat',
         authSchemes: ['bearer'],

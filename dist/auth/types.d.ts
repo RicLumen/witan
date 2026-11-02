@@ -26,6 +26,9 @@ export type CredentialValue = {
     accountId?: string;
     expiresAt?: string;
     lastRefresh?: string;
+    /** Granted scopes from the token response. Absent on imported CLI sessions. */
+    scopes?: string[];
+    email?: string;
 } | null;
 export interface CredentialRecord {
     schemaVersion: 1;
@@ -42,6 +45,13 @@ export interface CredentialRecord {
     retryAfter?: string;
     /** Stable reason code for a reauth-required state (e.g. refresh_token_rejected, refresh_outcome_unknown). */
     reauthReason?: string;
+    /**
+     * Issued Sign in with ChatGPT client id (`oaiapp_…`). Not a secret.
+     * Kept when the secret value is tombstoned so a later sign-in reuses it.
+     */
+    clientId?: string;
+    /** Validated ID-token subject. Not a secret. Kept across local logout. */
+    subject?: string;
     value: CredentialValue;
 }
 /** Non-secret view of a credential, safe for config/admission layers. */

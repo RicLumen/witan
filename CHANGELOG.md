@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `openai-responses` 传输与 `codex-responses` 预设。官方 `POST https://api.openai.com/v1/responses`，`stream: true`、`store: false`。ChatGPT 订阅走 Sign in with ChatGPT（`witan auth login`：本机动态注册的 `oaiapp_` 客户端、稳定的 `urn:uuid` host id、`agent_name_hint=witan`、PKCE S256、`127.0.0.1` 回调）。API key 仍用 `witan auth add-api-key`，同一条传输。只有 `response.completed` 是回答；不完整、失败或提前结束的流失败且不交部分正文。连接被拒绝是 `local-unreachable`，不是上游错误。回执 `source` 为 `direct`。不读、不刷新 `~/.codex/auth.json`，不用 Codex CLI client id，不调用 `chatgpt.com/backend-api`，不发送 `chatgpt-account-id`。`codex`、magpie、deepseek 预设不变。Gemini `generateContent` 仍未实现。这不是生产批准；native-official-login spec 仍是 draft。
+
 ### Fixed
 
 - 全新机器上没有 `~/.witan` 时，`witan doctor -c <cfg>` 与 `deliberate` 不再因 `mkdir ~/.witan/auth` 报 `ENOENT`。凭据目录的缺失父目录按 0700 创建；已经存在的父目录保持原权限，符号链接或非目录父路径仍拒绝。目录本身的 0700、属主与符号链接检查不变。

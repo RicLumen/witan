@@ -63,14 +63,18 @@ export type PoolObservation = Omit<SubscriptionQuota, 'rpm' | 'rpd'>;
  */
 export type QuotaPool = PoolObservation;
 
-/** What production generation a connection is allowed to perform. Chat only (UAA-L19). */
-export type ConnectionGeneration = 'chat' | 'none';
+/**
+ * What production generation a connection is allowed to perform.
+ * `responses` is the official OpenAI Responses connection. Other
+ * generation names, including gemini, stay rejected (UAA-L19).
+ */
+export type ConnectionGeneration = 'chat' | 'none' | 'responses';
 
 export interface ConnectionCapability {
   /**
-   * `chat` means this connection may generate chat. `none` means it is
-   * not a generation endpoint (a CLI auth proxy). No other value exists:
-   * responses, anthropic, and gemini generation stay out of scope.
+   * `chat` may generate chat. `responses` may generate on the official
+   * OpenAI Responses profile. `none` is not a generation endpoint.
+   * Gemini and Anthropic generation stay rejected.
    */
   generation: ConnectionGeneration;
   /** API and gateway connections are constructed with no tools. */

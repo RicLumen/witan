@@ -7,7 +7,7 @@
 | 分类 | 文档 |
 | --- | --- |
 | 架构 | [系统边界与数据流](architecture/overview.md)、[组件与实现入口](architecture/components.md) |
-| 协议 | [Protocol v1](protocols/deliberation-v1.md)、[Protocol v2](protocols/consensus-v2.md)、[统一 API 接入](protocols/unified-api-access.md)（draft；锁定条件见该文生产就绪验收）、[原生官方登录](protocols/native-official-login.md)（draft；Codex Responses 与 Gemini generateContent，尚未实现） |
+| 协议 | [Protocol v1](protocols/deliberation-v1.md)、[Protocol v2](protocols/consensus-v2.md)、[统一 API 接入](protocols/unified-api-access.md)（draft；锁定条件见该文生产就绪验收）、[原生官方登录](protocols/native-official-login.md)（draft；Codex Responses 已有实现，Gemini generateContent 尚未实现，不是生产批准） |
 | 使用指南 | [快速开始](guides/quickstart.md)、[配置与配额](guides/configuration.md)、[Provider 支持](guides/providers.md)、[MCP 集成](guides/mcp-integration.md)、[交接与人工委派](guides/handoff-and-hil.md)、[信息缺口与补料闭环](guides/information-gaps.md) |
 | Host 集成材料 | [手动 /deliberate 命令](../commands/deliberate.md) |
 | 开发 | [贡献规范](../CONTRIBUTING.md)、[评审流程](development/review-process.md)、[测试与证据](development/testing.md)、[发布流程](development/release-process.md)、[独立功能问题](development/known-issues.md) |

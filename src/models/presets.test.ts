@@ -41,16 +41,23 @@ const stubListers = (overrides: Partial<TransportListers> = {}): TransportLister
   gemini: async () => ({ status: 'ok', models: ['gemini-3.8-flash'] }),
   cliStatus: async () => ({ available: true, detail: 'binary ok' }),
   gateway: async () => ({ status: 'ok', models: [] }),
+  openaiResponses: async () => ({ status: 'ok', models: [] }),
   ...overrides,
 });
 
 describe('preset catalog (acceptance 1, 5)', () => {
-  it('contains the 9 spec presets with the specified connection facts', () => {
+  it('contains the spec presets with the specified connection facts', () => {
     expect(PRESETS.map((p) => p.id)).toEqual([
-      'codex', 'claude-code', 'gemini-aistudio', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio', 'magpie',
+      'codex', 'codex-responses', 'claude-code', 'gemini-aistudio', 'openai', 'deepseek', 'anthropic', 'ollama', 'lmstudio', 'magpie',
     ]);
     const byId = Object.fromEntries(PRESETS.map((p) => [p.id, p]));
     expect(byId['codex'].transport).toBe('codex-cli');
+    expect(byId['codex-responses'].transport).toBe('openai-responses');
+    expect(byId['codex-responses'].connection).toEqual({
+      endpoint: 'https://api.openai.com', wire_protocol: 'responses', route_profile: 'openai-responses-v1',
+    });
+    expect(byId['codex-responses'].api_key_env).toBeUndefined();
+    expect(byId['codex-responses'].base_url).toBeUndefined();
     expect(byId['claude-code'].transport).toBe('claude-code');
     expect(byId['gemini-aistudio']).toMatchObject({ transport: 'gemini-api', api_key_env: 'GOOGLE_API_KEY' });
     expect(byId['gemini-aistudio'].base_url).toBeUndefined();
@@ -103,7 +110,7 @@ describe('preset catalog (acceptance 1, 5)', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     await runPresetsCommand({ json: true });
     const parsed = JSON.parse(log.mock.calls.map((c) => c.join(' ')).join('\n'));
-    expect(parsed).toHaveLength(9);
+    expect(parsed).toHaveLength(10);
     expect(parsed.find((p: { id: string }) => p.id === 'openai')).toEqual({
       id: 'openai', name: 'OpenAI API', transport: 'openai-compatible',
       base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY',
@@ -126,7 +133,7 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
       const entry = rawParticipant(raw.raw, preset.id)!;
       expect(entry, preset.id).toBeDefined();
       expect(entry.transport).toBe(preset.transport);
-      if (preset.connection) {
+      if (preset.connection && preset.transport === 'gateway') {
         expect(entry).toEqual({ transport: 'gateway', connection: preset.id });
         expect(entry.api_key).toBeUndefined();
         expect(raw.raw.connections).toMatchObject({
@@ -138,6 +145,22 @@ describe('instantiation (acceptance 2, 3, 4)', () => {
           },
         });
         expect((raw.raw.auth as Record<string, unknown>)[preset.id]).toEqual({ mode: 'none' });
+      } else if (preset.id === 'codex-responses') {
+        expect(entry).toEqual({ transport: 'openai-responses', connection: 'codex-responses' });
+        expect(entry.api_key).toBeUndefined();
+        expect(entry.model).toBeUndefined();
+        expect((raw.raw.connections as Record<string, unknown>)['codex-responses']).toEqual({
+          endpoint: 'https://api.openai.com',
+          wire_protocol: 'responses',
+          route_profile: 'openai-responses-v1',
+          auth_ref: 'codex-responses',
+          quota_pool: { pool_state: 'unknown' },
+          capability: { generation: 'responses', tools: 'none' },
+          visibility: 'direct',
+        });
+        expect((raw.raw.auth as Record<string, unknown>)['codex-responses']).toEqual({ mode: 'unknown' });
+        expect(readFileSync(p, 'utf-8')).not.toMatch(/api_key/);
+        expect(readFileSync(p, 'utf-8')).not.toContain('receipt_source');
       } else if (preset.api_key_env) expect(entry.api_key).toBe('${' + preset.api_key_env + '}');
       else if (preset.local) expect(entry.api_key).toBe(LOCAL_PLACEHOLDER_KEY);
       else expect(entry.api_key).toBeUndefined();
@@ -416,6 +439,7 @@ describe('mode exclusivity (acceptance 8)', () => {
       gemini: async () => { counts.gemini++; return { status: 'ok', models: [] }; },
       cliStatus: async () => { counts.cli++; return { available: true }; },
       gateway: async () => ({ status: 'ok', models: [] }),
+      openaiResponses: async () => ({ status: 'ok', models: [] }),
     };
     // Seed sources that WOULD call every lister if discovery ran.
     const p = tempConfig([

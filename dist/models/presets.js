@@ -11,6 +11,17 @@ export const PRESETS = [
         note: 'Requires Codex CLI logged in on this machine. CLI transports are not zero-tool admitted: candidate source only.',
     },
     {
+        id: 'codex-responses',
+        name: 'ChatGPT (official Responses, Sign in with ChatGPT or API key)',
+        transport: 'openai-responses',
+        connection: {
+            endpoint: 'https://api.openai.com',
+            wire_protocol: 'responses',
+            route_profile: 'openai-responses-v1',
+        },
+        note: 'Official POST https://api.openai.com/v1/responses. Auth stays unknown until `witan auth login` (ChatGPT subscription) or `witan auth add-api-key`, then mode: credential, scheme: bearer. Does not read ~/.codex. No model, roles, or placeholder key.',
+    },
+    {
         id: 'claude-code',
         name: 'Claude (Claude Code CLI subscription)',
         transport: 'claude-code',
@@ -74,7 +85,7 @@ export const PRESETS = [
         note: 'Requires the magpie gateway (default 127.0.0.1:3425). Writes a chat connection and a gateway participant. Loopback auth is explicit none: witan sends no gateway key and does not read magpie config files. For any other address, the auth entry stays unknown until you add a bearer with `witan auth add-api-key` and point the connection at that credential. Model names are gateway names; none is special-cased. Quotas and X-Magpie-Provider / X-Magpie-Model are shown as magpie reported them. Pool attribution stays unknown, and a shared model prefix does not infer quota_group.',
     },
 ];
-const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'];
+const SUPPORTED_TRANSPORTS = ['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway', 'openai-responses'];
 /** 127.0.0.0/8, localhost, and ::1. Magpie's default listener is 127.0.0.1. */
 export function isLoopbackEndpoint(endpoint) {
     const host = new URL(endpoint).hostname.toLowerCase();
@@ -119,13 +130,11 @@ export function validatePresets(presets = PRESETS) {
             throw new Error(`Preset "${p.id}": a connection preset is not a placeholder-key local preset`);
         }
         if (p.connection !== undefined) {
-            if (p.transport !== 'gateway')
-                throw new Error(`Preset "${p.id}": a connection preset must use transport gateway`);
+            if (p.transport !== 'gateway' && p.transport !== 'openai-responses') {
+                throw new Error(`Preset "${p.id}": a connection preset must use transport gateway or openai-responses`);
+            }
             if (p.base_url !== undefined || p.api_key_env !== undefined) {
                 throw new Error(`Preset "${p.id}": a connection preset must not set base_url or api_key_env`);
-            }
-            if (p.connection.wire_protocol !== 'chat') {
-                throw new Error(`Preset "${p.id}": production generation is chat only`);
             }
             let profile;
             try {
@@ -134,8 +143,13 @@ export function validatePresets(presets = PRESETS) {
             catch {
                 throw new Error(`Preset "${p.id}": unknown route profile "${p.connection.route_profile}"`);
             }
-            if (profile.wireProtocol !== 'chat') {
-                throw new Error(`Preset "${p.id}": route profile "${p.connection.route_profile}" is not chat`);
+            if (p.transport === 'gateway') {
+                if (p.connection.wire_protocol !== 'chat' || profile.wireProtocol !== 'chat') {
+                    throw new Error(`Preset "${p.id}": a gateway preset is chat only`);
+                }
+            }
+            else if (p.connection.wire_protocol !== 'responses' || p.connection.route_profile !== 'openai-responses-v1' || profile.wireProtocol !== 'responses') {
+                throw new Error(`Preset "${p.id}": openai-responses requires profile openai-responses-v1`);
             }
             let url;
             try {
@@ -152,8 +166,8 @@ export function validatePresets(presets = PRESETS) {
                 throw new Error(`Preset "${p.id}": connection endpoint must be https (http only for loopback)`);
             }
         }
-        else if (p.transport === 'gateway') {
-            throw new Error(`Preset "${p.id}": transport gateway requires a connection`);
+        else if (p.transport === 'gateway' || p.transport === 'openai-responses') {
+            throw new Error(`Preset "${p.id}": transport ${p.transport} requires a connection`);
         }
         if (p.base_url !== undefined) {
             const url = new URL(p.base_url);
@@ -170,7 +184,7 @@ export function findPreset(id) {
 /** The participant entry a preset instantiates to. `id` is the written participant name. */
 export function presetEntry(preset, id = preset.id) {
     if (preset.connection)
-        return { transport: 'gateway', connection: id };
+        return { transport: preset.transport, connection: id };
     const entry = { transport: preset.transport };
     if (preset.base_url !== undefined)
         entry.base_url = preset.base_url;
@@ -219,23 +233,27 @@ export function planInstantiation(rawFile, presetId, asName) {
     if (authMap !== undefined && Object.prototype.hasOwnProperty.call(authMap, id)) {
         throw new Error(`Auth "${id}" already exists. Instantiation never overwrites; choose another name with --as.`);
     }
+    const officialResponses = preset.transport === 'openai-responses';
     const connection = {
         endpoint: preset.connection.endpoint,
         wire_protocol: preset.connection.wire_protocol,
         route_profile: preset.connection.route_profile,
         auth_ref: id,
         // Magpie reports windows separately. This declaration is not a
-        // verification of which account pays (UAA-L08, UAA-L11).
+        // verification of which account pays (UAA-L08, UAA-L11). The
+        // official Responses preset likewise does not claim a verified pool.
         quota_pool: { pool_state: 'unknown' },
-        capability: { generation: 'chat', tools: 'none' },
-        visibility: 'gateway',
+        capability: officialResponses
+            ? { generation: 'responses', tools: 'none' }
+            : { generation: 'chat', tools: 'none' },
+        visibility: officialResponses ? 'direct' : 'gateway',
     };
     return {
         id,
         preset,
         entry,
         connections: { [id]: connection },
-        auth: { [id]: authDeclarationForEndpoint(preset.connection.endpoint) },
+        auth: { [id]: officialResponses ? { mode: 'unknown' } : authDeclarationForEndpoint(preset.connection.endpoint) },
     };
 }
 export function presetAuthLabel(preset) {

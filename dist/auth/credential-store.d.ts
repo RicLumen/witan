@@ -27,7 +27,10 @@ export declare class CredentialStore {
     private pathFor;
     private readValidated;
     /** Create a new credential. Returns its ref and stored record. */
-    create(providerProfile: string, value: Exclude<CredentialValue, null>): {
+    create(providerProfile: string, value: Exclude<CredentialValue, null>, registration?: {
+        clientId?: string;
+        subject?: string;
+    }): {
         ref: CredentialRef;
         record: CredentialRecord;
     };

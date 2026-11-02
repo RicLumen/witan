@@ -252,11 +252,25 @@ function fillConnectionShape(name: string, c: Record<string, unknown>): void {
   }
   if (!isObject(c.capability)) throw new Error(`Connection "${name}": capability must be an object`);
   const cap = c.capability;
-  if (cap.generation !== 'chat' && cap.generation !== 'none') {
-    throw new Error(`Connection "${name}": capability.generation must be 'chat' or 'none' (UAA-L19), got ${String(cap.generation)}`);
+  if (cap.generation !== 'chat' && cap.generation !== 'none' && cap.generation !== 'responses') {
+    throw new Error(`Connection "${name}": capability.generation must be 'chat', 'none', or 'responses' (unlisted generation is rejected, UAA-L19), got ${String(cap.generation)}`);
   }
   if (cap.generation === 'chat' && c.wire_protocol !== 'chat') {
     throw new Error(`Connection "${name}": capability.generation chat requires wire_protocol chat (UAA-L19)`);
+  }
+  if (cap.generation === 'responses') {
+    if (c.wire_protocol !== 'responses') {
+      throw new Error(`Connection "${name}": capability.generation responses requires wire_protocol responses`);
+    }
+    if (c.route_profile !== 'openai-responses-v1') {
+      throw new Error(`Connection "${name}": capability.generation responses requires route_profile openai-responses-v1`);
+    }
+    if (c.visibility !== 'direct') {
+      throw new Error(`Connection "${name}": capability.generation responses requires visibility direct`);
+    }
+  }
+  if (c.route_profile === 'openai-responses-v1' && cap.generation !== 'responses') {
+    throw new Error(`Connection "${name}": route profile openai-responses-v1 requires capability.generation responses`);
   }
   if (cap.tools !== 'none') {
     throw new Error(`Connection "${name}": capability.tools must be 'none', got ${String(cap.tools)}`);
@@ -380,7 +394,7 @@ export function validateConfig(config: WitanConfig): void {
       // already checked. The same check covers connection.quota_pool.
       validateQuotaObject(`Participant "${id}"`, p.quota as unknown as Record<string, unknown>, 'quota');
     }
-    if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway'].includes(p.transport)) {
+    if (!['codex-cli', 'claude-code', 'gemini-api', 'openai-compatible', 'mock', 'gateway', 'openai-responses'].includes(p.transport)) {
       throw new Error(`Participant "${id}": unsupported transport "${p.transport}"`);
     }
     for (const field of ['model', 'base_url', 'api_key', 'system_prompt', 'quota_group', 'reasoning_effort', 'connection'] as const) {
@@ -401,6 +415,20 @@ export function validateConfig(config: WitanConfig): void {
       const conn = config.connections[p.connection];
       if (isObject(conn) && conn.visibility === 'direct') {
         throw new Error(`Participant "${id}": gateway connection "${p.connection}" visibility must be gateway; a direct label would contradict the transport receipt source`);
+      }
+    }
+    if (p.transport === 'openai-responses') {
+      if (typeof p.connection !== 'string' || !p.connection.trim()) {
+        throw new Error(`Participant "${id}": transport "openai-responses" requires a connection`);
+      }
+      const conn = isObject(config.connections) ? config.connections[p.connection] : undefined;
+      if (!isObject(conn)) throw new Error(`Participant "${id}": connection "${p.connection}" is not declared`);
+      if (conn.wire_protocol !== 'responses' || conn.route_profile !== 'openai-responses-v1' || conn.visibility !== 'direct') {
+        throw new Error(`Participant "${id}": openai-responses requires wire responses, profile openai-responses-v1, and visibility direct`);
+      }
+      const generation = isObject(conn.capability) ? conn.capability.generation : undefined;
+      if (generation !== 'responses') {
+        throw new Error(`Participant "${id}": openai-responses requires capability.generation responses`);
       }
     }
   }
