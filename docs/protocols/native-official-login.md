@@ -8,10 +8,11 @@ applies_to: dev
 
 # Spec：原生官方登录（Codex Responses 与 Gemini generateContent）
 
-> 本文是草案，不是实现，也不是锁定。它记录 2026-11-02 的 owner 决定：
-> 用户要能在 witan 里直接配置 Codex 与 Antigravity/Gemini，走各自的
+> 本文是草案，不是实现，也不是锁定。它记录这些 owner 决定：
+> 用户要能在 witan 里直接配置 Codex 与 Gemini 官方 API，走各自的
 > 原生官方登录，不把 magpie 当成必经网关。magpie 继续作为一条可选的
-> gateway 路线存在。
+> gateway 路线存在。2026-11-01 的答复写在下面各节，已关闭的问题不再
+> 列在文末。Antigravity 个人订阅不在采用范围内。
 >
 > 复核基线：`dev` `e3f24d8`。下面「现状」里的三条，是同一次真实试点
 > 的观察，并已对这个提交的源码核对。证据是仓库里的路径，不是一台
@@ -56,14 +57,23 @@ applies_to: dev
   `openai-chat-v1` 的 chat 连接（见
   [unified-api-access](unified-api-access.md) §7）。本文不读 magpie 配置。
 - 不把现有 `codex-responses-v1`（转到 `/backend-api/codex/responses`）
-  或 `agy-internal-v1`（`/v1internal:*`）当成官方 wire。前者是当前
-  路由表里的一条非 chat 档案；后者在源码里写明是按流量形状的临时表。
+  或 `agy-internal-v1`（`/v1internal:*`）当成官方 wire。两条都是
+  未文档化路径，不采用。前者是当前路由表里的改写；后者在源码里写明
+  是按流量形状的临时表。
+- 不读、不刷新 `~/.codex/auth.json`。新路线不使用 Codex CLI 的
+  client id `app_EMoamEEZ73f0CkXaXp7hrann`，不调用
+  `chatgpt.com/backend-api/codex`。
+- 不借用 Antigravity 或 gemini-cli 的 OAuth client id。个人订阅登录
+  判定为不满足，见 §2。不接 Vertex / `aiplatform.googleapis.com`
+  （2026-11-01：范围外）。
 - 不实现 Anthropic 生成。不改 `gemini-api` 这个已有的 AI Studio key
   传输（它继续拒绝自定义 `base_url`）。
 - 不把 `pool_state: verified` 写进配置。证据绑定仍未落地（UAA-L08）。
+  rpm/rpd 留在参与者上，不搬进 `quota_pool`。
 - 不在本文宣称订阅剩余额度已知，也不宣称服务端没有工具。
-- 不做 TUI。不跑本文「测试计划」里的真实试点；试点仍受 UAA-L16
-  的规模门槛约束。
+- 按模型展示会话流的界面：owner 未决定。流式使它成为可能。本文不做。
+- 不在本文跑真实试点。规模已由 2026-11-01 的 owner 写在测试计划里；
+  试点记录仍未产生，UAA-L16 仍未满足。
 
 ## 现状（`dev` `e3f24d8`）
 
@@ -150,18 +160,19 @@ magpie 连接保持 chat。新传输读的是自己的连接，不把非 chat �
   `subscription_sharing_usage_limit_exceeded` 或
   `subscription_sharing_usage_unavailable`
   （同上 [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)）。
-- OpenAI API key：同一 URL、同一 Bearer 头。公开的创建示例可以不流式，
-  响应体就是一个 Response 对象
+- OpenAI API key：同一 URL、同一 Bearer 头。公开的创建示例可以不流式
   （[Responses create](https://developers.openai.com/api/reference/resources/responses/methods/create)）。
   `store` 省略或为 true 时，应用状态默认保留至少 30 天；`store: false`
   才要求不按该默认保留
   （[Data controls](https://developers.openai.com/api/docs/guides/your-data)）。
-  API key 不继承套餐那两条强制字段。
+  2026-11-01：这条 wire 的 API key 模式也发送 `stream: true` 与
+  `store: false`。套餐本来就要求这两项；API key 的流式是 owner 决定，
+  不是套餐条款对 API key 的要求。
 
 连接的 `endpoint` 只写 origin `https://api.openai.com`。profile 的
-入站与上游都是 `POST /v1/responses`，不做路径改写，不附加
-`chatgpt-account-id`。该头出现在现有 `codex-responses-v1` 里；
-上面引用的套餐文档只写了 Bearer，没有这个头。本文不把它加到新 profile。
+入站与上游都是 `POST /v1/responses`，不做路径改写。不发送
+`chatgpt-account-id`（2026-11-01）。该头出现在现有
+`codex-responses-v1` 里；套餐文档只写了 Bearer。新 profile 不加它。
 
 **套餐请求还要遵守的限制**（[Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)）：
 
@@ -177,10 +188,13 @@ magpie 连接保持 chat。新传输读的是自己的连接，不把非 chat �
   计算机使用、托管 MCP 等列为不支持；函数工具即便官方允许，
   审议者也不使用。模型若仍返回工具调用，见下面的失败规则。
 
-API key 模式同样不发送 `tools`，同样把系统说明放在 `instructions`，
-同样设置 `store: false`（这是 witan 的请求选择，用来避开默认的 30 天
-应用状态保留；它不是套餐条款对 API key 的要求）。API key 模式不设置
-`stream: true`，读一份完整 JSON。
+两种模式都不发送 `tools`，都把系统说明放在 `instructions`，都设置
+`store: false` 与 `stream: true`。`store: false` 用来避开默认的 30 天
+应用状态保留；对 API key 这是 witan 的请求选择。两种模式也都不发送
+`max_output_tokens`、`temperature`、`previous_response_id`
+（2026-11-01）。套餐文档本来就把这些列在不支持字段里
+（[Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)）。
+截断只看 `status` / `incomplete_details.reason`，不靠自己设一个输出上限。
 
 **一轮 chat 怎么映射**
 
@@ -203,12 +217,15 @@ witan 的一轮是 `messages[]`（`user` / `assistant` 的文本）加可选的
 
 **流式**
 
-- 套餐：必须流式。witan 仍只在终端事件之后把一整段文本交给审议。
-  增量事件不是回答。
-- 回答文本只取 `response.completed` 所带 Response 上的 `output_text`。
-  非流式 API key 则只在顶层 `status === "completed"` 时取同一处文本。
-  完成对象里没有这段文本，就失败，不用增量拼出来的半段补上。
-- 流在 `response.completed` 之前结束：失败，丢弃已经看到的增量。
+两条凭据都流式（2026-11-01）。witan 仍只在终端事件之后把一整段文本
+交给审议。增量事件不是回答。回答文本只取 `response.completed` 所带
+Response 上的 `output_text`。完成对象里没有这段文本，就失败，不用
+增量拼出来的半段补上。流在 `response.completed` 之前结束：失败，
+丢弃已经看到的增量。SIWC 是预览
+（[Overview](https://developers.openai.com/siwc/token-sharing-open-source)、
+[Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)）。
+`gpt-5.6-luna` 能否经 SIWC 的 `GET /v1/models` 列出来，在真实调用之前
+是未知。本文不把这个 slug 写成已经可用。
 
 **回执用量**
 
@@ -258,40 +275,46 @@ Response 的 `status` 是 `completed`、`failed`、`in_progress`、
 （`src/gateway/forwarder.ts`）。新传输不能沿用这个名字来表示「没连上」。
 错误正文用固定短句，不回显上游 body（UAA-L12 的同一条边界）。
 
-401 的再试只允许发生在「这份凭据的刷新器就是 witan，且该会话没有
-第二个刷新者」时，最多一次。读只读 token 或委托 CLI 刷新时禁止
-自动再刷。见 §3。
+401 再试最多一次，只对 witan 独占的 SIWC 或 API 凭据，走 §3 的官方
+token 端点。不读 `~/.codex/auth.json`，不用 Codex CLI 的 client id。
 
 ### 2. `gemini-generate-content-v1`
 
-官方已写明、本文愿意当作 wire 的，是 Gemini API 的
-`models.generateContent`，不是 Antigravity 进程内部的路径。
+官方已写明、本文愿意当作 wire 的，是 Gemini API 的 generateContent
+家族，不是 Antigravity 进程内部的路径。生成调用用流式方法。
 
-- 方法与 URL：`POST https://generativelanguage.googleapis.com/v1beta/{model=models/*}:generateContent`
-  （[Generating content](https://ai.google.dev/api/generate-content)）。
+- 方法与 URL：`POST https://generativelanguage.googleapis.com/v1beta/{model=models/*}:streamGenerateContent`
+  （[Generating content](https://ai.google.dev/api/generate-content) 的
+  `models.streamGenerateContent`）。示例带 `alt=sse`。
 - 连接 `endpoint` 只写 origin
   `https://generativelanguage.googleapis.com`。
 - 模型名放在路径里。profile 用一条模板，不用通配符：
-  `POST /v1beta/models/{model}:generateContent`。`{model}` 只替换参与者
-  的模型 id。id 含 `/`、`\`、`..` 或 `:` 则拒绝发送。官方格式是
+  `POST /v1beta/models/{model}:streamGenerateContent`。`{model}` 只替换
+  参与者的模型 id。id 含 `/`、`\`、`..` 或 `:` 则拒绝发送。官方格式是
   `models/{model}`，前缀由 profile 加上，不让模型字符串自己写路径。
-- 同页还有 `models.streamGenerateContent`。审议要的是带最终
-  `finishReason` 的完整正文，本文用非流式的 `generateContent`。
-  非流式 REST 一轮最多 32,768 个输出 token；到顶且还有额度时，官方会给
-  `finishReason: CONTINUATION` 和一个 `continuationToken`
+- 2026-11-01：新传输都流式，所以不改走非流式的 `:generateContent`。
+  非流式 REST 一轮最多 32,768 个输出 token；流式一轮可以更长，到顶且
+  还有额度时官方给 `finishReason: CONTINUATION` 和 `continuationToken`
   （[Long decode](https://ai.google.dev/gemini-api/docs/generate-content/long-decode)）。
-  本文不自动续写。见到 `CONTINUATION` 就失败，不返回这一跳的文本，
-  也不把 token 再送回去。
+  续跳规则见下面的截断一节。Vertex / `aiplatform.googleapis.com` 不在范围内。
 
-Antigravity 官方文档写了另一件事：个人 Google 账号（Free / Pro / Ultra）
-在 Antigravity 自己的界面里做浏览器登录；CLI 用系统钥匙串；
-`auth.type: oauth-personal` 表示这类订阅
-（[Authenticate](https://antigravity.google/docs/install/)）。
-同一页写明，改用 Gemini API key 时请求直接去 Gemini API，并且不建立
-账号会话。企业路线点名的主机是 `aiplatform.googleapis.com`。
-这些页面没有给出「第三方拿着 Antigravity 个人登录，去调用哪一个
-HTTP 路径」的契约。那条路径在本文是未知。`agy-internal-v1` 继续只是
-临时路由表，不拿来生成，也不要在实现里接到这个 preset。
+**Antigravity 个人订阅：不满足，不采用。** 这不是未知。
+
+- [条款 §6](https://antigravity.google/terms/)：不得滥用或干扰服务，
+  包括把服务用在非 Google 提供的产品上。用第三方软件、工具或服务访问
+  本服务（条款举例：用 OpenClaw 配 Antigravity OAuth）构成违约，
+  可以暂停或终止 Antigravity 和/或 Gemini CLI 账号。
+- [FAQ](https://antigravity.google/docs/faq)：用第三方软件访问
+  Antigravity 违反条款。`agy -p` 只用于直接脚本和 CI；把 `agy` 包进
+  第三方编码代理或应用、或自动轮换账号，不在个人方案的支持范围内。
+  FAQ 建议第三方改用 Gemini Enterprise 或 Google AI Studio 的 API key。
+- 官方页面没有给出第三方可调用的个人订阅 HTTP 契约。仓库里的
+  `agy-internal-v1`（`/v1internal:*`）是流量形状的临时表，未文档化，
+  不采用。不借用 agy 或 gemini-cli 的 OAuth client id，不读钥匙串，
+  不读 `~/.gemini/antigravity-cli/settings.json`。
+
+Google AI Pro 是否包含 Gemini API 额度：未知。试点的 Gemini 参与者按
+API 计费，不依赖这个答案。
 
 **认证（只限文档写了的）**
 
@@ -299,14 +322,14 @@ HTTP 路径」的契约。那条路径在本文是未知。`agy-internal-v1` 继
   （同上 Generating content 的 curl）。凭据是 witan 自己的 api-key
   记录，经 `auth_ref` 引用。不读 `~/.gemini/antigravity-cli/settings.json`，
   不读钥匙串。
-- OAuth：Gemini API 的 OAuth 快速入门面向测试环境，scope 写的是
+- OAuth：只接受用户自己的 Cloud 项目 Desktop 客户端，按
+  [OAuth quickstart](https://ai.google.dev/gemini-api/docs/oauth)。
+  该页面向测试环境，scope 写的是
   `https://www.googleapis.com/auth/cloud-platform` 与
   `https://www.googleapis.com/auth/generative-language.retriever`，
-  curl 示例用 `Authorization: Bearer` 加 `x-goog-user-project`
-  （[OAuth quickstart](https://ai.google.dev/gemini-api/docs/oauth)）。
-  这是用户自己的 OAuth 客户端，打到 Generative Language API。
-  它是不是 Antigravity 的 Free / Pro / Ultra 额度，文档没写，标未知。
-  快速入门自己也说生产环境要另选合适的凭据。
+  curl 示例用 `Authorization: Bearer` 加 `x-goog-user-project`。
+  快速入门自己也说生产环境要另选合适的凭据。这不是 Antigravity
+  个人订阅，也不是 agy / gemini-cli 的 client id。
 
 **一轮 chat 怎么映射**
 
@@ -314,7 +337,16 @@ HTTP 路径」的契约。那条路径在本文是未知。`agy-internal-v1` 继
   instruction 示例）。
 - user 消息 → `contents[]`，`role: "user"`，`parts[].text`。
 - assistant 消息 → `role: "model"`。只放已经接受的完整回答文本。
-- 不发送 `tools` / `tool_config`。不设置 `includeThoughts`。
+- 不发送 `tools` / `tool_config`，也不发送 `temperature` 或 `top_p`。
+  Gemini 3 指南要求温度保持默认 `1.0`，改低可能让推理变差
+  （[Gemini 3](https://ai.google.dev/gemini-api/docs/generate-content/gemini-3)）。
+  Gemini 4 与 Gemini 3.6 及以后会忽略自定义的 `temperature` / `top_p` /
+  `top_k`，并在以后的版本里对它们返回 400
+  （[Text generation](https://ai.google.dev/gemini-api/docs/generate-content/text-generation)）。
+  3.x 文档把这三项写成不再建议
+  （[Gemini 3.5 notes](https://ai.google.dev/gemini-api/docs/generate-content/whats-new-gemini-3.5)）。
+  witan 因此不发送它们，而不是声称每一个 Gemini 3 模型今天都会拒绝该字段。
+- 不设置 `includeThoughts`。
   思考摘要的官方开关是 `includeThoughts: true`，摘要部分带
   `thought: true`（[Gemini thinking](https://ai.google.dev/gemini-api/docs/generate-content/thinking)）。
   即便响应里出现 `thought: true` 的 part，也不把它算进回答。
@@ -356,19 +388,30 @@ HTTP 路径」的契约。那条路径在本文是未知。`agy-internal-v1` 继
 - `SAFETY`、`RECITATION`、`LANGUAGE`、`BLOCKLIST`、`PROHIBITED_CONTENT`、
   `SPII`：内容过滤。无候选但有 `promptFeedback.blockReason` 时同样失败
   （现有 `gemini-api` 已这样）。
-- `CONTINUATION`：不完整。失败，不续写，不用这一跳的文本。
-- `STOP`：自然停止，才可以取非 thought 的文本。空文本仍然失败
-  （与现有「Gemini returned empty response」相同）。
+- `CONTINUATION`：按官方长输出说明续跳（2026-11-01）。同一请求加上
+  `continuationToken`，不要把这一跳的文本写进下一跳的 `contents`
+  （token 自己带着模型状态，见 Long decode）。思考占满一跳、正文为空，
+  是进度，不是回答，继续下一跳。每一跳的用量单独记在回执里（多出来的
+  计费跳不能折成一个看不出次数的总数）。某一跳缺了某个用量字段，
+  这一跳该字段保持未知，不填 0；总和只在每一跳都报了该字段时才加总，
+  否则总和也是未知。
+- 最终 `STOP`：才把各跳已经完成的非 thought 文本按顺序拼成回答。
+  拼完仍是空文本则失败（与现有「Gemini returned empty response」相同）。
+- 最终 `MAX_TOKENS`、内容过滤、或 `OTHER`：失败，不返回已经拼出的文本。
+  `OTHER` 的官方含义是未知原因；2026-11-01 起它直接是错误，不交给审议。
+  `IMAGE_SAFETY` 仍走现有内容过滤集合。Long decode 允许在 `MAX_TOKENS`
+  时提高 `max_output_tokens` 再续；本文不提高上限，最终截断即失败。
+- 流在第一跳拿到 `continuationToken` 之前断开：失败，不自动重发整次
+  生成。已有 token 之后断开：丢掉该跳还没确认的增量，用上一个 token
+  再请求。续跳本身失败，则整次失败，不返回已拼文本。
 - `finishReason` 缺失：不推断为截断（`stop-reason.ts` 的现规则）。
-- `OTHER`（官方：未知原因）与 `IMAGE_SAFETY`：现有过滤集合已含
-  `image_safety`。`OTHER` 今天不会触发 `IncompleteGenerationError`。
-  本文不把它改成失败或成功；见文末待决。
+  缺失和显式的 `OTHER` 不是同一件事。
 
 **流式**
 
-这一 wire 的生成不流式。可用性检查若需要列模型，用官方的列模型请求，
-不发起 `generateContent`（与现有 `gemini-api` 的预检同一原则：预检不花
-生成额度）。
+生成走 `streamGenerateContent`。增量不是回答。可用性检查若需要列模型，
+用官方的列模型请求，不发起生成（与现有 `gemini-api` 的预检同一原则：
+预检不花生成额度）。
 
 **错误**
 
@@ -408,39 +451,79 @@ POST Codex CLI 的公开 client id（`src/auth/refreshers/codex.ts`）。
   通用 API；不得把一个用户的订阅用来完成另一个用户的请求
   （[Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/)，2026-09-29）。
 
-因此「witan 导入 `~/.codex/auth.json` 再自己刷新」就是警告里的第二个
-写入者，也不是条款所写的「用户连接的那个应用」。UAA §8.2 已把这条
-现有路径标成官方登录不满足。本文不把该路径提升为推荐。
+2026-11-01：Codex 订阅只走 OpenAI 给开源、本机应用写的 Sign in with
+ChatGPT 流程。不读、不刷新 `~/.codex/auth.json`，不使用 Codex CLI 的
+client id `app_EMoamEEZ73f0CkXaXp7hrann`，不调用
+`https://auth.openai.com/oauth/token` 上的那条现有刷新器，也不调用
+`chatgpt.com/backend-api/codex`。现有 `CodexRefresher` 与
+`codex-auth-json` 导入留在代码里，直到实现 PR 改它们；这条新路线
+不得接上它们。UAA §8.2 对那条旧路径的「官方登录不满足」仍然有效。
 
-三条避免冲突的做法，实现时只能选一种作为订阅登录，不能叠用：
+流程以这些官方页为准：
+[Overview](https://developers.openai.com/siwc/token-sharing-open-source)、
+[Sign in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)、
+[Token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference)、
+[Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)、
+[Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。
 
-| 做法 | witan 碰不碰 refresh token | 和官方文字的关系 |
-| --- | --- | --- |
-| 只读 access token | 读 token，从不调用刷新。过期就失败并要求重新登录。CLI 仍是唯一刷新者 | 避开了双写。token 仍来自 Codex 这个已连接的应用，不是 witan 自己的登录。条款里的「只服务所连接的应用」是否因此满足：未知，本文不写成满足 |
-| 委托 CLI 刷新 | witan 不调用 token 端点。需要新 token 时只通过 Codex CLI 自己的刷新去更新它持有的文件，然后再读 access token | 与 CI 文档「让 Codex 刷新」同向。有没有一条只刷新、不发起模型调用的官方子命令：未知。若所谓委托其实是再跑一轮带工具的 `codex exec`，则不符合「审议者只聊天」 |
-| witan 自己的登录 | 单独的 Sign in with ChatGPT 客户端，会话只由 witan 刷新，Codex CLI 继续用自己的会话 | 与条款里的应用身份、支持的登录流程同向。witan 是否已经注册该客户端：未知。授权 URL 与 token URL 以当时的 SIWC 文档为准，本文不抄一个未核对的地址，也不复用 Codex CLI 的 client id |
+- 每个 host 在第一次登录前生成并持久化一个 `ext_agent_host_id`。
+  owner 选用文档里的受支持形式 `urn:uuid:` 加一次生成的 UUID，
+  不是邮箱或用户 id。官方更建议 JWK thumbprint URI；UUID 形式仍被
+  接受。重启或再次登录不新造 host id。
+- 第一次注册的授权请求使用 `client_id=dynamic_agent_client`。
+  这只是注册入口。回调里的已签发 id（文档示例形如 `oaiapp_...`）
+  才写入该账号的注册记录，以后的登录和换 token 都用它。
+  回调没有签发 id，注册算未完成。不要把 `dynamic_agent_client` 存成
+  连接的 client id。
+- `agent_name_hint=witan`，只出现在初次动态注册请求里。
+- PKCE：`code_challenge_method=S256`。每次尝试新的 `state`、`nonce`、
+  verifier。
+- 授权：`https://auth.openai.com/api/accounts/authorize`。
+  换 token：`POST https://auth.openai.com/api/accounts/oauth/token`，
+  表单编码的 `authorization_code`，带签发的 `client_id`、`code`、
+  `code_verifier`、同一个 `redirect_uri`、同一个 `resource`。
+  没有 client secret。
+- 回调：`http://127.0.0.1:<port>/auth/callback`。端口可以变，
+  scheme、host、路径不能变。不用 `localhost`。先听端口再打开浏览器。
+  同一次尝试里，授权和换 token 的回调 URI 必须逐字相同。
+- `scope`：`openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`。
+  `resource=https://api.openai.com/v1`。
+- 换到的 token 里要有 `chatgpt.tokens.use.direct` 才可以推理。
+  只有合法的 ID token 不够。ID token 按该文档校验签名、issuer、
+  audience（签发的 client id）、过期和 nonce。
+- 访问 token 一小时（`expires_in: 3600`）。刷新 token 30 天。
+  每次成功的 `grant_type=refresh_token` 换发一把新的 refresh token，
+  重新计算 30 天（Token reference）。成功后把 access、过期、scopes
+  和 refresh 一起替换。刷新失败不把旧 refresh token 再送一次。
+- 凭据放在 `~/.witan`（现有 `WITAN_AUTH_DIR`，默认
+  `~/.witan/auth`）。Unix 上文件权限 `0600`，原子替换。不进 git，
+  不进日志。这是 witan 自己的会话，不是 Codex CLI 的文件。
+- 推理只打 `POST https://api.openai.com/v1/responses`，
+  `stream: true`，`store: false`。模型列表只打
+  `GET https://api.openai.com/v1/models`。只有 `response.completed`
+  是回答。`response.incomplete` 与 `response.failed`（含
+  `subscription_sharing_usage_limit_exceeded`）失败，不用部分文本。
 
-本文建议实现时采用第三种，外加 API key 模式（API key 没有 refresh
-轮换）。前两种留在待决里，不作为默认。无论选哪种，都禁止：
+不采用「借用 Codex CLI 身份」的做法。cc-switch 自己的手册把 Codex
+OAuth 反向代理写成反向工程，并警告可能违反 OpenAI 条款、带来账号限制
+（[2.1-add.md 第 402–410 行](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/en/2-providers/2.1-add.md)）。
+magpie 若把已登录的 Codex CLI 当作上游身份，本文同样不采用。
+本文不读 magpie 的配置，也不把 magpie 的实现细节写成事实。
 
-- 复制 `~/.codex/auth.json` 进 witan 存储后再由 `CodexRefresher` 刷新。
-- 两个进程同时刷新同一 refresh token。
-- 读取 magpie 的登录文件来「顺便」拿到 Codex token。
-
-API key 走现有 `witan auth add-api-key`：秘密从 stdin 进 witan 存储，
+API key 仍走现有 `witan auth add-api-key`：秘密从 stdin 进 witan 存储，
 连接用 `mode: credential`、`scheme: bearer`、`credential_ref`。
-预设不写占位 key。
+预设不写占位 key。API key 没有 refresh 轮换。
 
-Gemini 侧没有与 Codex 同等的官方「refresh token 一次一换」句子，
-轮换与否标未知。避免冲突的规则仍然适用：witan 不导入 Antigravity
-钥匙串里的 token，也不刷新它。API key 与上面的自有 OAuth 客户端是
-witan 持有的凭据。Antigravity 文档里的 `GEMINI_API_KEY` 是 CLI 的
-环境变量；witan 的凭据引用可以指向用户为自己的 Gemini API key
-设置的变量名，但不去读 Antigravity 的 settings 文件。
+Gemini 只用 API key，或用户自己的 Cloud 项目 Desktop OAuth 客户端。
+不导入 Antigravity 钥匙串。Google 对那份 Desktop 客户端的 refresh
+token 是否一次一换，官方快速入门没有写成 Codex 那种轮换，标未知；
+witan 仍不与 agy 或 gemini-cli 共享那份凭据。
 
-`~/.witan/auth` 在用户自己的机器上，符合条款里「本地、用户控制」
-这一句的字面方向。把同一存储放到远端托管环境是否还符合该句，
-条款写的是不符合「远端或托管环境」。本文的试点只考虑用户本机。
+`~/.witan` 在用户自己的机器上，符合 SIWC 条款里「本地、用户控制」
+这一句的字面方向。同一存储放到远端托管环境则不符合该句所写的
+「不得放在远端或托管环境」。本文的试点只考虑用户本机。
+401 再试最多一次，且只对 witan 独占的这份 SIWC 或 API 凭据。
+再试走上面的官方 token 端点，不碰 `~/.codex`。
 
 ### 4. 准入
 
@@ -489,8 +572,8 @@ auth 缺失时只让该参与者 `no_auth`，不打上游（UAA-L02 的同一行
 Codex 套餐用上面的 `GET /v1/models`；Gemini API key 用官方列模型。
 发现不是生成，也不把列模型路径加进 host 的 CLI 代理白名单。
 
-`codex` 与 `gemini-aistudio` 的 id 不改，避免一条旧命令换了传输。
-若 owner 希望就用这两个旧 id，见待决。
+2026-11-01：`codex-responses` 与 `gemini-generate` 是新增 id，
+与现有 `codex`、`gemini-aistudio` 并列，不替换它们。
 
 ### 6. 和 UAA 锁定表的关系
 
@@ -504,14 +587,14 @@ Codex 套餐用上面的 `GET /v1/models`；Gemini API key 用官方列模型。
 | UAA-L02 | 仍适用。新传输的坏认证只降级该参与者 |
 | UAA-L03 | 仍适用。profile 未知或 wire 与 profile 不符，不可准入 |
 | UAA-L04、L05 | 仍适用。新回执使用同一套 `reportedModel` / 用量缺失规则 |
-| UAA-L06 | 保持「`gateway` 恒为 `gateway`」。新传输的 `source` 固定 `direct`，配置改不了。若实现改成一个传输身兼两职，必须先改这一行的句子 |
+| UAA-L06 | 2026-11-01：不扩展 `gateway`。这句话保持「`gateway` 恒为 `gateway`」。新传输的 `source` 固定 `direct`，配置改不了 |
 | UAA-L07、L08、L09 | 不放宽。新连接的池状态仍不能是 `verified` |
 | UAA-L10、L11 | magpie 预设不动，仍不读 magpie 配置 |
 | UAA-L12 | 新传输的错误正文同样是固定短句 |
 | UAA-L13 | 只覆盖 witan 独占的会话。共享 CLI 会话不允许走这个刷新器 |
 | UAA-L14、L15 | 新回执要出现在 v1 与 v2 的 CLI 和 MCP 里，字段与账本一致 |
-| UAA-L16 | 仍未满足。将来的真实试点走本文的两条路线，加上一条已经存在的 deepseek chat，见测试计划。mock 不能代替这一行 |
-| UAA-L17 | 本文不把 §8.2 的任何格子改成「满足」。官方端点被真实调用且记录之后，才能重写「接口支持方式」的证据。凭据格子在 witan 还没有自己的 SIWC 客户端之前保持不满足 |
+| UAA-L16 | 仍未满足：试点还没跑，mock 不能代替。2026-11-01 已写下规模，见测试计划。实现可以按那一组参数跑，不必再等一次规模决定 |
+| UAA-L17 | 本文不把 §8.2 的任何格子改成「满足」。SIWC 流程被真实调用并记录之后，才能重写「接口支持方式」的证据。Antigravity 个人订阅在本文是不满足，不写回那张表的未知格 |
 | UAA-L18 | 字段集合不变。`capability.generation` 增加 `responses` 与 `gemini` 两个值。现在拒绝非 chat generation 的测试要在实现时改成「只拒绝未列入的 generation」，而不是删掉拒绝 |
 | UAA-L19 | 2026-10-31 的「生产生成仅 chat」仍描述当前代码。2026-11-02 的 owner 决定把 Responses 与文档中的 Gemini `generateContent` 放进后续实现范围；Anthropic 仍在范围外。实现合并之前不要把本行改成已完成，也不要把它写成「四条都已可用」 |
 | UAA-L20 | 两篇 spec 都保持 draft |
@@ -528,35 +611,41 @@ Codex 套餐用上面的 `GET /v1/models`；Gemini API key 用官方列模型。
 - 工厂：`gateway` 加 `openai-responses-v1` 仍抛错（L01 不退化）。
   新传输在 auth 不可用时是 `no_auth`，不抛出整场。
 - 映射：系统说明进 `instructions` 或 `system_instruction`；
-  请求体没有 `tools`；套餐体含 `store: false` 与 `stream: true`；
-  API key 体含 `store: false` 且不流式；路径不是
-  `/backend-api/codex/responses`，也不是 `/v1internal:generateContent`。
+  请求体没有 `tools`、没有 `chatgpt-account-id`、没有
+  `max_output_tokens` / `temperature` / `previous_response_id`；
+  Responses 两种凭据都含 `store: false` 与 `stream: true`；
+  Gemini 走 `streamGenerateContent`，请求里没有 `temperature` / `top_p`。
+  路径不是 `/backend-api/codex/responses`，也不是 `/v1internal:*`。
+  授权与换 token 不使用 `app_EMoamEEZ73f0CkXaXp7hrann`，
+  也不读取 `~/.codex/auth.json`。
 - 回执：用量分项对上表；缺项不是 0；`reportedModel` 缺省为 null；
-  `source` 为 `direct`。
-- 截断：`incomplete`、`MAX_TOKENS`、`CONTINUATION`、内容过滤、
-  流提前结束，都不返回部分文本。断言错误对象上没有那段文本。
+  `source` 为 `direct`。Gemini 续跳时每一跳单独记用量。
+- 截断：`incomplete`、最终 `MAX_TOKENS`、`OTHER`、内容过滤、
+  流在成功终端事件之前结束，都不返回部分文本。`CONTINUATION` 会再请求，
+  直到最终状态；最终不是 `STOP` 时已拼文本不交出。断言错误对象上没有那段文本。
 - 错误：连接拒绝不使用 `UPSTREAM_ERROR`；HTTP 500 才是上游；
   401 是 `UPSTREAM_AUTH_REJECTED`；消息里没有响应 body。
-- 刷新：指向 `~/.codex` 的导入不会在同一次调用里再 POST token 端点。
-  独占会话的 401 再试最多一次。只读模式的 401 不再试。
+- 刷新：SIWC 刷新打 `https://auth.openai.com/api/accounts/oauth/token`，
+  client id 是签发的 `oaiapp_…`，成功后整份替换。401 再试最多一次。
+  新路线的测试里不出现对 `~/.codex/auth.json` 的读或写。
 - 准入：`codex-cli` 仍是 `evidence` 失败；新传输 `toolPolicy === 'disabled'`
   且没有 binding 也能通过。v1 排除、v2 阻断的现有用例保持。
 - 预设：`codex-responses` 与 `gemini-generate` 写出上表；不写密钥；
   旧 `codex`、`gemini-aistudio`、`magpie`、`deepseek` 的断言不变。
 - 类型：新测试文件能过 `tsc -p tsconfig.tests.json --noEmit`。
 
-**便宜的真实试点（UAA-L16，实现之后、owner 写下规模才跑）**
+**真实试点（UAA-L16；2026-11-01 owner 已写下参数，本文仍不跑）**
 
-一次 v1 合议，三个参与者，各少量轮次。额度上限、轮数、是否点名
-astra，仍要 owner 事先写在 UAA-L16 上。本文只定路线，不定规模。
+实现之后按这组参数跑，不必再等一次规模决定。没有额度上限。不点名
+astra。轮次一直加到再加一轮不再有帮助为止。rpm/rpd 留在参与者上。
 
 | 参与者 | 路线 | 断言 |
 | --- | --- | --- |
-| `luna` | 新的 Codex Responses 连接，模型 slug 用该账号 `GET /v1/models` 列出来的一个，不在 spec 里写死 | 不再出现 `unavailable (evidence)`。回执 `source` 为 `direct`。若响应不完整，该参与者失败且记录里没有半段正文 |
-| owner 称为 `gemini3.8flash` 的那个 | 新的 Gemini generateContent 连接。仓库目录里的 gemini-api 名字是 `gemini-3.8-flash`（`src/models` 的目录测试）。Antigravity 个人登录是否暴露同一个 id：未知。试点用列模型结果里实际有的 id | 无工具构造下能准入。截断则失败。不调用 `/v1internal:*` |
+| `luna` | Codex，只走 SIWC 的 Responses。模型 slug 用该账号 `GET /v1/models` 里实际列出的一个。`gpt-5.6-luna` 是否在列里：未知，试点前先看这次列表 | 不再出现 `unavailable (evidence)`。回执 `source` 为 `direct`。不完整则该参与者失败，记录里没有半段正文。不读 `~/.codex/auth.json` |
+| `gemini3.8flash` | 官方 Gemini API（`generativelanguage.googleapis.com`），按 API 计费，不用 Antigravity 个人订阅。仓库目录里的 gemini-api 名字是 `gemini-3.8-flash`。试点用列模型结果里实际有的 id | 无工具构造下能准入。最终截断或 `OTHER` 则失败。续跳记在回执上。不调用 `/v1internal:*` |
 | `deepseek-flash` | 保持现有 deepseek 预设的 openai-compatible chat（`https://api.deepseek.com/v1`，`src/models/presets.ts`）。测试夹具里用过这个模型名；该名字今天是否仍由 DeepSeek 提供：未知，以账号实际模型为准 | 对照。不得被改到新 wire 上。它的 chat 回执行为与现在一致 |
 
-试点记录放进 `validation/`，并写明命令、模型 slug、是否流式、
+试点记录放进 `validation/`，并写明命令、模型 slug、流式、续跳次数、
 失败时的归类。不记录 token、key、auth 文件内容。
 这一次试点通过也不把本文或统一 API spec 改成锁定。
 
@@ -570,30 +659,16 @@ astra，仍要 owner 事先写在 UAA-L16 上。本文只定路线，不定规�
 - 真实试点的记录符合 UAA-L16 的写法之后，才可以讨论改锁定表。
   在那之前两篇 spec 都是 draft。
 
-## 待 owner 定
+## 仍未知
 
-1. 订阅登录第一刀用哪一种：witan 自己的 Sign in with ChatGPT 客户端
-   （本文建议）、只读 access token，还是委托 Codex CLI 刷新？
-   自己的客户端是否已经注册，本文标未知。
-2. Gemini 第一刀是否只做文档中的 Gemini API（API key，以及 OAuth
-   快速入门里的自有客户端），把 Antigravity 个人订阅
-   （`oauth-personal`）留到 Google 公布 HTTP 契约之后？本文按「是」写。
-3. 企业 Vertex（`aiplatform.googleapis.com`）进不进第一刀？
-   Antigravity 文档点了这个主机。本文没有核对 generateContent 的
-   企业路径，标未知，并把它放在范围外。
-4. 预设 id 用 `codex-responses` 与 `gemini-generate`，还是改掉现有的
-   `codex` / `gemini-aistudio`？本文保持旧 id 不动。
-5. API key 的 Responses 是否改成也流式，以便只留一个解析器？
-   本文按官方默认走非流式；套餐仍必须流式。
-6. Gemini 的 `CONTINUATION` 是失败（本文），还是按官方长输出说明自动
-   续跳？自动续跳会把一次审议调用变成多次计费。
-7. `finishReason: OTHER` 维持现状（不因它失败），还是改成失败？
-8. UAA-L16 的规模、轮次、额度上限、astra 是否点名。未写之前不跑试点。
-   试点名单沿用这次的 `luna`、`gemini3.8flash`、`deepseek-flash` 是否
-   就是要锁定的三个 id，也请确认。
-9. 新传输 id 用 `openai-responses` 与 `gemini-generate`，还是扩展
-   `gateway` 并同时改写 UAA-L06 的「恒为 gateway」？本文选新 id，
-   以免直连回执被标成网关。
-10. `chatgpt-account-id` 是否必须出现在 `api.openai.com/v1/responses`？
-    本文引用的套餐页没有它。若 owner 有别的官方页要求该头，请指出，
-    再写入 profile。
+2026-11-01 已关闭的选择不再列在这里。下面两项没有官方句子可以写成满足
+或不满足，真实调用之前保持未知：
+
+1. `gpt-5.6-luna` 是否出现在 SIWC 的 `GET /v1/models` 里。试点的
+   `luna` 使用那次列表里的实际 slug，不在本文写死。
+2. Google AI Pro 是否包含 Gemini API 额度。试点的 `gemini3.8flash`
+   按官方 Gemini API 计费，不依赖这项。
+
+无工具的多轮 REST 要不要回放 thought signature，思考文档没有对
+「不带函数声明」写成必须或不必。上游若因此拒绝，调用失败，不删历史
+再重试。这不是待 owner 选择的产品问题。
