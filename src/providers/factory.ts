@@ -258,6 +258,7 @@ export function createProvider(id: string, cfg: ParticipantConfig, requestedEffo
         name: id,
         model: cfg.model,
         client,
+        endpoint: conn.endpoint,
         incomingPath: chatRoute.incoming.path,
         effectiveReasoningEffort: effective,
         checkConnection,
