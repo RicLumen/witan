@@ -551,4 +551,29 @@ describe('S3 credential store', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('skips POSIX mode assertions on win32 and still refuses them otherwise', () => {
+    const dir = tmpRoot();
+    try {
+      const loose = join(dir, 'loose');
+      mkdirSync(loose);
+      chmodSync(loose, 0o755);
+      expect(() => new CredentialStore(loose)).toThrow(/0700/);
+      const win = new CredentialStore(loose, { platform: 'win32' });
+      // The skip does not invent an ACL repair: the loose directory stays loose.
+      expect(lstatSync(loose).mode & 0o777).toBe(0o755);
+      const { ref } = win.create('gemini', { kind: 'api-key', apiKey: 'gk-test' });
+      const path = join(loose, 'credentials', `${ref.id}.json`);
+      chmodSync(path, 0o644);
+      expect(win.load(ref)?.value).toMatchObject({ kind: 'api-key', apiKey: 'gk-test' });
+
+      const tight = join(dir, 'tight');
+      const posix = new CredentialStore(tight);
+      const created = posix.create('gemini', { kind: 'api-key', apiKey: 'gk-test' });
+      chmodSync(join(tight, 'credentials', `${created.ref.id}.json`), 0o644);
+      expect(() => posix.load(created.ref)).toThrow(/0600/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

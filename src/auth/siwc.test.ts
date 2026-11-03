@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -96,6 +96,20 @@ describe('siwc login', () => {
       expect(tombstone?.clientId).toBe('oaiapp_test');
       expect(readFileSync(path, 'utf8')).not.toContain('at-new');
       expect(readFileSync(path, 'utf8')).not.toContain('rt-new');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses a host id whose mode is not 0600 on win32 and refuses it on POSIX', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    try {
+      const id = loadOrCreateHostId(dir);
+      const path = join(dir, 'siwc-host.json');
+      chmodSync(path, 0o644);
+      expect(() => loadOrCreateHostId(dir)).toThrow(/0600/);
+      expect(loadOrCreateHostId(dir, 'win32')).toBe(id);
+      expect(lstatSync(path).mode & 0o777).toBe(0o644);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

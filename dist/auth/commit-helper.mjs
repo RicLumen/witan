@@ -11,10 +11,12 @@
 //   reply:    "OK" on success, "ERR <single-line message>" on failure.
 // The helper prints "READY" on start (flock runs it only after
 // acquiring, so READY proves the lock is held), writes atomically
-// (temp file in the same directory + fsync + rename + dir fsync,
-// mirroring persistence/durable-fs.ts without importing it — this
-// file must stay dependency-free so it runs as plain JS from both
-// src/ and dist/), and exits on stdin EOF.
+// (temp file in the same directory + fsync + rename + dir fsync).
+// Directory fsync goes through persistence/fsync-dir.mjs, the same
+// function durable-fs uses, so the win32 no-op lives in one place.
+// That helper is plain JS with no package dependencies, so this file
+// still runs under node from both src/ and dist/. The helper exits
+// on stdin EOF.
 //
 // Usage: flock --exclusive --nonblock <lock> node commit-helper.mjs
 //   --lock-id <credential id>   (the id is only an identifier for
@@ -23,6 +25,7 @@
 import { closeSync, fsyncSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { stdin, stdout } from 'node:process';
+import { fsyncDir } from '../persistence/fsync-dir.mjs';
 
 function writeAtomic(path, content) {
   const dir = dirname(path);
@@ -36,12 +39,7 @@ function writeAtomic(path, content) {
       closeSync(fd);
     }
     renameSync(tmp, path);
-    const dfd = openSync(dir, 'r');
-    try {
-      fsyncSync(dfd);
-    } finally {
-      closeSync(dfd);
-    }
+    fsyncDir(dir);
   } catch (err) {
     try {
       rmSync(tmp, { force: true });

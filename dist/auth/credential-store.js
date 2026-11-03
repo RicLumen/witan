@@ -9,8 +9,10 @@
  * have leaked, so failing closed is the only honest behavior. The auth
  * directories themselves get the same treatment (round-1 fix P1-8): a
  * symlinked or wrong-mode auth root is refused, never followed or
- * silently chmodded. Writes go through the durable atomic primitive
- * (temp → fsync → rename → dir fsync).
+ * silently chmodded. On win32 the POSIX mode bits are not asserted
+ * (Node reports 0o666/0o444, and NTFS ACLs are not checked). Writes go
+ * through the durable atomic primitive (temp → fsync → rename → dir
+ * fsync).
  *
  * Only the auth module reads full records (`load`). Config, admission
  * and checkpoint layers use `inspect` (metadata, no secrets) and pass
@@ -19,7 +21,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fsyncDir, writeFileAtomicSync } from '../persistence/durable-fs.js';
+import { fsyncDir, posixModeMatches, writeFileAtomicSync } from '../persistence/durable-fs.js';
 import { CredentialLockManager } from './credential-lock.js';
 import { geminiClientIdAllowed } from './refreshers/gemini-oauth.js';
 import { AuthError } from './errors.js';
@@ -118,7 +120,9 @@ export function validateCredentialRecord(v) {
  * gets 0700; a pre-existing one must already be a real directory owned
  * by the current user at 0700 — symlinks, wrong owners and wrong modes
  * are refused, never followed or silently repaired (a credential parent
- * that is a symlink would defeat the per-file lstat checks).
+ * that is a symlink would defeat the per-file lstat checks). On win32
+ * the 0700 check is skipped: stat mode bits are not Unix permissions,
+ * and this does not inspect NTFS ACLs.
  *
  * Missing ancestors are created with the same 0700 rule. An ancestor
  * that already exists is left alone (a home directory is not 0700) but
@@ -126,7 +130,7 @@ export function validateCredentialRecord(v) {
  * rather than followed. `mkdir` of only the leaf fails with ENOENT when
  * `~/.witan` itself is absent.
  */
-function strictEnsureDir(dir) {
+function strictEnsureDir(dir, platform) {
     let st;
     try {
         st = lstatSync(dir);
@@ -147,7 +151,7 @@ function strictEnsureDir(dir) {
                     throw err;
             }
             if (parentStat === undefined) {
-                strictEnsureDir(parent);
+                strictEnsureDir(parent, platform);
             }
             else if (parentStat.isSymbolicLink()) {
                 throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory parent must not be a symlink');
@@ -168,23 +172,25 @@ function strictEnsureDir(dir) {
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
         throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must be owned by the current user');
     }
-    if ((st.mode & 0o777) !== 0o700) {
+    if (!posixModeMatches(st.mode, 0o700, platform)) {
         throw new AuthError('AUTH_CONFIG_INVALID', 'auth directory must have mode 0700');
     }
 }
 export class CredentialStore {
     credentialsDir;
     locks;
+    platform;
     /**
      * @param rootDir Host-configured absolute auth root (e.g.
      *   ~/.witan/auth). Never derived from participant or model input.
      */
     constructor(rootDir, options = {}) {
+        this.platform = options.platform ?? process.platform;
         this.credentialsDir = join(rootDir, 'credentials');
         const locksDir = join(rootDir, 'locks');
-        strictEnsureDir(rootDir);
-        strictEnsureDir(this.credentialsDir);
-        strictEnsureDir(locksDir);
+        strictEnsureDir(rootDir, this.platform);
+        strictEnsureDir(this.credentialsDir, this.platform);
+        strictEnsureDir(locksDir, this.platform);
         this.locks = new CredentialLockManager(locksDir, options);
     }
     /**
@@ -215,7 +221,7 @@ export class CredentialStore {
         if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
             throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must be owned by the current user');
         }
-        if ((st.mode & 0o777) !== 0o600) {
+        if (!posixModeMatches(st.mode, 0o600, this.platform)) {
             throw new AuthError('AUTH_CONFIG_INVALID', 'credential file must have mode 0600');
         }
         let parsed;
