@@ -582,8 +582,8 @@ authCommand
   .description('Sign in with ChatGPT (official SIWC) and store the credential under ~/.witan')
   .option('--credential <id>', 'reauthorize an existing credential with its issued client id')
   .action(async (opts) => {
-    const { spawn } = await import('node:child_process');
     const { resolveAuthDir } = await import('./auth/commands.js');
+    const { openAuthorizeUrl } = await import('./auth/open-url.js');
     const { signInWithChatGpt } = await import('./auth/siwc-login.js');
     const { ref, record } = await signInWithChatGpt({
       authDir: resolveAuthDir(),
@@ -594,10 +594,7 @@ authCommand
         else console.log(`Continue with ChatGPT:\n${url}`);
       },
       openUrl(url) {
-        const command = process.platform === 'darwin' ? 'open' : 'xdg-open';
-        const child = spawn(command, [url], { stdio: 'ignore', detached: true });
-        child.on('error', () => {});
-        child.unref();
+        openAuthorizeUrl(url);
       },
     });
     console.log(`Stored oauth credential ${ref.id} (profile: ${record.providerProfile}, state: ${record.state})`);

@@ -17,7 +17,7 @@ import { CredentialStore } from './credential-store.js';
 import { AuthError } from './errors.js';
 import { verifyRs256IdToken } from './jwt.js';
 import { ISSUED_CLIENT_RE, parseSiwcTokenResponse, SIWC_DIRECT_SCOPE, SIWC_PROFILE, SIWC_RESOURCE, SIWC_TOKEN_URL, } from './siwc-token.js';
-import { writeFileAtomicSync } from '../persistence/durable-fs.js';
+import { posixModeMatches, writeFileAtomicSync } from '../persistence/durable-fs.js';
 export const SIWC_AUTHORIZE_URL = 'https://auth.openai.com/api/accounts/authorize';
 export const SIWC_ISSUER = 'https://auth.openai.com';
 export const SIWC_JWKS_URL = 'https://auth.openai.com/.well-known/jwks.json';
@@ -30,8 +30,13 @@ const SCOPE = 'openid profile email offline_access resource.invoke chatgpt.token
 function hostIdPath(authDir) {
     return join(authDir, HOST_FILE);
 }
-/** Stable urn:uuid host id. Created once per auth dir, then reused. */
-export function loadOrCreateHostId(authDir) {
+/**
+ * Stable urn:uuid host id. Created once per auth dir, then reused.
+ * `platform` defaults to process.platform; tests inject it. On win32
+ * the 0600 check is skipped (stat bits are not Unix modes; ACLs are
+ * not checked). POSIX still refuses any other mode.
+ */
+export function loadOrCreateHostId(authDir, platform = process.platform) {
     const path = hostIdPath(authDir);
     let st;
     try {
@@ -53,7 +58,7 @@ export function loadOrCreateHostId(authDir) {
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
         throw new AuthError('AUTH_CONFIG_INVALID', 'siwc host file must be owned by the current user');
     }
-    if ((st.mode & 0o777) !== 0o600)
+    if (!posixModeMatches(st.mode, 0o600, platform))
         throw new AuthError('AUTH_CONFIG_INVALID', 'siwc host file must have mode 0600');
     let parsed;
     try {

@@ -6,10 +6,16 @@ export interface CredentialStoreOptions {
     lockTimeoutMs?: number;
     /** Commit-ack wait before the holder is killed. Default 10000ms. */
     commitTimeoutMs?: number;
+    /**
+     * Platform used for the POSIX mode assertion. Defaults to
+     * process.platform. Tests inject this; production does not.
+     */
+    platform?: NodeJS.Platform;
 }
 export declare class CredentialStore {
     private readonly credentialsDir;
     private readonly locks;
+    private readonly platform;
     /**
      * @param rootDir Host-configured absolute auth root (e.g.
      *   ~/.witan/auth). Never derived from participant or model input.
