@@ -198,4 +198,187 @@ describe('siwc refresh', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('keeps the credential ready when the refresh never reached the token server', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    let mode: 'refuse' | 'ok' = 'refuse';
+    let sentRefresh = '';
+    let now = Date.parse('2026-11-02T00:00:00.000Z');
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create(SIWC_PROFILE, {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        scopes: [SIWC_DIRECT_SCOPE],
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      }, { clientId: 'oaiapp_test', subject: 'user-1' });
+      const refresher = new SiwcRefresher({
+        now: () => now,
+        fetchFn: async (_url, init) => {
+          sentRefresh = new URLSearchParams(String(init?.body ?? '')).get('refresh_token') ?? '';
+          if (mode === 'refuse') {
+            throw new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNREFUSED' }) });
+          }
+          return new Response(JSON.stringify(tokenBody({
+            access_token: 'at-2',
+            refresh_token: 'rt-2',
+          })), { status: 200 });
+        },
+      });
+      const manager = new TokenManager(store, {
+        refreshers: { [SIWC_PROFILE]: refresher },
+        now: () => now,
+      });
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_TEMPORARY' });
+      const held = store.load(ref);
+      expect(held?.state).toBe('ready');
+      expect(held?.retryAfter).toBeDefined();
+      expect(Date.parse(held!.retryAfter!)).toBeGreaterThan(now);
+      expect(held?.reauthReason).toBeUndefined();
+      expect(held?.value).toMatchObject({ refreshToken: 'old-rt', accessToken: 'old-at' });
+      expect(sentRefresh).toBe('old-rt');
+
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_TEMPORARY' });
+      expect(store.load(ref)?.value).toMatchObject({ refreshToken: 'old-rt' });
+
+      mode = 'ok';
+      now = Date.parse(held!.retryAfter!) + 1;
+      const lease = await manager.getLease(ref, 'bearer');
+      const headers: Record<string, string> = {};
+      lease.apply(headers);
+      expect(headers.authorization).toBe('Bearer at-2');
+      expect(sentRefresh).toBe('old-rt');
+      const stored = store.load(ref);
+      expect(stored?.state).toBe('ready');
+      expect(stored?.retryAfter).toBeUndefined();
+      expect(stored?.value).toMatchObject({ accessToken: 'at-2', refreshToken: 'rt-2' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the credential ready when the refused connection is wrapped inside the fetch cause', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create(SIWC_PROFILE, {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        scopes: [SIWC_DIRECT_SCOPE],
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      }, { clientId: 'oaiapp_test', subject: 'user-1' });
+      const inner = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7897'), { code: 'ECONNREFUSED' });
+      const refresher = new SiwcRefresher({
+        fetchFn: async () => {
+          throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 127.0.0.1:7897', { cause: inner }) });
+        },
+      });
+      const manager = new TokenManager(store, {
+        refreshers: { [SIWC_PROFILE]: refresher },
+        now: () => Date.parse('2026-11-02T00:00:00.000Z'),
+      });
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_TEMPORARY' });
+      const stored = store.load(ref);
+      expect(stored?.state).toBe('ready');
+      expect(stored?.retryAfter).toBeDefined();
+      expect(stored?.value).toMatchObject({ refreshToken: 'old-rt' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires reauth when the socket resets after the refresh was sent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create(SIWC_PROFILE, {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        scopes: [SIWC_DIRECT_SCOPE],
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      }, { clientId: 'oaiapp_test', subject: 'user-1' });
+      const refresher = new SiwcRefresher({
+        fetchFn: async () => {
+          throw new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNRESET' }) });
+        },
+      });
+      const manager = new TokenManager(store, {
+        refreshers: { [SIWC_PROFILE]: refresher },
+        now: () => Date.parse('2026-11-02T00:00:00.000Z'),
+      });
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_REFRESH_UNCERTAIN' });
+      const stored = store.load(ref);
+      expect(stored?.state).toBe('reauth-required');
+      expect(stored?.reauthReason).toBe('refresh_outcome_unknown');
+      expect(stored?.value).toBeNull();
+      expect(readFileSync(join(dir, 'credentials', `${ref.id}.json`), 'utf8')).not.toContain('old-rt');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the credential when undici reports a proxy CONNECT failure before the tunnel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create(SIWC_PROFILE, {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        scopes: [SIWC_DIRECT_SCOPE],
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      }, { clientId: 'oaiapp_test', subject: 'user-1' });
+      const proxy = Object.assign(new Error('Proxy response (502) !== 200 when HTTP Tunneling'), { code: 'UND_ERR_ABORTED' });
+      const refresher = new SiwcRefresher({
+        fetchFn: async () => {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('Request was cancelled.'), { cause: proxy }),
+          });
+        },
+      });
+      const manager = new TokenManager(store, {
+        refreshers: { [SIWC_PROFILE]: refresher },
+        now: () => Date.parse('2026-11-02T00:00:00.000Z'),
+      });
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_TEMPORARY' });
+      expect(store.load(ref)?.state).toBe('ready');
+      expect(store.load(ref)?.retryAfter).toBeDefined();
+      expect(store.load(ref)?.value).toMatchObject({ refreshToken: 'old-rt' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still requires reauth when an abort is not a proxy CONNECT failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'witan-siwc-'));
+    try {
+      const store = new CredentialStore(dir);
+      const { ref } = store.create(SIWC_PROFILE, {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        scopes: [SIWC_DIRECT_SCOPE],
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      }, { clientId: 'oaiapp_test', subject: 'user-1' });
+      const refresher = new SiwcRefresher({
+        fetchFn: async () => {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('The operation was aborted.'), { code: 'UND_ERR_ABORTED' }),
+          });
+        },
+      });
+      const manager = new TokenManager(store, {
+        refreshers: { [SIWC_PROFILE]: refresher },
+        now: () => Date.parse('2026-11-02T00:00:00.000Z'),
+      });
+      await expect(manager.getLease(ref, 'bearer')).rejects.toMatchObject({ code: 'AUTH_REFRESH_UNCERTAIN' });
+      expect(store.load(ref)?.state).toBe('reauth-required');
+      expect(store.load(ref)?.reauthReason).toBe('refresh_outcome_unknown');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

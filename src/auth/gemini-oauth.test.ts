@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { CredentialStore } from './credential-store.js';
 import { GeminiOAuthRefresher, GEMINI_OAUTH_PROFILE, GEMINI_TOKEN_URL, geminiClientIdAllowed } from './refreshers/gemini-oauth.js';
 import { TokenManager } from './token-manager.js';
+import type { CredentialRecord } from './types.js';
 
 const CODEX_CLI_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 
@@ -102,5 +103,34 @@ describe('gemini oauth credential', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('treats a refused connection as temporary and a reset after send as uncertain', async () => {
+    const record = (): CredentialRecord => ({
+      schemaVersion: 1,
+      revision: 1,
+      credentialVersion: 'v1',
+      providerProfile: GEMINI_OAUTH_PROFILE,
+      state: 'ready',
+      value: {
+        kind: 'oauth',
+        accessToken: 'old-at',
+        refreshToken: 'old-rt',
+        googleClientId: 'user-client.apps.googleusercontent.com',
+        googleClientSecret: 'client-secret-value',
+      },
+    });
+    const refused = new GeminiOAuthRefresher({
+      fetchFn: async () => {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNREFUSED' }) });
+      },
+    });
+    await expect(refused.refresh(record(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'AUTH_TEMPORARY' });
+    const reset = new GeminiOAuthRefresher({
+      fetchFn: async () => {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNRESET' }) });
+      },
+    });
+    await expect(reset.refresh(record(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'AUTH_REFRESH_UNCERTAIN' });
   });
 });

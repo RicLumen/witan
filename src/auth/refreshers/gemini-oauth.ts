@@ -8,10 +8,13 @@
  * client id, dynamic_agent_client, and an oaiapp_ id.
  *
  * Official quickstart does not say the refresh token rotates. A new
- * refresh token is stored only when the response includes one. A failed
- * refresh is not sent again.
+ * refresh token is stored only when the response includes one. A failure
+ * that may have reached the token server is not sent again. A failure
+ * that proves the request never left the machine is temporary and keeps
+ * the stored refresh token.
  */
 import { AuthError } from '../errors.js';
+import { classifyRefreshFetchFailure } from '../refresh-fetch.js';
 import type { CredentialRecord } from '../types.js';
 import type { RefreshResult, TokenRefresher } from '../token-manager.js';
 
@@ -72,8 +75,8 @@ export class GeminiOAuthRefresher implements TokenRefresher {
         redirect: 'error',
         signal,
       });
-    } catch {
-      throw new AuthError('AUTH_REFRESH_UNCERTAIN', 'gemini oauth refresh request failed');
+    } catch (err) {
+      throw classifyRefreshFetchFailure(err, 'gemini oauth refresh request failed');
     }
     let parsed: unknown;
     try {

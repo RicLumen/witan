@@ -6,12 +6,15 @@
  * `refresh_token`, and scope `openid profile email`; OpenAI rotates the
  * refresh token per answer, so a fresh one replaces the old only when
  * present. Error mapping follows the S3 failure taxonomy: invalid_grant
- * / reused token → re-login; timeouts, disconnects, bad bodies, unknown
+ * / reused token → re-login; a fetch failure that proves the request
+ * never reached the token server → temporary (the refresh token is
+ * unchanged); timeouts and disconnects after send, bad bodies, unknown
  * 5xx and unknown 4xx → outcome uncertain (never re-spend the old
  * token — an unrecognized rejection is not evidence the token survived);
  * invalid_client and other client/profile errors → config invalid.
  */
 import { AuthError } from '../errors.js';
+import { classifyRefreshFetchFailure } from '../refresh-fetch.js';
 import type { CredentialRecord } from '../types.js';
 import type { RefreshResult, TokenRefresher } from '../token-manager.js';
 
@@ -51,8 +54,8 @@ export class CodexRefresher implements TokenRefresher {
         }),
         signal,
       });
-    } catch {
-      throw new AuthError('AUTH_REFRESH_UNCERTAIN', 'codex refresh request failed');
+    } catch (err) {
+      throw classifyRefreshFetchFailure(err, 'codex refresh request failed');
     }
     let body: unknown;
     try {

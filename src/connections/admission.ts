@@ -32,7 +32,11 @@ export function checkConnectionAdmissible(
   const meta = metadata(resolved.auth.credentialRef);
   if (meta === undefined) return { admissible: false, reason: 'credential missing' };
   if (meta.state === 'ready' || meta.state === 'refreshing') return { admissible: true };
-  return { admissible: false, reason: `credential state ${meta.state}` };
+  const state = `credential state ${meta.state}`;
+  return {
+    admissible: false,
+    reason: meta.reauthReason ? `${state} (${meta.reauthReason})` : state,
+  };
 }
 
 /** Resume must re-resolve and compare; it must never silently switch endpoints. */
