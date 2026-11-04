@@ -3,6 +3,7 @@ import { SIWC_DIRECT_SCOPE } from '../../auth/siwc-token.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { IncompleteGenerationError } from './stop-reason.js';
+import { upstreamErrorDetail } from './upstream-error-detail.js';
 export const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
 export const OPENAI_MODELS_URL = 'https://api.openai.com/v1/models';
 export const FORBIDDEN_BODY_KEYS = [
@@ -416,8 +417,8 @@ export class OpenAIResponsesProvider {
             throw new ResponsesCallError('UPSTREAM_AUTH_REJECTED', 'openai-responses upstream auth rejected', { status: 401, attempts });
         }
         if (res.status >= 400) {
-            await cancelBody(res);
-            const error = new ResponsesCallError('UPSTREAM_ERROR', 'openai-responses upstream error', { status: res.status, attempts });
+            const detail = await upstreamErrorDetail(res, signal);
+            const error = new ResponsesCallError('UPSTREAM_ERROR', `openai-responses upstream error: ${detail}`, { status: res.status, attempts });
             if (res.status === 400 && this.effectiveReasoningEffort !== undefined) {
                 error.message +=
                     ` [witan note: reasoning.effort "${this.effectiveReasoningEffort}" was sent with this request; ` +

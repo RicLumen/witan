@@ -2,6 +2,7 @@ import { AuthError } from '../../auth/errors.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
+import { upstreamErrorDetail } from './upstream-error-detail.js';
 export const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
 export const GEMINI_MODELS_URL = `${GEMINI_ORIGIN}/v1beta/models`;
 /** Loop guard. Not a token budget and not a raised maxOutputTokens. */
@@ -584,8 +585,8 @@ export class GeminiGenerateProvider {
             throw new GeminiCallError('UPSTREAM_AUTH_REJECTED', 'gemini-generate upstream auth rejected', { status: res.status });
         }
         if (res.status >= 400) {
-            await cancelBody(res);
-            const error = new GeminiCallError('UPSTREAM_ERROR', 'gemini-generate upstream error', { status: res.status });
+            const detail = await upstreamErrorDetail(res, signal);
+            const error = new GeminiCallError('UPSTREAM_ERROR', `gemini-generate upstream error: ${detail}`, { status: res.status });
             if (res.status === 400 && this.effectiveReasoningEffort !== undefined) {
                 error.message +=
                     ` [witan note: thinkingLevel "${this.effectiveReasoningEffort}" was sent with this request; ` +
