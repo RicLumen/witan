@@ -60,6 +60,8 @@ describe('codex refresher', () => {
       { res: jsonResponse(400, { error: 'something_else' }), code: 'AUTH_REFRESH_UNCERTAIN' },
       { res: jsonResponse(200, { access_token: '' }), code: 'AUTH_REFRESH_UNCERTAIN' },
       { res: new Error('network down'), code: 'AUTH_REFRESH_UNCERTAIN' },
+      { res: new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNREFUSED' }) }), code: 'AUTH_TEMPORARY' },
+      { res: new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ECONNRESET' }) }), code: 'AUTH_REFRESH_UNCERTAIN' },
     ];
     for (const { res, code } of cases) {
       const refresher = new CodexRefresher({

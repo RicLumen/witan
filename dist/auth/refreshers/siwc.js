@@ -5,9 +5,12 @@
  * endpoint with the issued oaiapp_ client id. Never the Codex CLI
  * client id, and never ~/.codex/auth.json. A success returns a new
  * refresh token and the granted scopes; the token manager replaces
- * the stored set. A failure does not retry the old refresh token.
+ * the stored set. A failure that may have reached the token server
+ * does not retry the old refresh token. A failure that proves the
+ * request never left the machine is temporary and keeps it.
  */
 import { AuthError } from '../errors.js';
+import { classifyRefreshFetchFailure } from '../refresh-fetch.js';
 import { classifySiwcTokenHttp, ISSUED_CLIENT_RE, parseSiwcTokenResponse, SIWC_RESOURCE, SIWC_TOKEN_URL } from '../siwc-token.js';
 export class SiwcRefresher {
     refreshAheadMs = 5 * 60 * 1000;
@@ -43,8 +46,8 @@ export class SiwcRefresher {
                 signal,
             });
         }
-        catch {
-            throw new AuthError('AUTH_REFRESH_UNCERTAIN', 'siwc refresh request failed');
+        catch (err) {
+            throw classifyRefreshFetchFailure(err, 'siwc refresh request failed');
         }
         let parsed;
         try {

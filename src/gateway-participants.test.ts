@@ -11,6 +11,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CredentialStore } from './auth/credential-store.js';
 import type { WitanConfig } from './config/types.js';
 import { ResumeRefusedError, type Checkpoint } from './deliberation/checkpoint.js';
 import { deliberate } from './deliberation/protocol.js';
@@ -432,6 +433,39 @@ ${auth}
     expect(missing.stderr).not.toMatch(/gateway context/);
     expect(missing.stdout).not.toMatch(/local-unreachable/);
     expect(missing.stdout).not.toMatch(/upstream_error/);
+  });
+
+  it('prints the stored reauth reason next to the credential state', async () => {
+    const dir = tempDir();
+    const authDir = join(dir, 'auth-reauth');
+    const accessToken = 'doctor-access-secret';
+    const refreshToken = 'doctor-refresh-secret';
+    const store = new CredentialStore(authDir);
+    const { ref } = store.create('openai-siwc', {
+      kind: 'oauth',
+      accessToken,
+      refreshToken,
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+    await store.withExclusive(ref, async (tx) => {
+      tx.record.state = 'reauth-required';
+      tx.record.reauthReason = 'refresh_outcome_unknown';
+      await tx.commit();
+    });
+    const result = doctor(writeConfig(dir, yaml(`  local-auth:
+    mode: credential
+    scheme: bearer
+    credential_ref:
+      store: witan
+      id: ${ref.id}
+`)), authDir);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/FAIL gw \(gateway\/m\)/);
+    expect(result.stdout).toMatch(/credential state reauth-required \(refresh_outcome_unknown\)/);
+    expect(result.stdout).not.toContain(accessToken);
+    expect(result.stdout).not.toContain(refreshToken);
+    expect(result.stderr).not.toContain(accessToken);
+    expect(result.stderr).not.toContain(refreshToken);
   });
 
   it('labels a refused local gateway connection local-unreachable and does not crash', async () => {

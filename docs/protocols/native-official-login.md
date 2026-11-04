@@ -494,7 +494,9 @@ client id `app_EMoamEEZ73f0CkXaXp7hrann`，不调用
 - 访问 token 一小时（`expires_in: 3600`）。刷新 token 30 天。
   每次成功的 `grant_type=refresh_token` 换发一把新的 refresh token，
   重新计算 30 天（Token reference）。成功后把 access、过期、scopes
-  和 refresh 一起替换。刷新失败不把旧 refresh token 再送一次。
+  和 refresh 一起替换。请求若可能已经到达 token 服务器，刷新失败不把
+  旧 refresh token 再送一次。能证明请求没有到达 token 服务器的连接失败不换掉
+  refresh token，凭据保持 ready，退避后再用同一把 token 刷新。
 - 凭据放在 `~/.witan`（现有 `WITAN_AUTH_DIR`，默认
   `~/.witan/auth`）。Unix 上文件权限 `0600`，原子替换。不进 git，
   不进日志。这是 witan 自己的会话，不是 Codex CLI 的文件。

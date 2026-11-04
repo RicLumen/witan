@@ -32,6 +32,24 @@ describe('connection admission', () => {
     expect(checkConnectionAdmissible({ ...configured(), auth: { state: 'no-auth' } }, () => undefined)).toEqual({ admissible: true });
   });
 
+  it('prints a stored reauth reason next to a refused credential state', () => {
+    const meta = (state: CredentialState, reauthReason?: string) => () => ({
+      id: 'cred-1', providerProfile: 'x', state, credentialVersion: 'v1', revision: 1, hasRefreshToken: false, reauthReason,
+    });
+    expect(checkConnectionAdmissible(configured(), meta('reauth-required', 'refresh_outcome_unknown'))).toEqual({
+      admissible: false,
+      reason: 'credential state reauth-required (refresh_outcome_unknown)',
+    });
+    expect(checkConnectionAdmissible(configured(), meta('reauth-required', 'refresh_token_rejected'))).toEqual({
+      admissible: false,
+      reason: 'credential state reauth-required (refresh_token_rejected)',
+    });
+    expect(checkConnectionAdmissible(configured(), meta('signed-out'))).toEqual({
+      admissible: false,
+      reason: 'credential state signed-out',
+    });
+  });
+
   it('frozen binding blocks silent endpoint, profile, scheme and credential switches', () => {
     expect(checkFrozenBinding(frozen, configured())).toEqual({ ok: true });
     expect(checkFrozenBinding(frozen, { ...configured(), endpoint: 'http://127.0.0.1:9999' })).toMatchObject({ ok: false, reason: expect.stringContaining('endpoint') });
