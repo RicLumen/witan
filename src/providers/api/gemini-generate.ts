@@ -23,6 +23,7 @@ import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptHop, ReceiptUsage,
 } from '../types.js';
 import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
+import { upstreamErrorDetail } from './upstream-error-detail.js';
 
 export const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
 export const GEMINI_MODELS_URL = `${GEMINI_ORIGIN}/v1beta/models`;
@@ -614,8 +615,8 @@ export class GeminiGenerateProvider implements AIProvider {
       throw new GeminiCallError('UPSTREAM_AUTH_REJECTED', 'gemini-generate upstream auth rejected', { status: res.status });
     }
     if (res.status >= 400) {
-      await cancelBody(res);
-      const error = new GeminiCallError('UPSTREAM_ERROR', 'gemini-generate upstream error', { status: res.status });
+      const detail = await upstreamErrorDetail(res, signal);
+      const error = new GeminiCallError('UPSTREAM_ERROR', `gemini-generate upstream error: ${detail}`, { status: res.status });
       if (res.status === 400 && this.effectiveReasoningEffort !== undefined) {
         error.message +=
           ` [witan note: thinkingLevel "${this.effectiveReasoningEffort}" was sent with this request; ` +

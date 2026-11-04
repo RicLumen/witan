@@ -11,6 +11,7 @@ import { validateConfig, loadConfig } from '../../config/loader.js';
 import { getProfile } from '../../gateway/profiles.js';
 import { createProvider, resolveParticipants } from '../factory.js';
 import { TokenManager } from '../../auth/token-manager.js';
+import { CallTimeoutError } from '../deadline.js';
 import { IncompleteGenerationError } from './stop-reason.js';
 import {
   FORBIDDEN_BODY_KEYS, OPENAI_RESPONSES_URL, OpenAIResponsesProvider, ResponsesCallError,
@@ -402,7 +403,159 @@ describe('openai-responses stream', () => {
       .then(() => null, (e: unknown) => e);
     expect(upstream).toMatchObject({ code: 'UPSTREAM_ERROR', status: 500 });
     expect(JSON.stringify(upstream)).not.toContain('SECRET_BODY');
+    expect((upstream as Error).message).toBe('openai-responses upstream error: HTTP 500');
     expect((upstream as Error).message).not.toContain('upstream_error');
+    expect((upstream as Error).message).not.toContain('SECRET_BODY');
+  });
+
+  it('puts the HTTP status and OpenAI machine fields on a 429, and drops error.message', async () => {
+    const token = 'sk-test-secret-token-value';
+    const fetchFn = (async () => new Response(JSON.stringify({
+      error: {
+        message: `echo ${token} Bearer ya29.secret AIzaSyDummyKey`,
+        type: 'rate_limit_error',
+        code: 'rate_limit_exceeded',
+        param: 'model',
+      },
+    }), { status: 429, headers: { 'Retry-After': '17' } })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(ResponsesCallError);
+    const error = err as ResponsesCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(429);
+    expect(error.message).toBe(
+      'openai-responses upstream error: HTTP 429 (type=rate_limit_error, code=rate_limit_exceeded, param=model, retry_after=17)',
+    );
+    expect(error.message).toContain('HTTP 429');
+    expect(error.message).toContain('rate_limit_exceeded');
+    expect(error.message).toContain('rate_limit_error');
+    expect(error.message).not.toContain(token);
+    expect(error.message).not.toContain('sk-');
+    expect(error.message).not.toContain('AIza');
+    expect(error.message).not.toContain('Bearer');
+    expect(error.message).not.toContain('echo');
+    expect(JSON.stringify(error)).not.toContain(token);
+  });
+
+  it('reports only the HTTP status when the error body is not JSON', async () => {
+    const fetchFn = (async () => new Response('plain failure sk-secret-token', { status: 500 })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(ResponsesCallError);
+    const error = err as ResponsesCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(500);
+    expect(error.message).toBe('openai-responses upstream error: HTTP 500');
+    expect(error.message).not.toContain('plain');
+    expect(error.message).not.toContain('sk-');
+  });
+
+  it('reports only the HTTP status when the error body cannot be read', async () => {
+    const fetchFn = (async () => new Response(new ReadableStream({
+      pull(controller) { controller.error(new Error('read exploded sk-secret-token')); },
+    }), { status: 500 })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect((err as ResponsesCallError).code).toBe('UPSTREAM_ERROR');
+    expect((err as ResponsesCallError).status).toBe(500);
+    expect((err as Error).message).toBe('openai-responses upstream error: HTTP 500');
+    expect((err as Error).message).not.toContain('sk-');
+    expect((err as Error).message).not.toContain('exploded');
+  });
+
+  it('does not append a Retry-After value that looks like a token', async () => {
+    const fetchFn = (async () => new Response('nope', {
+      status: 429,
+      headers: { 'retry-after': 'sk-not-a-delay' },
+    })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect((err as Error).message).toBe('openai-responses upstream error: HTTP 429');
+    expect((err as Error).message).not.toContain('sk-');
+  });
+
+  it('keeps an HTTP-date Retry-After and reads at most 8 KiB of the error body', async () => {
+    let pulls = 0;
+    let cancelled = false;
+    const fetchFn = (async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new Uint8Array(1024).fill(0x78));
+        if (pulls > 64) controller.close();
+      },
+      cancel() { cancelled = true; },
+    }), { status: 429, headers: { 'retry-after': 'Wed, 21 Oct 2015 07:28:00 GMT' } })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect((err as ResponsesCallError).code).toBe('UPSTREAM_ERROR');
+    expect((err as Error).message).toBe(
+      'openai-responses upstream error: HTTP 429 (retry_after=Wed, 21 Oct 2015 07:28:00 GMT)',
+    );
+    expect(pulls).toBeLessThanOrEqual(9);
+    expect(pulls).toBeGreaterThan(0);
+    expect(cancelled).toBe(true);
+  });
+
+  it('drops a whitelisted field that itself contains a token', async () => {
+    const fetchFn = (async () => new Response(JSON.stringify({
+      error: {
+        type: 'sk-super-secret',
+        code: 'rate_limit_exceeded',
+        param: 'AIzaSyDummyKey',
+        status: 'Bearer-token',
+        message: 'ignored',
+      },
+    }), { status: 429 })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect((err as ResponsesCallError).code).toBe('UPSTREAM_ERROR');
+    expect((err as Error).message).toBe('openai-responses upstream error: HTTP 429 (code=rate_limit_exceeded)');
+    expect((err as Error).message).not.toContain('sk-');
+    expect((err as Error).message).not.toContain('AIza');
+    expect((err as Error).message).not.toContain('Bearer');
+  });
+
+  it('does not wait on an error body after the call deadline', async () => {
+    const fetchFn = (async () => new Response(new ReadableStream({
+      pull() { return new Promise(() => {}); },
+    }), { status: 429 })) as typeof fetch;
+    const stalled = new OpenAIResponsesProvider({
+      name: 'p',
+      model: 'gpt-requested',
+      credentialKind: 'api-key',
+      auth: injector({ tokens: ['sk-test'] }),
+      checkConnection: async () => ({ available: true }),
+      fetchFn,
+      timeoutMs: 50,
+    });
+    const err = await stalled.chatWithReceipt([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(CallTimeoutError);
+  });
+
+  it('keeps the reasoning-effort note on a 400', async () => {
+    const fetchFn = (async () => new Response(JSON.stringify({
+      error: { message: 'nope', type: 'invalid_request_error', code: 'invalid_value', param: 'reasoning.effort' },
+    }), { status: 400 })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key', 'xhigh')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(ResponsesCallError);
+    const error = err as ResponsesCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(400);
+    expect(error.message).toBe(
+      'openai-responses upstream error: HTTP 400 (type=invalid_request_error, code=invalid_value, param=reasoning.effort)' +
+      ' [witan note: reasoning.effort "xhigh" was sent with this request; ' +
+      'a strict endpoint may have rejected it. The request was not retried without it.]',
+    );
+    expect(error.message).not.toContain('nope');
   });
 
   it('labels a refused connection local-unreachable', async () => {

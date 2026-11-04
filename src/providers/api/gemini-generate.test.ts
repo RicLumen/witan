@@ -525,7 +525,64 @@ describe('gemini-generate stream', () => {
       .chatWithReceipt([{ role: 'user', content: 'q' }])
       .then(() => null, (e: unknown) => e);
     expect(upstream).toMatchObject({ code: 'UPSTREAM_ERROR', status: 500 });
+    expect((upstream as Error).message).toBe('gemini-generate upstream error: HTTP 500');
     expect(JSON.stringify(upstream)).not.toContain('SECRET_BODY');
+    expect((upstream as Error).message).not.toContain('SECRET_BODY');
+  });
+
+  it('puts HTTP 429, Gemini code, and status on the error, and drops error.message', async () => {
+    const token = 'sk-test-secret-token-value';
+    const fetchFn = (async () => new Response(JSON.stringify({
+      error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: `echo ${token}` },
+    }), { status: 429 })) as typeof fetch;
+    const err = await provider(fetchFn)
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(GeminiCallError);
+    const error = err as GeminiCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(429);
+    expect(error.message).toBe('gemini-generate upstream error: HTTP 429 (code=429, status=RESOURCE_EXHAUSTED)');
+    expect(error.message).toContain('HTTP 429');
+    expect(error.message).toContain('RESOURCE_EXHAUSTED');
+    expect(error.message).toContain('code=429');
+    expect(error.message).not.toContain(token);
+    expect(error.message).not.toContain('sk-');
+    expect(error.message).not.toContain('echo');
+    expect(JSON.stringify(error)).not.toContain(token);
+  });
+
+  it('reports only the HTTP status when the Gemini error body is not JSON', async () => {
+    const fetchFn = (async () => new Response('plain failure sk-secret-token', { status: 500 })) as typeof fetch;
+    const err = await provider(fetchFn)
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(GeminiCallError);
+    const error = err as GeminiCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(500);
+    expect(error.message).toBe('gemini-generate upstream error: HTTP 500');
+    expect(error.message).not.toContain('plain');
+    expect(error.message).not.toContain('sk-');
+  });
+
+  it('keeps the thinkingLevel note on a 400', async () => {
+    const fetchFn = (async () => new Response(JSON.stringify({
+      error: { code: 400, status: 'INVALID_ARGUMENT', message: 'bad level' },
+    }), { status: 400 })) as typeof fetch;
+    const err = await provider(fetchFn, 'api-key', 'high')
+      .chatWithReceipt([{ role: 'user', content: 'q' }])
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(GeminiCallError);
+    const error = err as GeminiCallError;
+    expect(error.code).toBe('UPSTREAM_ERROR');
+    expect(error.status).toBe(400);
+    expect(error.message).toBe(
+      'gemini-generate upstream error: HTTP 400 (code=400, status=INVALID_ARGUMENT)' +
+      ' [witan note: thinkingLevel "high" was sent with this request; ' +
+      'a strict endpoint may have rejected it. The request was not retried without it.]',
+    );
+    expect(error.message).not.toContain('bad level');
   });
 
   it('labels a refused connection local-unreachable', async () => {
