@@ -7,6 +7,7 @@ import { AuditLedger } from './audit.js';
 import { CallBudget, TokenBudget, estimateTokens, meteredCall, type CallClass, type MeteringCtx } from './metering.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReply, ProviderStatus } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
+import { ResponsesCallError } from '../providers/api/openai-responses.js';
 import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 
 const ctx = (): MeteringCtx => ({
@@ -147,7 +148,7 @@ describe('meteredCall receipt recording', () => {
     expect(u.settled).toBe(estimateTokens('hello') + estimateTokens('mock reply'));
   });
 
-  it('settles reported usage from a truncated completion and still returns null', async () => {
+  it.each(['token_limit', 'FAILED', 'INCOMPLETE', 'NO_OUTPUT'] as const)('settles reported usage from a truncated completion and still returns null (%s)', async (code) => {
     const c = ctx();
     const partial = 'TRUNCATED_PARTIAL_ANSWER';
     const provider: AIProvider = {
@@ -158,12 +159,15 @@ describe('meteredCall receipt recording', () => {
         throw new Error('chat should not be called');
       },
       async chatWithReceipt(): Promise<ProviderReply> {
-        throw new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', {
+        const receipt = {
           requestedModel: 'm',
           reportedModel: 'served',
           usage: { input: 11, output: 90, basis: 'reported' },
           source: 'direct',
-        });
+        } as const;
+        throw code === 'token_limit'
+          ? new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', receipt)
+          : new ResponsesCallError(code, 'response failed', { receipt });
       },
       async checkAvailability(): Promise<ProviderStatus> {
         return { available: true, detail: 'mock' };

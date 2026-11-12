@@ -18,7 +18,7 @@ import {
   upstreamReportedFrom,
   type AIProvider, type ChatMessage, type ProviderCallOptions, type ProviderReceipt, type ProviderReply, type ProviderStatus,
 } from '../types.js';
-import { assertCompleteGeneration } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError } from './stop-reason.js';
 
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
@@ -177,7 +177,7 @@ export class GatewayApiProvider implements AIProvider {
       };
       assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
       const text = choice?.message?.content ?? '';
-      if (!text.trim()) throw new Error('Empty response from gateway endpoint');
+      if (!text.trim()) throw new GenerationCallError('NO_OUTPUT', 'Empty response from gateway endpoint', receipt);
       return { text, receipt };
     } catch (err) {
       // The caller's abort is the caller's error. Our deadline is a

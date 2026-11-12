@@ -83,3 +83,9 @@ export function assertCompleteGeneration(
   if (TOKEN_LIMIT.has(key)) throw new IncompleteGenerationError(transport, 'token_limit', stopReason, receipt);
   if (CONTENT_FILTER.has(key)) throw new IncompleteGenerationError(transport, 'content_filter', stopReason, receipt);
 }
+
+/** Extract only known generation receipts; never copy partial answer text. */
+export function generationFailureReceipt(error: unknown): ProviderReceipt | undefined {
+  if (error instanceof GenerationCallError || error instanceof IncompleteGenerationError) return error.receipt;
+  return undefined;
+}
