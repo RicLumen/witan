@@ -42,3 +42,5 @@ export declare class IncompleteGenerationError extends Error {
 }
 /** Throws when the reported stop means the answer is not complete. */
 export declare function assertCompleteGeneration(transport: string, stopReason: string | null | undefined, receipt?: ProviderReceipt): void;
+/** Extract only known generation receipts; never copy partial answer text. */
+export declare function generationFailureReceipt(error: unknown): ProviderReceipt | undefined;

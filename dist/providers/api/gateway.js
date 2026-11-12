@@ -2,7 +2,7 @@ import { probeEndpoint } from '../reachability.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { upstreamReportedFrom, } from '../types.js';
-import { assertCompleteGeneration } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError } from './stop-reason.js';
 /**
  * Structured upstream failure (round-2 fix): unlike a plain Error, it
  * carries the upstream status, the structured code, and the actual
@@ -132,7 +132,7 @@ export class GatewayApiProvider {
             assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
             const text = choice?.message?.content ?? '';
             if (!text.trim())
-                throw new Error('Empty response from gateway endpoint');
+                throw new GenerationCallError('NO_OUTPUT', 'Empty response from gateway endpoint', receipt);
             return { text, receipt };
         }
         catch (err) {
