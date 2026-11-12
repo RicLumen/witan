@@ -1,6 +1,7 @@
 // Retry with exponential backoff. Only transient errors are retried.
 // Quota (429) uses longer backoff — free tiers are thin.
 import { currentSignal, delay, throwIfAborted } from './cancellation.js';
+import { classifyTransportFailure, errorCauseCodes } from '../providers/reachability.js';
 import { SecurityFailure } from '../admission/security.js';
 import { ResumeRefusedError } from '../deliberation/checkpoint.js';
 
@@ -30,9 +31,14 @@ export function isTransientError(error: unknown): boolean {
   if (err.name === 'AbortError' || err.name === 'QuotaExceededError') return false;
   if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.upstreamCode ?? err.code ?? '') ||
       /insufficient_quota|quota_exhausted|billing_hard_limit_reached|daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? '')) return false;
-  if (['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED'].includes(err.code ?? '')) return true;
+  const transport = classifyTransportFailure(error);
+  if (err.code === 'LOCAL_UNREACHABLE' || transport === 'connect' || transport === 'aborted') return false;
+  if (transport === 'interrupted' || errorCauseCodes(error).includes('ETIMEDOUT')) return true;
+  // Fetch may omit its underlying cause; do not retry arbitrary programming TypeErrors.
+  if (error instanceof TypeError && error.message === 'fetch failed') return true;
   if (isQuotaError(error)) return true;
-  if ([502, 503].includes(err.status ?? err.statusCode ?? 0)) return true;
+  const status = err.status ?? err.statusCode ?? 0;
+  if (status >= 500 && status <= 599) return true;
   const msg = err.message?.toLowerCase() ?? '';
   return msg.includes('timeout') || msg.includes('503') || msg.includes('502');
 }

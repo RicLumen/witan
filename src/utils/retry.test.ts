@@ -75,3 +75,18 @@ describe('structured upstream retry metadata', () => {
     expect(isQuotaError(null)).toBe(false);
   });
 });
+
+describe('transport retry policy', () => {
+  it.each(['ECONNRESET', 'UND_ERR_SOCKET', 'EPIPE', 'EPROTO', 'ETIMEDOUT'])('reads nested %s behind wrapper codes', (code) => {
+    const error = new ResponsesCallError('UPSTREAM_ERROR', 'transport failed', {
+      cause: new Error('wrapper', { cause: { code } }),
+    });
+    expect(isTransientError(error)).toBe(true);
+  });
+  it('does not retry connection failures, wrapped aborts or programming TypeErrors', () => {
+    expect(isTransientError(new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }))).toBe(false);
+    expect(isTransientError(new TypeError('fetch failed', { cause: { code: 'ABORT_ERR' } }))).toBe(false);
+    expect(isTransientError(new TypeError('invalid input'))).toBe(false);
+    expect(isTransientError(new TypeError('fetch failed'))).toBe(true);
+  });
+});

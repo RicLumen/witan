@@ -18,6 +18,7 @@ import type { AuthInjector } from '../../gateway/forwarder.js';
 import type { AuthLease } from '../../auth/token-manager.js';
 import { AuthError } from '../../auth/errors.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { classifyTransportFailure } from '../reachability.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptHop, ReceiptUsage,
@@ -35,13 +36,6 @@ export const FORBIDDEN_BODY_KEYS = [
   'maxOutputTokens', 'max_output_tokens', 'includeThoughts', 'candidateCount',
 ] as const;
 
-const LOCAL_CODES = new Set([
-  'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL',
-  'ETIMEDOUT', 'EPIPE', 'ENETDOWN', 'EHOSTDOWN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
-  'UND_ERR_HEADERS_TIMEOUT', 'EPROTO', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-  'DEPTH_ZERO_SELF_SIGNED_CERT', 'ERR_TLS_CERT_ALTNAME_INVALID',
-]);
-
 export class GeminiCallError extends GenerationCallError {
   readonly status?: number;
   readonly retryHeaders?: UpstreamFailure['retryHeaders'];
@@ -50,9 +44,10 @@ export class GeminiCallError extends GenerationCallError {
   constructor(
     code: string,
     message: string,
-    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { receipt?: ProviderReceipt } = {},
+    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { receipt?: ProviderReceipt; cause?: unknown } = {},
   ) {
     super(code, message, extra.receipt);
+    if ('cause' in extra) Object.defineProperty(this, 'cause', { value: extra.cause, configurable: true });
     this.name = 'GeminiCallError';
     this.status = extra.status;
     this.retryHeaders = extra.retryHeaders;
@@ -114,22 +109,6 @@ export function geminiRequestBody(
   if (effort !== undefined) body.generationConfig = { thinkingConfig: { thinkingLevel: effort } };
   if (continuationToken !== undefined) body.continuationToken = continuationToken;
   return body;
-}
-
-function causeCode(err: unknown): string | undefined {
-  let current: unknown = err;
-  for (let i = 0; i < 5 && current && typeof current === 'object'; i++) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string') return code;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
-
-export function isLocalFailure(err: unknown): boolean {
-  const code = causeCode(err);
-  if (code && LOCAL_CODES.has(code)) return true;
-  return err instanceof TypeError && code !== 'ABORT_ERR' && code !== 'ERR_ABORTED';
 }
 
 function numberField(value: unknown): number | undefined {
@@ -331,7 +310,7 @@ async function readHop(stream: ReadableStream<Uint8Array>, signal: AbortSignal, 
         next = await reader.read();
       } catch (err) {
         throwIfAborted(signal);
-        if (isLocalFailure(err) || err instanceof TypeError) throw new StreamDropped(seenToken ?? token, confirmed);
+        if (['connect', 'interrupted'].includes(classifyTransportFailure(err)) || err instanceof TypeError) throw new StreamDropped(seenToken ?? token, confirmed);
         throw err;
       }
       if (next.done) break;
@@ -420,7 +399,6 @@ export class GeminiGenerateProvider implements AIProvider {
   private readonly checkConnection: () => Promise<ProviderStatus>;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
-  private attempts = 0;
 
   constructor(opts: GeminiGenerateProviderOptions) {
     this.name = opts.name;
@@ -444,14 +422,14 @@ export class GeminiGenerateProvider implements AIProvider {
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new CallTimeoutError(this.timeoutMs)), this.timeoutMs);
     const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
-    this.attempts = 0;
+    let attempts = 0;
     let token: string | undefined;
     let resumed = false;
     const committed: string[] = [];
     const hops: ReceiptUsage[] = [];
     let reportedModel: string | null = null;
     let responseId: string | undefined;
-    const receiptNow = (): ProviderReceipt => receiptFrom(this.model, hops, reportedModel, responseId, this.attempts);
+    const receiptNow = (): ProviderReceipt => receiptFrom(this.model, hops, reportedModel, responseId, attempts);
     try {
       for (;;) {
         if (hops.length >= MAX_CONTINUATION_HOPS) {
@@ -460,11 +438,11 @@ export class GeminiGenerateProvider implements AIProvider {
         const body = geminiRequestBody(messages, systemPrompt, this.effectiveReasoningEffort, token);
         let res: Response;
         try {
-          res = await this.post(JSON.stringify(body), signal);
+          res = await this.post(JSON.stringify(body), signal, () => { attempts += 1; });
         } catch (err) {
           if (err instanceof GeminiCallError || err instanceof IncompleteGenerationError) throw err;
-          if (isLocalFailure(err)) {
-            throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { receipt: hops.length ? receiptNow() : undefined });
+          if (classifyTransportFailure(err) === 'connect') {
+            throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { cause: err, receipt: hops.length ? receiptNow() : undefined });
           }
           throw err;
         }
@@ -530,8 +508,11 @@ export class GeminiGenerateProvider implements AIProvider {
       if (authRejected(err)) {
         throw new GeminiCallError('UPSTREAM_AUTH_REJECTED', 'gemini-generate upstream auth rejected', { status: 401, receipt: hops.length ? receiptNow() : undefined });
       }
-      if (isLocalFailure(err)) {
-        throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { receipt: hops.length ? receiptNow() : undefined });
+      if (classifyTransportFailure(err) === 'interrupted') {
+        throw new GeminiCallError('UPSTREAM_ERROR', 'gemini-generate upstream transport interrupted', { cause: err, receipt: hops.length ? receiptNow() : undefined });
+      }
+      if (classifyTransportFailure(err) === 'connect') {
+        throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { cause: err, receipt: hops.length ? receiptNow() : undefined });
       }
       throw err;
     } finally {
@@ -561,7 +542,7 @@ export class GeminiGenerateProvider implements AIProvider {
       return { available: true, detail: 'endpoint reachable, model list ok (generation quota not verified)' };
     } catch (err) {
       throwIfAborted(signal);
-      if (isLocalFailure(err)) {
+      if (classifyTransportFailure(err) === 'connect') {
         return { available: false, reason: 'local-unreachable', detail: 'local-unreachable: local service unreachable' };
       }
       return { available: false, reason: 'error', detail: 'models list failed' };
@@ -593,10 +574,10 @@ export class GeminiGenerateProvider implements AIProvider {
     return { url: url.toString(), headers };
   }
 
-  private async post(body: string, signal: AbortSignal): Promise<Response> {
+  private async post(body: string, signal: AbortSignal, onSend: () => void): Promise<Response> {
     const send = async (lease: AuthLease): Promise<Response> => {
       const { url, headers } = this.authorized(geminiStreamUrl(this.model), lease, false);
-      this.attempts += 1;
+      onSend();
       return this.fetchFn(url, { method: 'POST', headers, body, redirect: 'error', signal });
     };
     const first = await this.auth.acquire(signal);

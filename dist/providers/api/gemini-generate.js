@@ -1,5 +1,6 @@
 import { AuthError } from '../../auth/errors.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { classifyTransportFailure } from '../reachability.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
 import { readUpstreamFailure } from './upstream-error-detail.js';
@@ -11,18 +12,14 @@ export const FORBIDDEN_BODY_KEYS = [
     'tools', 'toolConfig', 'tool_config', 'temperature', 'topP', 'top_p', 'topK', 'top_k',
     'maxOutputTokens', 'max_output_tokens', 'includeThoughts', 'candidateCount',
 ];
-const LOCAL_CODES = new Set([
-    'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL',
-    'ETIMEDOUT', 'EPIPE', 'ENETDOWN', 'EHOSTDOWN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
-    'UND_ERR_HEADERS_TIMEOUT', 'EPROTO', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-    'DEPTH_ZERO_SELF_SIGNED_CERT', 'ERR_TLS_CERT_ALTNAME_INVALID',
-]);
 export class GeminiCallError extends GenerationCallError {
     status;
     retryHeaders;
     upstreamCode;
     constructor(code, message, extra = {}) {
         super(code, message, extra.receipt);
+        if ('cause' in extra)
+            Object.defineProperty(this, 'cause', { value: extra.cause, configurable: true });
         this.name = 'GeminiCallError';
         this.status = extra.status;
         this.retryHeaders = extra.retryHeaders;
@@ -70,22 +67,6 @@ export function geminiRequestBody(messages, systemPrompt, effort, continuationTo
     if (continuationToken !== undefined)
         body.continuationToken = continuationToken;
     return body;
-}
-function causeCode(err) {
-    let current = err;
-    for (let i = 0; i < 5 && current && typeof current === 'object'; i++) {
-        const code = current.code;
-        if (typeof code === 'string')
-            return code;
-        current = current.cause;
-    }
-    return undefined;
-}
-export function isLocalFailure(err) {
-    const code = causeCode(err);
-    if (code && LOCAL_CODES.has(code))
-        return true;
-    return err instanceof TypeError && code !== 'ABORT_ERR' && code !== 'ERR_ABORTED';
 }
 function numberField(value) {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
@@ -282,7 +263,7 @@ async function readHop(stream, signal, token) {
             }
             catch (err) {
                 throwIfAborted(signal);
-                if (isLocalFailure(err) || err instanceof TypeError)
+                if (['connect', 'interrupted'].includes(classifyTransportFailure(err)) || err instanceof TypeError)
                     throw new StreamDropped(seenToken ?? token, confirmed);
                 throw err;
             }
@@ -374,7 +355,6 @@ export class GeminiGenerateProvider {
     checkConnection;
     timeoutMs;
     fetchFn;
-    attempts = 0;
     constructor(opts) {
         this.name = opts.name;
         this.model = opts.model;
@@ -395,14 +375,14 @@ export class GeminiGenerateProvider {
         const deadline = new AbortController();
         const timer = setTimeout(() => deadline.abort(new CallTimeoutError(this.timeoutMs)), this.timeoutMs);
         const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
-        this.attempts = 0;
+        let attempts = 0;
         let token;
         let resumed = false;
         const committed = [];
         const hops = [];
         let reportedModel = null;
         let responseId;
-        const receiptNow = () => receiptFrom(this.model, hops, reportedModel, responseId, this.attempts);
+        const receiptNow = () => receiptFrom(this.model, hops, reportedModel, responseId, attempts);
         try {
             for (;;) {
                 if (hops.length >= MAX_CONTINUATION_HOPS) {
@@ -411,13 +391,13 @@ export class GeminiGenerateProvider {
                 const body = geminiRequestBody(messages, systemPrompt, this.effectiveReasoningEffort, token);
                 let res;
                 try {
-                    res = await this.post(JSON.stringify(body), signal);
+                    res = await this.post(JSON.stringify(body), signal, () => { attempts += 1; });
                 }
                 catch (err) {
                     if (err instanceof GeminiCallError || err instanceof IncompleteGenerationError)
                         throw err;
-                    if (isLocalFailure(err)) {
-                        throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { receipt: hops.length ? receiptNow() : undefined });
+                    if (classifyTransportFailure(err) === 'connect') {
+                        throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { cause: err, receipt: hops.length ? receiptNow() : undefined });
                     }
                     throw err;
                 }
@@ -493,8 +473,11 @@ export class GeminiGenerateProvider {
             if (authRejected(err)) {
                 throw new GeminiCallError('UPSTREAM_AUTH_REJECTED', 'gemini-generate upstream auth rejected', { status: 401, receipt: hops.length ? receiptNow() : undefined });
             }
-            if (isLocalFailure(err)) {
-                throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { receipt: hops.length ? receiptNow() : undefined });
+            if (classifyTransportFailure(err) === 'interrupted') {
+                throw new GeminiCallError('UPSTREAM_ERROR', 'gemini-generate upstream transport interrupted', { cause: err, receipt: hops.length ? receiptNow() : undefined });
+            }
+            if (classifyTransportFailure(err) === 'connect') {
+                throw new GeminiCallError('LOCAL_UNREACHABLE', 'gemini-generate local-unreachable', { cause: err, receipt: hops.length ? receiptNow() : undefined });
             }
             throw err;
         }
@@ -527,7 +510,7 @@ export class GeminiGenerateProvider {
         }
         catch (err) {
             throwIfAborted(signal);
-            if (isLocalFailure(err)) {
+            if (classifyTransportFailure(err) === 'connect') {
                 return { available: false, reason: 'local-unreachable', detail: 'local-unreachable: local service unreachable' };
             }
             return { available: false, reason: 'error', detail: 'models list failed' };
@@ -562,10 +545,10 @@ export class GeminiGenerateProvider {
             url.searchParams.set('alt', 'sse');
         return { url: url.toString(), headers };
     }
-    async post(body, signal) {
+    async post(body, signal, onSend) {
         const send = async (lease) => {
             const { url, headers } = this.authorized(geminiStreamUrl(this.model), lease, false);
-            this.attempts += 1;
+            onSend();
             return this.fetchFn(url, { method: 'POST', headers, body, redirect: 'error', signal });
         };
         const first = await this.auth.acquire(signal);

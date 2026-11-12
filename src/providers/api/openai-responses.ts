@@ -13,6 +13,7 @@ import type { AuthLease } from '../../auth/token-manager.js';
 import { AuthError } from '../../auth/errors.js';
 import { SIWC_DIRECT_SCOPE } from '../../auth/siwc-token.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
+import { classifyTransportFailure } from '../reachability.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptUsage,
@@ -48,9 +49,10 @@ export class ResponsesCallError extends GenerationCallError {
   constructor(
     code: ResponsesFailureCode,
     message: string,
-    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { attempts?: number; receipt?: ProviderReceipt } = {},
+    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { attempts?: number; receipt?: ProviderReceipt; cause?: unknown } = {},
   ) {
     super(code, message, extra.receipt);
+    if ('cause' in extra) Object.defineProperty(this, 'cause', { value: extra.cause, configurable: true });
     this.name = 'ResponsesCallError';
     this.code = code;
     this.status = extra.status;
@@ -69,29 +71,6 @@ export interface OpenAIResponsesProviderOptions {
   checkConnection: () => Promise<ProviderStatus>;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
-}
-
-const LOCAL_CODES = new Set([
-  'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL',
-  'ETIMEDOUT', 'EPIPE', 'ENETDOWN', 'EHOSTDOWN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
-  'UND_ERR_HEADERS_TIMEOUT', 'EPROTO', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-  'DEPTH_ZERO_SELF_SIGNED_CERT', 'ERR_TLS_CERT_ALTNAME_INVALID',
-]);
-
-function causeCode(err: unknown): string | undefined {
-  let current: unknown = err;
-  for (let i = 0; i < 5 && current && typeof current === 'object'; i++) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === 'string') return code;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
-
-export function isLocalFailure(err: unknown): boolean {
-  const code = causeCode(err);
-  if (code && LOCAL_CODES.has(code)) return true;
-  return err instanceof TypeError && code !== 'ABORT_ERR' && code !== 'ERR_ABORTED';
 }
 
 function bearerToken(headers: Record<string, string>): string {
@@ -361,7 +340,10 @@ export class OpenAIResponsesProvider implements AIProvider {
       if (err instanceof AuthError && err.code === 'UPSTREAM_AUTH_REJECTED') {
         throw new ResponsesCallError('UPSTREAM_AUTH_REJECTED', 'openai-responses upstream auth rejected', { status: 401, attempts: 1 });
       }
-      if (isLocalFailure(err)) throw new ResponsesCallError('LOCAL_UNREACHABLE', 'openai-responses local-unreachable');
+      if (classifyTransportFailure(err) === 'connect') throw new ResponsesCallError('LOCAL_UNREACHABLE', 'openai-responses local-unreachable', { cause: err });
+      if (classifyTransportFailure(err) === 'interrupted') {
+        throw new ResponsesCallError('UPSTREAM_ERROR', 'openai-responses upstream transport interrupted', { cause: err });
+      }
       throw err;
     } finally {
       clearTimeout(timer);
@@ -392,7 +374,7 @@ export class OpenAIResponsesProvider implements AIProvider {
       return { available: true, detail: 'endpoint reachable, model list ok (generation quota not verified)' };
     } catch (err) {
       throwIfAborted(signal);
-      if (isLocalFailure(err)) {
+      if (classifyTransportFailure(err) === 'connect') {
         return { available: false, reason: 'local-unreachable', detail: 'local-unreachable: local service unreachable' };
       }
       return { available: false, reason: 'error', detail: 'models list failed' };
