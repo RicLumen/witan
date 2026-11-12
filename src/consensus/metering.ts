@@ -32,7 +32,7 @@
 import type { AIProvider, ChatMessage, ProviderReceipt } from '../providers/types.js';
 import { callWithReceipt } from '../providers/types.js';
 import { GatewayUpstreamError } from '../providers/api/gateway.js';
-import { GenerationCallError, IncompleteGenerationError } from '../providers/api/stop-reason.js';
+import { generationFailureReceipt } from '../providers/api/stop-reason.js';
 import type { QuotaConfig } from '../deliberation/scheduler.js';
 import { QuotaScheduler, QuotaExceededError } from '../deliberation/scheduler.js';
 import { SecurityFailure } from '../admission/security.js';
@@ -494,7 +494,8 @@ export async function meteredCall(
       // already reported usage. Settle that. Other failures before a
       // receipt stay unknown. A gateway upstream failure still carries
       // its send count.
-      if ((err instanceof IncompleteGenerationError || err instanceof GenerationCallError) && err.receipt) applyReceipt(err.receipt);
+      const receipt = generationFailureReceipt(err);
+      if (receipt) applyReceipt(receipt);
       if (err instanceof GatewayUpstreamError) usage.upstreamAttempts = err.attempts;
       usage.usageSource ??= 'unknown';
       usage.gatewayVisibility ??= 'unknown';

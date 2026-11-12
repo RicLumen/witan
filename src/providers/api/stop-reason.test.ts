@@ -8,7 +8,7 @@ import type { GatewayClient } from '../../gateway/client.js';
 import { GatewayApiProvider } from './gateway.js';
 import { GeminiApiProvider } from './gemini.js';
 import { OpenAICompatibleProvider } from './openai-compatible.js';
-import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError, generationFailureReceipt, IncompleteGenerationError } from './stop-reason.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -70,6 +70,15 @@ describe('openai-compatible', () => {
     choices: [{ index: 0, message: { role: 'assistant', content }, ...(finish === undefined ? {} : { finish_reason: finish }) }],
   });
 
+  it('keeps reported usage on an empty answer', async () => {
+    stub({ ...choice('stop', '  '), usage: { prompt_tokens: 4, completion_tokens: 8 } });
+    const p = provider();
+    const err = await p.chatWithReceipt([{ role: 'user', content: 'q' }]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GenerationCallError);
+    expect(err).toMatchObject({ code: 'NO_OUTPUT', message: 'Empty response from OpenAI-compatible endpoint' });
+    expect(generationFailureReceipt(err)?.usage).toMatchObject({ input: 4, output: 8, basis: 'reported' });
+  });
+
   it('rejects a length stop, keeps reported usage, and does not return the partial text', async () => {
     stub({ ...choice('length', PARTIAL), usage: { prompt_tokens: 4, completion_tokens: 80 } });
     const err = await provider().chat([{ role: 'user', content: 'q' }]).then(() => null, (e: unknown) => e);
@@ -115,6 +124,15 @@ describe('gemini-api', () => {
       content: { role: 'model', parts: [{ text }] },
       ...(finishReason === undefined ? {} : { finishReason }),
     }],
+  });
+
+  it('keeps reported usage on an empty answer', async () => {
+    stub({ ...candidate('STOP', '  '), usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 8 } });
+    const p = provider();
+    const err = await p.chatWithReceipt([{ role: 'user', content: 'q' }]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GenerationCallError);
+    expect(err).toMatchObject({ code: 'NO_OUTPUT', message: 'Gemini returned empty response' });
+    expect(generationFailureReceipt(err)?.usage).toMatchObject({ input: 4, output: 8, basis: 'reported' });
   });
 
   it('rejects MAX_TOKENS instead of returning the SDK text', async () => {
@@ -183,6 +201,14 @@ describe('gateway', () => {
     choices: [{ message: { role: 'assistant', content }, ...(finish === undefined ? {} : { finish_reason: finish }) }],
   });
 
+  it('keeps reported usage on an empty answer', async () => {
+    const p = provider({ ...choice('stop', '  '), usage: { prompt_tokens: 4, completion_tokens: 8 } });
+    const err = await p.chatWithReceipt([{ role: 'user', content: 'q' }]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GenerationCallError);
+    expect(err).toMatchObject({ code: 'NO_OUTPUT', message: 'Empty response from gateway endpoint' });
+    expect(generationFailureReceipt(err)?.usage).toMatchObject({ input: 4, output: 8, basis: 'reported' });
+  });
+
   it('rejects length and content_filter', async () => {
     const length = await provider({
       ...choice('length', PARTIAL),
@@ -201,4 +227,10 @@ describe('gateway', () => {
     await expect(provider(choice('stop', 'hello')).chat([{ role: 'user', content: 'q' }])).resolves.toBe('hello');
     await expect(provider(choice(undefined, 'hello')).chat([{ role: 'user', content: 'q' }])).resolves.toBe('hello');
   });
+});
+
+it('does not extract receipts from unrelated errors', () => {
+  expect(generationFailureReceipt(null)).toBeUndefined();
+  expect(generationFailureReceipt({ receipt: { usage: {} } })).toBeUndefined();
+  expect(generationFailureReceipt(new GenerationCallError('FAILED', 'failed'))).toBeUndefined();
 });

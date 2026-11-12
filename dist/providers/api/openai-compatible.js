@@ -14,7 +14,7 @@ import { upstreamReportedFrom } from '../types.js';
 import { withRetry } from '../../utils/retry.js';
 import { currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
-import { assertCompleteGeneration } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError } from './stop-reason.js';
 export class OpenAICompatibleProvider {
     name;
     transport = 'openai-compatible';
@@ -125,7 +125,7 @@ export class OpenAICompatibleProvider {
         assertCompleteGeneration(this.transport, choice?.finish_reason, receipt);
         const text = choice?.message?.content ?? '';
         if (!text.trim())
-            throw new Error('Empty response from OpenAI-compatible endpoint');
+            throw new GenerationCallError('NO_OUTPUT', 'Empty response from OpenAI-compatible endpoint', receipt);
         return { text, receipt };
     }
     async checkAvailability(options) {

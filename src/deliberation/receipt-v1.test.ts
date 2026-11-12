@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { deliberate, type DeliberationOptions } from './protocol.js';
 import { collectV1Receipts, formatReceipt } from './output.js';
 import { MockProvider } from '../providers/mock.js';
+import { ResponsesCallError } from '../providers/api/openai-responses.js';
 import { IncompleteGenerationError } from '../providers/api/stop-reason.js';
 import type { AIProvider, ProviderReply, ProviderStatus } from '../providers/types.js';
 import type { WitanConfig } from '../config/types.js';
@@ -148,7 +149,7 @@ describe('v1 receipt capture', () => {
     expect(entries.some((e) => e.stage === 'decide')).toBe(true);
   });
 
-  it('keeps a truncated attempt receipt and leaves the partial text out of the result', async () => {
+  it.each(['token_limit', 'FAILED', 'INCOMPLETE', 'NO_OUTPUT'] as const)('keeps a truncated attempt receipt and leaves the partial text out of the result (%s)', async (code) => {
     const partial = 'TRUNCATED_PARTIAL_ANSWER';
     const config = testConfig();
     config.roles = { deliberators: ['alice'], decider: 'alice', summarizer: 'alice', verifier: 'alice' };
@@ -162,12 +163,15 @@ describe('v1 receipt capture', () => {
         toolPolicy: 'disabled' as const,
         async chat() { return ''; },
         async chatWithReceipt(): Promise<ProviderReply> {
-          throw new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', {
+          const receipt = {
             requestedModel: 'alice-req',
             reportedModel: 'served-alice',
             usage: { input: 4, output: 80, basis: 'reported' },
             source: 'direct',
-          });
+          } as const;
+          throw code === 'token_limit'
+            ? new IncompleteGenerationError('openai-compatible', 'token_limit', 'length', receipt)
+            : new ResponsesCallError(code, 'response failed', { receipt });
         },
         async checkAvailability(): Promise<ProviderStatus> {
           return { available: true, detail: 'mock' };

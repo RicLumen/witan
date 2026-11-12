@@ -17,6 +17,7 @@
 import type { AuthInjector } from '../../gateway/forwarder.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptUsage } from '../types.js';
 import { GenerationCallError } from './stop-reason.js';
+import { type UpstreamFailure } from './upstream-error-detail.js';
 export declare const GEMINI_ORIGIN = "https://generativelanguage.googleapis.com";
 export declare const GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 /** Loop guard. Not a token budget and not a raised maxOutputTokens. */
@@ -24,8 +25,9 @@ export declare const MAX_CONTINUATION_HOPS = 32;
 export declare const FORBIDDEN_BODY_KEYS: readonly ["tools", "toolConfig", "tool_config", "temperature", "topP", "top_p", "topK", "top_k", "maxOutputTokens", "max_output_tokens", "includeThoughts", "candidateCount"];
 export declare class GeminiCallError extends GenerationCallError {
     readonly status?: number;
-    constructor(code: string, message: string, extra?: {
-        status?: number;
+    readonly retryHeaders?: UpstreamFailure['retryHeaders'];
+    readonly upstreamCode?: string;
+    constructor(code: string, message: string, extra?: Partial<Omit<UpstreamFailure, 'detail'>> & {
         receipt?: ProviderReceipt;
     });
 }

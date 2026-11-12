@@ -13,7 +13,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
-import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
 export class GeminiApiProvider {
     name;
     transport = 'gemini-api';
@@ -119,7 +119,7 @@ export class GeminiApiProvider {
         }
         const text = response.text();
         if (!text.trim())
-            throw new Error('Gemini returned empty response');
+            throw new GenerationCallError('NO_OUTPUT', 'Gemini returned empty response', receipt);
         return { text, receipt };
     }
     async checkAvailability(options) {

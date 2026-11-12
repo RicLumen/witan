@@ -1,7 +1,7 @@
 /**
  * Detail for a fetch transport's HTTP failure.
  *
- * The thrown class and its code stay whatever the caller set. This only
+ * The thrown class and its code stay whatever the caller set. This provides structured metadata and
  * builds the message suffix: the HTTP status, then machine fields from a
  * bounded body prefix. Free-form `error.message` is never copied — it can
  * echo the request. A field that looks like a key or token is dropped.
@@ -118,45 +118,48 @@ function machineFields(body) {
         parsed = JSON.parse(body);
     }
     catch {
-        return [];
+        return {};
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-        return [];
+        return {};
     const error = parsed.error;
     if (!error || typeof error !== 'object' || Array.isArray(error))
-        return [];
+        return {};
     const record = error;
-    const fields = [];
+    const fields = {};
     for (const key of FIELD_KEYS) {
         const value = safeMachine(record[key]);
         if (value)
-            fields.push(`${key}=${value}`);
+            fields[key] = value;
     }
     return fields;
 }
-/**
- * `HTTP 429`, or `HTTP 429 (type=..., code=..., retry_after=...)` when the
- * body yields whitelisted fields. A failed read or a non-JSON body is the
- * status alone (Retry-After still counts; it is not part of the body).
- */
-export async function upstreamErrorDetail(res, signal) {
-    const status = `HTTP ${res.status}`;
-    const fields = [];
+export async function readUpstreamFailure(res, signal) {
+    let machine = {};
     if (signal?.aborted) {
         dropBody(res.body);
     }
     else {
         try {
-            fields.push(...machineFields(await readBoundedText(res, signal)));
+            machine = machineFields(await readBoundedText(res, signal));
         }
         catch {
             // The body could not be read. Machine fields stay empty.
         }
     }
+    const fields = Object.entries(machine).map(([key, value]) => `${key}=${value}`);
     const retryAfter = safeRetryAfter(res);
     if (retryAfter)
         fields.push(`retry_after=${retryAfter}`);
-    if (fields.length === 0)
-        return status;
-    return `${status} (${fields.join(', ')})`;
+    return {
+        detail: `HTTP ${res.status}` + (fields.length ? ` (${fields.join(', ')})` : ''),
+        status: res.status,
+        // Gemini uses a numeric code and a symbolic status.
+        upstreamCode: machine.code && !/^\d+$/.test(machine.code)
+            ? machine.code : machine.status ?? machine.code ?? machine.type,
+        ...(retryAfter ? { retryHeaders: { 'retry-after': retryAfter } } : {}),
+    };
+}
+export async function upstreamErrorDetail(res, signal) {
+    return (await readUpstreamFailure(res, signal)).detail;
 }

@@ -534,7 +534,7 @@ describe('gemini-generate stream', () => {
     const token = 'sk-test-secret-token-value';
     const fetchFn = (async () => new Response(JSON.stringify({
       error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: `echo ${token}` },
-    }), { status: 429 })) as typeof fetch;
+    }), { status: 429, headers: { 'Retry-After': '17' } })) as typeof fetch;
     const err = await provider(fetchFn)
       .chatWithReceipt([{ role: 'user', content: 'q' }])
       .then(() => null, (e: unknown) => e);
@@ -542,7 +542,9 @@ describe('gemini-generate stream', () => {
     const error = err as GeminiCallError;
     expect(error.code).toBe('UPSTREAM_ERROR');
     expect(error.status).toBe(429);
-    expect(error.message).toBe('gemini-generate upstream error: HTTP 429 (code=429, status=RESOURCE_EXHAUSTED)');
+    expect(error.upstreamCode).toBe('RESOURCE_EXHAUSTED');
+    expect(error.retryHeaders).toEqual({ 'retry-after': '17' });
+    expect(error.message).toBe('gemini-generate upstream error: HTTP 429 (code=429, status=RESOURCE_EXHAUSTED, retry_after=17)');
     expect(error.message).toContain('HTTP 429');
     expect(error.message).toContain('RESOURCE_EXHAUSTED');
     expect(error.message).toContain('code=429');

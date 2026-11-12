@@ -17,8 +17,8 @@ import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
 import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptUsage,
 } from '../types.js';
-import { IncompleteGenerationError } from './stop-reason.js';
-import { upstreamErrorDetail } from './upstream-error-detail.js';
+import { GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
+import { readUpstreamFailure, type UpstreamFailure } from './upstream-error-detail.js';
 
 export const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
 export const OPENAI_MODELS_URL = 'https://api.openai.com/v1/models';
@@ -38,26 +38,25 @@ export type ResponsesFailureCode =
   | 'FAILED'
   | 'NO_OUTPUT';
 
-export class ResponsesCallError extends Error {
+export class ResponsesCallError extends GenerationCallError {
   readonly code: ResponsesFailureCode;
   readonly status?: number;
+  readonly retryHeaders?: UpstreamFailure['retryHeaders'];
   readonly attempts?: number;
   readonly upstreamCode?: string;
-  /** Reported usage for the attempt. Never includes response text. */
-  readonly receipt?: ProviderReceipt;
 
   constructor(
     code: ResponsesFailureCode,
     message: string,
-    extra: { status?: number; attempts?: number; upstreamCode?: string; receipt?: ProviderReceipt } = {},
+    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { attempts?: number; receipt?: ProviderReceipt } = {},
   ) {
-    super(message);
+    super(code, message, extra.receipt);
     this.name = 'ResponsesCallError';
     this.code = code;
     this.status = extra.status;
+    this.retryHeaders = extra.retryHeaders;
     this.attempts = extra.attempts;
     this.upstreamCode = extra.upstreamCode;
-    this.receipt = extra.receipt;
   }
 }
 
@@ -439,8 +438,8 @@ export class OpenAIResponsesProvider implements AIProvider {
       throw new ResponsesCallError('UPSTREAM_AUTH_REJECTED', 'openai-responses upstream auth rejected', { status: 401, attempts });
     }
     if (res.status >= 400) {
-      const detail = await upstreamErrorDetail(res, signal);
-      const error = new ResponsesCallError('UPSTREAM_ERROR', `openai-responses upstream error: ${detail}`, { status: res.status, attempts });
+      const { detail, ...failure } = await readUpstreamFailure(res, signal);
+      const error = new ResponsesCallError('UPSTREAM_ERROR', `openai-responses upstream error: ${detail}`, { ...failure, attempts });
       if (res.status === 400 && this.effectiveReasoningEffort !== undefined) {
         error.message +=
           ` [witan note: reasoning.effort "${this.effectiveReasoningEffort}" was sent with this request; ` +

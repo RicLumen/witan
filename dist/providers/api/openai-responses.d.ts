@@ -10,21 +10,20 @@
  */
 import type { AuthInjector } from '../../gateway/forwarder.js';
 import type { AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus } from '../types.js';
+import { GenerationCallError } from './stop-reason.js';
+import { type UpstreamFailure } from './upstream-error-detail.js';
 export declare const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 export declare const OPENAI_MODELS_URL = "https://api.openai.com/v1/models";
 export declare const FORBIDDEN_BODY_KEYS: readonly ["tools", "background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier", "temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id", "reasoning_effort"];
 export type ResponsesFailureCode = 'LOCAL_UNREACHABLE' | 'UPSTREAM_AUTH_REJECTED' | 'UPSTREAM_ERROR' | 'INCOMPLETE' | 'FAILED' | 'NO_OUTPUT';
-export declare class ResponsesCallError extends Error {
+export declare class ResponsesCallError extends GenerationCallError {
     readonly code: ResponsesFailureCode;
     readonly status?: number;
+    readonly retryHeaders?: UpstreamFailure['retryHeaders'];
     readonly attempts?: number;
     readonly upstreamCode?: string;
-    /** Reported usage for the attempt. Never includes response text. */
-    readonly receipt?: ProviderReceipt;
-    constructor(code: ResponsesFailureCode, message: string, extra?: {
-        status?: number;
+    constructor(code: ResponsesFailureCode, message: string, extra?: Partial<Omit<UpstreamFailure, 'detail'>> & {
         attempts?: number;
-        upstreamCode?: string;
         receipt?: ProviderReceipt;
     });
 }

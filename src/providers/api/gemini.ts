@@ -14,7 +14,7 @@ import type { AIProvider, ChatMessage, ProviderStatus, ProviderCallOptions, Prov
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
-import { assertCompleteGeneration, IncompleteGenerationError } from './stop-reason.js';
+import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
 
 /**
  * The SDK's GenerationConfig has no thinkingConfig (runtime spec §3):
@@ -136,7 +136,7 @@ export class GeminiApiProvider implements AIProvider {
       throw new IncompleteGenerationError(this.transport, 'content_filter', response.promptFeedback.blockReason, receipt);
     }
     const text = response.text();
-    if (!text.trim()) throw new Error('Gemini returned empty response');
+    if (!text.trim()) throw new GenerationCallError('NO_OUTPUT', 'Gemini returned empty response', receipt);
     return { text, receipt };
   }
 

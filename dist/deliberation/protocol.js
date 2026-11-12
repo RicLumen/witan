@@ -34,7 +34,7 @@ import { validateConfig } from '../config/loader.js';
 import { effectiveQuota } from '../config/pool-state.js';
 import { abortable, currentSignal, throwIfAborted, withAbortSignal } from '../utils/cancellation.js';
 import { CallTimeoutError, resolveCallTimeoutMs } from '../providers/deadline.js';
-import { GenerationCallError, IncompleteGenerationError } from '../providers/api/stop-reason.js';
+import { generationFailureReceipt } from '../providers/api/stop-reason.js';
 import { createProvider, getEffortDiagnostic, resolveParticipants } from '../providers/factory.js';
 import { QuotaScheduler, QuotaExceededError } from './scheduler.js';
 import { BLIND_ROUND_PROMPT, CROSS_EXAM_PROMPT, DECIDER_PROMPT, DELIBERATOR_PROMPT, SUMMARIZER_PROMPT, VERIFIER_PROMPT, } from './prompts.js';
@@ -44,12 +44,6 @@ import { isAdmissibleProvider } from '../admission/evidence.js';
 import { verifyCallDocs } from '../admission/manifest.js';
 import { SecurityFailure } from '../admission/security.js';
 import { callWithReceipt } from '../providers/types.js';
-/** Receipt of a truncated completion, if this failure carried one. The text stays off the record. */
-function failureReceipt(err) {
-    if (err instanceof IncompleteGenerationError || err instanceof GenerationCallError)
-        return err.receipt;
-    return undefined;
-}
 function participantPrompt(base) {
     return [DELIBERATOR_PROMPT, base].filter(Boolean).join('\n\n');
 }
@@ -626,7 +620,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 const msg = err instanceof QuotaExceededError
                     ? `quota: ${err.message}`
                     : err.message?.slice(0, 300) ?? 'unknown error';
-                const receipt = failureReceipt(err);
+                const receipt = generationFailureReceipt(err);
                 const failed = { ok: false, error: msg, ...(receipt ? { receipt } : {}) };
                 // An abort-cancelled call is NOT a settled failure: never record it.
                 if (!signal.aborted)
@@ -715,7 +709,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 if (err instanceof SecurityFailure)
                     throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
-                const receipt = failureReceipt(err);
+                const receipt = generationFailureReceipt(err);
                 setPending({ phase: 'summarize', result: { ok: false, error: msg, ...(receipt ? { receipt } : {}) } });
                 summaryReceipt = receipt;
                 summaryMarkdown = '';
@@ -803,7 +797,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
                 if (err instanceof SecurityFailure)
                     throw err;
                 const msg = err.message?.slice(0, 200) ?? 'unknown error';
-                const receipt = failureReceipt(err);
+                const receipt = generationFailureReceipt(err);
                 setPending({ phase: 'verify', result: { ok: false, error: msg, ...(receipt ? { receipt } : {}) } });
                 verification = {
                     status: 'unknown',
@@ -870,7 +864,7 @@ async function runDeliberation(topic, config, opts, signal, owned) {
             if (err instanceof SecurityFailure)
                 throw err;
             decisionError = err.message?.slice(0, 200) ?? 'unknown error';
-            decisionReceipt = failureReceipt(err);
+            decisionReceipt = generationFailureReceipt(err);
             setPending({ phase: 'decide', result: { ok: false, error: decisionError, ...(decisionReceipt ? { receipt: decisionReceipt } : {}) } });
         }
     }

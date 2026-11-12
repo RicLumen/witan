@@ -23,7 +23,7 @@ import type {
   AIProvider, ChatMessage, ProviderCallOptions, ProviderReceipt, ProviderReply, ProviderStatus, ReceiptHop, ReceiptUsage,
 } from '../types.js';
 import { assertCompleteGeneration, GenerationCallError, IncompleteGenerationError } from './stop-reason.js';
-import { upstreamErrorDetail } from './upstream-error-detail.js';
+import { readUpstreamFailure, type UpstreamFailure } from './upstream-error-detail.js';
 
 export const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
 export const GEMINI_MODELS_URL = `${GEMINI_ORIGIN}/v1beta/models`;
@@ -44,15 +44,19 @@ const LOCAL_CODES = new Set([
 
 export class GeminiCallError extends GenerationCallError {
   readonly status?: number;
+  readonly retryHeaders?: UpstreamFailure['retryHeaders'];
+  readonly upstreamCode?: string;
 
   constructor(
     code: string,
     message: string,
-    extra: { status?: number; receipt?: ProviderReceipt } = {},
+    extra: Partial<Omit<UpstreamFailure, 'detail'>> & { receipt?: ProviderReceipt } = {},
   ) {
     super(code, message, extra.receipt);
     this.name = 'GeminiCallError';
     this.status = extra.status;
+    this.retryHeaders = extra.retryHeaders;
+    this.upstreamCode = extra.upstreamCode;
   }
 }
 
@@ -615,8 +619,8 @@ export class GeminiGenerateProvider implements AIProvider {
       throw new GeminiCallError('UPSTREAM_AUTH_REJECTED', 'gemini-generate upstream auth rejected', { status: res.status });
     }
     if (res.status >= 400) {
-      const detail = await upstreamErrorDetail(res, signal);
-      const error = new GeminiCallError('UPSTREAM_ERROR', `gemini-generate upstream error: ${detail}`, { status: res.status });
+      const { detail, ...failure } = await readUpstreamFailure(res, signal);
+      const error = new GeminiCallError('UPSTREAM_ERROR', `gemini-generate upstream error: ${detail}`, failure);
       if (res.status === 400 && this.effectiveReasoningEffort !== undefined) {
         error.message +=
           ` [witan note: thinkingLevel "${this.effectiveReasoningEffort}" was sent with this request; ` +

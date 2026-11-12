@@ -12,7 +12,7 @@ import { getProfile } from '../../gateway/profiles.js';
 import { createProvider, resolveParticipants } from '../factory.js';
 import { TokenManager } from '../../auth/token-manager.js';
 import { CallTimeoutError } from '../deadline.js';
-import { IncompleteGenerationError } from './stop-reason.js';
+import { GenerationCallError, generationFailureReceipt, IncompleteGenerationError } from './stop-reason.js';
 import {
   FORBIDDEN_BODY_KEYS, OPENAI_RESPONSES_URL, OpenAIResponsesProvider, ResponsesCallError,
 } from './openai-responses.js';
@@ -334,17 +334,17 @@ describe('openai-responses stream', () => {
   it('fails closed on max_messages, a failed quota code, a tool-only completion, and a truncated stream', async () => {
     const cases: Array<{ blocks: string[]; code: string; secret: string }> = [
       {
-        blocks: [event('response.incomplete', { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_messages' }, output_text: PARTIAL } })],
+        blocks: [event('response.incomplete', { type: 'response.incomplete', response: { status: 'incomplete', usage: { input_tokens: 3, output_tokens: 1 }, incomplete_details: { reason: 'max_messages' }, output_text: PARTIAL } })],
         code: 'INCOMPLETE',
         secret: PARTIAL,
       },
       {
-        blocks: [event('response.failed', { type: 'response.failed', response: { status: 'failed', error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'SECRET_QUOTA' }, output_text: PARTIAL } })],
+        blocks: [event('response.failed', { type: 'response.failed', response: { status: 'failed', usage: { input_tokens: 3, output_tokens: 1 }, error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'SECRET_QUOTA' }, output_text: PARTIAL } })],
         code: 'FAILED',
         secret: 'SECRET_QUOTA',
       },
       {
-        blocks: [completed({ output: [{ type: 'function_call', name: 'shell', arguments: 'SECRET_ARGS' }] })],
+        blocks: [completed({ usage: { input_tokens: 3, output_tokens: 1 }, output: [{ type: 'function_call', name: 'shell', arguments: 'SECRET_ARGS' }] })],
         code: 'NO_OUTPUT',
         secret: 'SECRET_ARGS',
       },
@@ -359,6 +359,13 @@ describe('openai-responses stream', () => {
         .chatWithReceipt([{ role: 'user', content: 'q' }])
         .then(() => null, (e: unknown) => e);
       expect(err, item.code).toBeInstanceOf(ResponsesCallError);
+      expect(err).toBeInstanceOf(GenerationCallError);
+      expect((err as Error).name).toBe('ResponsesCallError');
+      if (item.blocks[0].includes('usage')) {
+        expect(generationFailureReceipt(err)?.usage).toMatchObject({ input: 3, output: 1, basis: 'reported' });
+      } else {
+        expect(generationFailureReceipt(err)).toBeUndefined();
+      }
       expect((err as ResponsesCallError).code).toBe(item.code);
       expect(JSON.stringify(err)).not.toContain(item.secret);
       expect((err as Error).message).not.toContain(item.secret);
@@ -425,6 +432,8 @@ describe('openai-responses stream', () => {
     const error = err as ResponsesCallError;
     expect(error.code).toBe('UPSTREAM_ERROR');
     expect(error.status).toBe(429);
+    expect(error.upstreamCode).toBe('rate_limit_exceeded');
+    expect(error.retryHeaders).toEqual({ 'retry-after': '17' });
     expect(error.message).toBe(
       'openai-responses upstream error: HTTP 429 (type=rate_limit_error, code=rate_limit_exceeded, param=model, retry_after=17)',
     );
@@ -476,6 +485,7 @@ describe('openai-responses stream', () => {
       .chatWithReceipt([{ role: 'user', content: 'q' }])
       .then(() => null, (e: unknown) => e);
     expect((err as Error).message).toBe('openai-responses upstream error: HTTP 429');
+    expect((err as ResponsesCallError).retryHeaders).toBeUndefined();
     expect((err as Error).message).not.toContain('sk-');
   });
 

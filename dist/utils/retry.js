@@ -7,8 +7,8 @@ const DEFAULT_BACKOFF = [1000, 2000, 4000];
 const QUOTA_BACKOFF = [5000, 15000, 30000];
 export function isQuotaError(error) {
     const msg = error?.message?.toLowerCase() ?? '';
-    const status = error.status ??
-        error.statusCode;
+    const status = error?.status ??
+        error?.statusCode;
     return status === 429 || msg.includes('429') || msg.includes('quota') || msg.includes('rate limit');
 }
 export function isTransientError(error) {
@@ -21,19 +21,22 @@ export function isTransientError(error) {
     const err = error;
     if (err.name === 'AbortError' || err.name === 'QuotaExceededError')
         return false;
-    if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.code ?? '') ||
-        /daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? ''))
+    if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.upstreamCode ?? err.code ?? '') ||
+        /insufficient_quota|quota_exhausted|billing_hard_limit_reached|daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? ''))
         return false;
     if (['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED'].includes(err.code ?? ''))
         return true;
     if (isQuotaError(error))
+        return true;
+    if ([502, 503].includes(err.status ?? err.statusCode ?? 0))
         return true;
     const msg = err.message?.toLowerCase() ?? '';
     return msg.includes('timeout') || msg.includes('503') || msg.includes('502');
 }
 /** Respect both standard Retry-After (seconds/date) and provider millisecond hints. */
 export function retryAfterMs(error) {
-    const headers = error?.headers;
+    const err = error;
+    const headers = err?.retryHeaders ?? err?.headers;
     const read = (key) => headers instanceof Headers ? headers.get(key) :
         Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === key)?.[1];
     const milliseconds = Number(read('retry-after-ms'));

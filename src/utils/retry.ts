@@ -16,8 +16,8 @@ const QUOTA_BACKOFF = [5000, 15000, 30000];
 
 export function isQuotaError(error: unknown): boolean {
   const msg = (error as { message?: string })?.message?.toLowerCase() ?? '';
-  const status = (error as { status?: number; statusCode?: number }).status ??
-    (error as { statusCode?: number }).statusCode;
+  const status = (error as { status?: number; statusCode?: number })?.status ??
+    (error as { statusCode?: number })?.statusCode;
   return status === 429 || msg.includes('429') || msg.includes('quota') || msg.includes('rate limit');
 }
 
@@ -26,19 +26,21 @@ export function isTransientError(error: unknown): boolean {
   // Security failures are never transient: retrying a tampered or
   // un-isolated call cannot make it safe.
   if (error instanceof SecurityFailure) return false;
-  const err = error as { code?: string; message?: string; name?: string };
+  const err = error as { code?: string; upstreamCode?: string; status?: number; statusCode?: number; message?: string; name?: string };
   if (err.name === 'AbortError' || err.name === 'QuotaExceededError') return false;
-  if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.code ?? '') ||
-      /daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? '')) return false;
+  if (['insufficient_quota', 'quota_exhausted', 'billing_hard_limit_reached'].includes(err.upstreamCode ?? err.code ?? '') ||
+      /insufficient_quota|quota_exhausted|billing_hard_limit_reached|daily quota|daily limit|per.day quota|quota exhausted/i.test(err.message ?? '')) return false;
   if (['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED'].includes(err.code ?? '')) return true;
   if (isQuotaError(error)) return true;
+  if ([502, 503].includes(err.status ?? err.statusCode ?? 0)) return true;
   const msg = err.message?.toLowerCase() ?? '';
   return msg.includes('timeout') || msg.includes('503') || msg.includes('502');
 }
 
 /** Respect both standard Retry-After (seconds/date) and provider millisecond hints. */
 export function retryAfterMs(error: unknown): number {
-  const headers = (error as { headers?: Headers | Record<string, string> })?.headers;
+  const err = error as { retryHeaders?: Record<string, string>; headers?: Headers | Record<string, string> } | null;
+  const headers = err?.retryHeaders ?? err?.headers;
   const read = (key: string) => headers instanceof Headers ? headers.get(key) :
     Object.entries(headers ?? {}).find(([name]) => name.toLowerCase() === key)?.[1];
   const milliseconds = Number(read('retry-after-ms'));
