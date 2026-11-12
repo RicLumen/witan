@@ -10,6 +10,7 @@
  *   compatible gateway if you need a custom endpoint.
  */
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { readUpstreamFailure } from './upstream-error-detail.js';
 import { withRetry } from '../../utils/retry.js';
 import { abortable, currentSignal, throwIfAborted } from '../../utils/cancellation.js';
 import { CallTimeoutError, DEFAULT_CALL_TIMEOUT_MS } from '../deadline.js';
@@ -131,16 +132,15 @@ export class GeminiApiProvider {
         // Cheap non-generation probe: list models. Proves the key is valid
         // without spending generation quota.
         try {
-            const res = await withRetry(() => fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(this.apiKey)}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }), { maxAttempts: 2, signal });
-            if (res.status === 400 || res.status === 403) {
-                return { available: false, reason: 'no_auth', detail: `models list rejected (HTTP ${res.status})` };
-            }
-            if (res.status === 429) {
-                return { available: false, reason: 'quota_exhausted', detail: 'rate limited during availability check' };
-            }
-            if (!res.ok) {
-                return { available: false, reason: 'error', detail: `models list HTTP ${res.status}` };
-            }
+            const res = await withRetry(async () => {
+                const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
+                const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(this.apiKey)}`, { signal: requestSignal });
+                if (!response.ok) {
+                    const { detail, ...failure } = await readUpstreamFailure(response, requestSignal);
+                    throw Object.assign(new Error(`models list ${detail}`), failure);
+                }
+                return response;
+            }, { maxAttempts: 2, signal });
             const body = (await res.json());
             const names = (body.models ?? []).map((m) => m.name ?? '');
             const wanted = this.model.startsWith('models/') ? this.model : `models/${this.model}`;
@@ -154,6 +154,13 @@ export class GeminiApiProvider {
         }
         catch (err) {
             throwIfAborted(signal);
+            const status = err.status;
+            if (status === 400 || status === 403) {
+                return { available: false, reason: 'no_auth', detail: `models list rejected (HTTP ${status})` };
+            }
+            if (status === 429) {
+                return { available: false, reason: 'quota_exhausted', detail: 'rate limited during availability check' };
+            }
             return { available: false, reason: 'error', detail: err.message?.slice(0, 200) };
         }
     }

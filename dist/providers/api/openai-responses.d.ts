@@ -25,6 +25,7 @@ export declare class ResponsesCallError extends GenerationCallError {
     constructor(code: ResponsesFailureCode, message: string, extra?: Partial<Omit<UpstreamFailure, 'detail'>> & {
         attempts?: number;
         receipt?: ProviderReceipt;
+        cause?: unknown;
     });
 }
 export interface OpenAIResponsesProviderOptions {
@@ -37,7 +38,6 @@ export interface OpenAIResponsesProviderOptions {
     timeoutMs?: number;
     fetchFn?: typeof fetch;
 }
-export declare function isLocalFailure(err: unknown): boolean;
 /** OAuth access tokens must carry the direct-use scope. API keys are not JWTs. */
 export declare function assertDirectUseScope(token: string): void;
 export declare function responsesRequestBody(model: string, messages: ChatMessage[], systemPrompt: string | undefined, effort: string | undefined): Record<string, unknown>;

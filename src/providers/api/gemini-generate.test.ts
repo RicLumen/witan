@@ -1,3 +1,4 @@
+import { isTransientError, withRetry } from '../../utils/retry.js';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -585,6 +586,48 @@ describe('gemini-generate stream', () => {
       'a strict endpoint may have rejected it. The request was not retried without it.]',
     );
     expect(error.message).not.toContain('bad level');
+  });
+
+  it.each(['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET', undefined])('classifies fetch failure %s and preserves its cause', async (code) => {
+    const original = new TypeError('fetch failed', code ? { cause: { code } } : undefined);
+    const p = provider(async () => { throw original; });
+    const error = await p.chat([{ role: 'user', content: 'hi' }]).catch((err: unknown) => err);
+    if (code === 'ECONNREFUSED') {
+      expect(error).toMatchObject({ code: 'LOCAL_UNREACHABLE', cause: original });
+      expect(isTransientError(error)).toBe(false);
+    } else {
+      expect(error).not.toMatchObject({ code: 'LOCAL_UNREACHABLE' });
+      expect(code ? (error as Error).cause : error).toBe(original);
+      expect(isTransientError(error)).toBe(true);
+      let sends = 0;
+      await expect(withRetry(async () => {
+        if (++sends === 1) throw error;
+        return 'ok';
+      }, { backoffMs: [0] })).resolves.toBe('ok');
+      expect(sends).toBe(2);
+    }
+    expect((await p.checkAvailability()).reason).toBe(code === 'ECONNREFUSED' ? 'local-unreachable' : 'error');
+  });
+
+  it('isolates concurrent receipt attempts including an auth replay', async () => {
+    let release!: (response: Response) => void;
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let sends = 0;
+    const p = provider(async () => {
+      if (++sends === 1) {
+        started();
+        return new Promise<Response>((resolve) => { release = resolve; });
+      }
+      return sse([chunk({ text: 'ok', finishReason: 'STOP' })]);
+    });
+    const first = p.chatWithReceipt([{ role: 'user', content: 'first' }]);
+    await ready;
+    const second = await p.chatWithReceipt([{ role: 'user', content: 'second' }]);
+    release(new Response(null, { status: 401 }));
+    expect((await first).receipt.attempts).toBe(2);
+    expect(second.receipt.attempts).toBe(1);
+    expect(sends).toBe(3);
   });
 
   it('labels a refused connection local-unreachable', async () => {

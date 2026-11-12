@@ -29,6 +29,7 @@ export declare class GeminiCallError extends GenerationCallError {
     readonly upstreamCode?: string;
     constructor(code: string, message: string, extra?: Partial<Omit<UpstreamFailure, 'detail'>> & {
         receipt?: ProviderReceipt;
+        cause?: unknown;
     });
 }
 export interface GeminiGenerateProviderOptions {
@@ -44,7 +45,6 @@ export interface GeminiGenerateProviderOptions {
 export declare function geminiModelSegment(model: string): string;
 export declare function geminiStreamUrl(model: string, apiKey?: string): string;
 export declare function geminiRequestBody(messages: ChatMessage[], systemPrompt: string | undefined, effort: string | undefined, continuationToken?: string): Record<string, unknown>;
-export declare function isLocalFailure(err: unknown): boolean;
 /** Sum a field only when every hop reported it. A missing hop metadata makes the total unknown. */
 export declare function combineHopUsage(hops: ReceiptUsage[]): ReceiptUsage;
 export declare class GeminiGenerateProvider implements AIProvider {
@@ -58,7 +58,6 @@ export declare class GeminiGenerateProvider implements AIProvider {
     private readonly checkConnection;
     private readonly timeoutMs;
     private readonly fetchFn;
-    private attempts;
     constructor(opts: GeminiGenerateProviderOptions);
     chat(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<string>;
     chatWithReceipt(messages: ChatMessage[], systemPrompt?: string, options?: ProviderCallOptions): Promise<ProviderReply>;
